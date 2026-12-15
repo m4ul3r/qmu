@@ -293,8 +293,8 @@ def list_instances() -> list[VMInstance]:
     return [inst for inst in _iter_instance_records() if instance_alive(inst)]
 
 
-def list_stopped_instances() -> list[VMInstance]:
-    """Return VMInstance records whose process has exited.
+def list_stopped_instances(*, only_vm: str | None = None) -> list[VMInstance]:
+    """Return stopped records, optionally restricted to one exact VM ID.
 
     Also surfaces metadata-free remnants (no parseable .json) by synthesizing
     a minimal record — a stale `.serial.log` so users can still recover
@@ -304,11 +304,17 @@ def list_stopped_instances() -> list[VMInstance]:
     then reported pruning (#104). The one discovery (`discover_instance_
     artifacts`) feeds both this and prune eligibility so they cannot drift.
     """
-    records = _iter_instance_records()
-    stopped = [inst for inst in records if not instance_alive(inst)]
-    known_ids = {inst.vm_id for inst in records}
+    stopped = []
+    known_ids = set()
+    for inst in _iter_instance_records():
+        if only_vm is not None and inst.vm_id != only_vm:
+            continue
+        known_ids.add(inst.vm_id)
+        if not instance_alive(inst):
+            stopped.append(inst)
 
-    for bundle in discover_instance_artifacts():
+    # Even deciding whether a socket-only remnant is visible can connect to it.
+    for bundle in discover_instance_artifacts(only_vm=only_vm):
         if bundle.vm_id in known_ids:
             continue
         if bundle.serial_log is None and bundle.qemu_log is None:
@@ -379,7 +385,7 @@ def _is_discoverable_instance_node(mode: int, suffix: str) -> bool:
     return suffix == ".qmp.sock" and stat.S_ISSOCK(mode)
 
 
-def discover_instance_artifacts() -> list[InstanceArtifacts]:
+def discover_instance_artifacts(*, only_vm: str | None = None) -> list[InstanceArtifacts]:
     """Group exact known instance suffixes under instances_dir() by VM id.
 
     Scans only direct children. Directories, symlinks, nested files, and
@@ -398,14 +404,16 @@ def discover_instance_artifacts() -> list[InstanceArtifacts]:
         return []
 
     for path in children:
-        try:
-            st = path.lstat()
-        except OSError:
-            continue
         matched = _match_known_suffix(path.name)
         if matched is None:
             continue
         vm_id, suffix = matched
+        if only_vm is not None and vm_id != only_vm:
+            continue
+        try:
+            st = path.lstat()
+        except OSError:
+            continue
         if not _is_discoverable_instance_node(st.st_mode, suffix):
             continue
         grouped.setdefault(vm_id, {})[suffix] = path
@@ -541,12 +549,12 @@ def _prune_cutoff(older_than_seconds: float, now: float | None) -> float:
 
 
 def prune_refusals(
-    *, older_than_seconds: float, now: float | None = None
+    *, older_than_seconds: float, now: float | None = None, only_vm: str | None = None
 ) -> dict[str, tuple[str, Path | None]]:
-    """Map vm_id -> (reason, path) for every stopped bundle prune withholds."""
+    """Map vm_id -> (reason, path) for matching stopped bundles prune withholds."""
     cutoff = _prune_cutoff(older_than_seconds, now)
     refused: dict[str, tuple[str, Path | None]] = {}
-    for bundle in discover_instance_artifacts():
+    for bundle in discover_instance_artifacts(only_vm=only_vm):
         if bundle.instance is not None and instance_alive(bundle.instance):
             continue
         refusal = prune_refusal(bundle, cutoff=cutoff)
@@ -864,14 +872,14 @@ def classify_vm(
                 "held_path": None,
             }
 
-    stopped = {inst.vm_id: inst for inst in list_stopped_instances()}
-    inst = stopped.get(vm_id)
-    if inst is None:
+    stopped = list_stopped_instances(only_vm=vm_id)
+    if not stopped:
         return {
             "state": VM_ABSENT, "instance": None, "pid": None, "serial_log": None,
             "held_reason": None, "held_path": None,
         }
 
+    inst = stopped[-1]
     if orphan_pids is None:
         orphan_pids = orphan_serial_logs()
     orphan_pid = orphan_pids.get(inst.serial_log)
@@ -885,7 +893,7 @@ def classify_vm(
             "held_path": None,
         }
 
-    refusal = prune_refusals(older_than_seconds=older_than_seconds).get(vm_id)
+    refusal = prune_refusals(older_than_seconds=older_than_seconds, only_vm=vm_id).get(vm_id)
     if refusal is None:
         return {
             "state": VM_STOPPED, "instance": inst, "pid": None,

@@ -756,12 +756,15 @@ def test_list_filters_before_probing_other_guests(
     before, fmt, selected, cache, monkeypatch, capsys
 ):
     monkeypatch.setenv("QMU_REQUIRE_VM", "1")
-    live = _vm_with_log(cache, "live", "ready\n")
-    decoy = _vm_with_log(cache, "decoy", "other\n")
+    for vm_id in ("live", "decoy"):
+        inst = _vm_with_log(cache, vm_id, "ready\n")
+        inst.pid = os.getpid()
+        save_instance(inst)
     saved = _vm_with_log(cache, "saved", "done\n")
-    monkeypatch.setattr(lifecycle, "list_instances", lambda: [decoy, live])
-    monkeypatch.setattr(lifecycle, "list_stopped_instances", lambda: [saved])
+    saved.pid = 0
+    save_instance(saved)
     monkeypatch.setattr(lifecycle, "find_orphan_qemus", lambda: [])
+    monkeypatch.setattr(instance_mod, "find_orphan_qemus", lambda: [])
     observed = []
 
     def observe(inst):
@@ -799,9 +802,11 @@ def test_collision_preserves_existing_vm_and_suggests_a_read_only_check(cache, m
         monkeypatch.setattr(mod, "list_instances", lambda: [inst, decoy])
     _qmp(monkeypatch, True)
     monkeypatch.setattr(lifecycle, "_kill_vm", lambda *a, **k: pytest.fail("killed a namesake"))
-    monkeypatch.setattr(lifecycle, "launch_vm", lambda **k: pytest.fail("launched over a namesake"))
+    kernel = cache / "bzImage"
+    kernel.touch()
+    monkeypatch.setattr("qmu.vm.subprocess.Popen", lambda *a, **k: pytest.fail("launched over a namesake"))
     assert cli.main(["--format", "json", "launch", "--name", name, "--no-replace",
-                     "--kernel", "bzImage", "--harness"]) == 1
+                     "--kernel", str(kernel), "--harness"]) == 1
     collision = json.loads(capsys.readouterr().out)
     assert collision["vm_id"] == name
     assert collision["hint"].startswith("Choose a different --name and keep --no-replace")

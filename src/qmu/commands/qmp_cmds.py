@@ -399,8 +399,8 @@ def _snapshot_save_timeout(
     hint = (
         f"qmu snapshot list {selector} --timeout {follow_up:g} waits for "
         f"QEMU to answer and shows whether '{args.name}' landed. Do not retry the "
-        f"save until it does; next time pass qmu snapshot save {shlex.quote(args.name)} "
-        f"{selector} --timeout {follow_up:g}."
+        f"save until it does; next time pass qmu snapshot save {selector} "
+        f"--timeout {follow_up:g} -- {shlex.quote(args.name)}"
     )
     data = {
         "ok": False,

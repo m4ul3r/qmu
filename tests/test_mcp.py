@@ -203,6 +203,17 @@ def test_argv_bad_flag_is_a_usage_error_result():
     assert "unrecognized arguments: --bogus" in env["error"]
     assert env["hint"] == "qmu status --help"
     assert env["usage"].startswith("usage: qmu")
+    overridden = _call("qmu_argv", {
+        "argv": ["--format=text", "status", "--bogus"],
+    }).structured_content
+    assert overridden == env
+
+
+def test_missing_command_keeps_a_managed_usage_error():
+    env = _call("qmu_argv", {"argv": ["--format", "text"]}).structured_content
+    assert env["qmu_exit"] == 2 and env["error_type"] == "UsageError"
+    assert env["error"] == "a subcommand is required"
+    assert env["usage"].startswith("usage: qmu")
 
 
 def test_argv_managed_options_are_forced_after_parsing(tmp_path):
@@ -321,11 +332,14 @@ def _log_resource(component):
 
 
 def test_vm_log_resource_decodes_one_component_once():
-    """#254: the encoded and literal space spellings name different guests."""
+    """#254: escaped characters and literal percent sequences name distinct guests."""
     names = {
         "ordinary": "ordinary",
         "daily%20check": "daily check",
         "daily%2520check": "daily%20check",
+        "back%5Cslash": r"back\slash",
+        "back%255Cslash": "back%5Cslash",
+        "literal%252Fslash": "literal%2Fslash",
         "-caf%C3%A9+test": "-café+test",
     }
     _retain_logs(*names.values())
@@ -337,7 +351,7 @@ def test_vm_log_resource_decodes_one_component_once():
 
 
 def test_vm_log_resource_rejects_invalid_components():
-    for component in ("a%2Fb", "a%5Cb", "a%00b", "a%FFb", "a%ZZ"):
+    for component in ("a/b", "a%2Fb", "a%00b", "a%FFb", "a%ZZ"):
         env = _log_resource(component)
         assert env["ok"] is False and env["error_type"] == "UsageError" and env["qmu_exit"] == 2
 

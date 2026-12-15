@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import socket
 import subprocess
 import time
@@ -11,6 +12,7 @@ import pytest
 
 from qmu import cli
 import qmu.instance as instance_module
+from qmu.commands import lifecycle
 from qmu.instance import (
     InstanceArtifacts,
     VMInstance,
@@ -345,6 +347,37 @@ def test_stale_qmp_only_remnant_is_classified_not_absent():
     assert instance_module.classify_vm("stale-only", older_than_seconds=0)["state"] == (
         instance_module.VM_STOPPED
     )
+
+
+def test_list_only_probes_matching_qmp_remnants(monkeypatch, capsys):
+    """#256: both remnant discovery and the held-reason check can connect."""
+    monkeypatch.setattr(lifecycle, "find_orphan_qemus", lambda: [])
+    monkeypatch.setattr(instance_module, "find_orphan_qemus", lambda: [])
+    save_instance(_instance("stopped", pid=0))
+    _touch("young", ".qemu.log", mtime=time.time())
+    _stale_qmp("stale")
+
+    def inventory(*args):
+        assert cli.main(["list", "--format", "json", *args]) == 0
+        rows = json.loads(capsys.readouterr().out)["vms"]
+        return sorted((row["vm_id"], row["held_reason"]) for row in rows)
+
+    path = instances_dir() / "busy.qmp.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(path))
+        listener.listen()
+        # Old enough to reach the socket probe in prune_refusal, not just discovery.
+        os.utime(path, (1.0, 1.0))
+        assert inventory("--vm", "absent") == []
+        assert inventory("--vm", "stopped") == [("stopped", None)]
+        assert inventory("--vm", "young") == [("young", "age")]
+        assert inventory("--vm", "stale") == [("stale", None)]
+        assert not select.select([listener], [], [], 0)[0]
+
+        # A listening socket alone isn't a stopped VM; a stale one still is.
+        assert inventory("--vm", "busy") == []
+        assert select.select([listener], [], [], 0)[0]
+        assert inventory() == [("stale", None), ("stopped", None), ("young", "age")]
 
 
 def test_prune_all_skips_live_qmp_only_bundle(capsys):

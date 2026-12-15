@@ -317,9 +317,9 @@ def call_cli(argv: list[str], progress: ProgressFn | None = None) -> dict[str, A
     out.capture(buf)
     try:
         try:
-            # --version renders inside argparse, before run_parsed (#255).
+            # Version and usage errors render before run_parsed (#255).
             fmt = MANAGED_VALUES["format"]
-            args = cli._parse(["--format", fmt, *argv], version_format=fmt)
+            args = cli._parse(["--format", fmt, *argv], managed_format=fmt)
             if args is None:
                 code = 2
             else:
@@ -427,7 +427,8 @@ def _resource_argv(uri: str) -> list[str] | None:
         vm_id = unquote_to_bytes(match.group(1)).decode("utf-8")
     except UnicodeError:
         return None
-    if "/" in vm_id or "\\" in vm_id or "\0" in vm_id:
+    # Backslash is an ordinary filename character on POSIX.
+    if "/" in vm_id or "\0" in vm_id:
         return None
     return ["log", f"--vm={vm_id}", "--tail", str(LOG_RESOURCE_TAIL)]
 

@@ -798,6 +798,16 @@ def test_healthy_command_timeout_is_124_not_a_crash(harness, capsys):
     assert state["kills"] == [False]
 
 
+def test_timeout_text_distinguishes_last_probe_from_retained_logs(harness, capsys):
+    install, _ = harness
+    install(run_raises=SSHError("SSH command timed out after 1s: sleep 10", stdout="partial"))
+    assert cli.main(_argv("--timeout", "1", "sleep 10")) == 124
+    captured = capsys.readouterr()
+    assert captured.out == "partial"
+    assert "answered the SSH probe" in captured.err and "still reachable" not in captured.err
+    assert "stopped (state preserved)" in captured.err and "qmu log --vm run-vm" in captured.err
+
+
 def test_no_net_is_accepted_and_forwarded(harness):
     """--no-net is NOT an SSH-less mode: it suppresses qmu's own NIC so a
     manually supplied one can take over, which is the documented arm32/MMIO

@@ -309,6 +309,13 @@ def _offline_recovery(
             f"Guest command exceeded --timeout ({data['timeout']:g}s); the guest "
             f"{reach} the SSH probe. Raise --timeout on a future run if needed."
         )
+        # The probe happened before cleanup. Keep the diagnostic or crash
+        # report, but don't present an earlier SSH reply as current reachability.
+        text = [
+            f"Guest command timed out after {data['timeout']:g}s "
+            f"(guest {reach} the SSH probe): {data['command']}",
+            *text[1:],
+        ]
     else:
         # Boot, transport and crash diagnostics already point at retained logs.
         return data["hint"], text

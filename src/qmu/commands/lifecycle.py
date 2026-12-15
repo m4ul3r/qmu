@@ -3409,11 +3409,12 @@ def _handle_list(args: argparse.Namespace) -> Result:
     # The project-config gate lives at the cli.main dispatch choke point, so
     # this handler is already running under a validated project config.
     running = list_instances()
-    stopped = list_stopped_instances()
     if args.vm is not None:
         # Filter before probing: a named inventory must never log in to a sibling.
         running = [inst for inst in running if inst.vm_id == args.vm]
-        stopped = [inst for inst in stopped if inst.vm_id == args.vm]
+        stopped = list_stopped_instances(only_vm=args.vm)
+    else:
+        stopped = list_stopped_instances()
     if not running and not stopped:
         text = "No VMs." if args.vm is None else f"No VM matches '{args.vm}'."
         return Result(data={"ok": True, "vms": []}, text=text, stem="list")
