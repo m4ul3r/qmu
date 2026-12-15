@@ -172,18 +172,28 @@ def test_top_level_version_flag_honors_a_preceding_format(fmt, capsys):
 
 def test_launch_help_documents_no_reboot_and_ssh_timeout_expiry(capsys):
     with pytest.raises(SystemExit) as exc:
+        cli.main(["--help"])
+    assert exc.value.code == 0
+    epilog = " ".join(capsys.readouterr().out.split())
+    assert "'launch' keeps the VM; 'run' stops it unless --keep is set" in epilog
+    assert "Both keep metadata and logs" in epilog
+
+    with pytest.raises(SystemExit) as exc:
         cli.main(["launch", "--help"])
     assert exc.value.code == 0
     text = capsys.readouterr().out
     assert "--no-reboot" in text
-    assert "RETAINS" in text and "no-console-output" in text
+    assert "RETAINS the VM" in " ".join(text.split())
+    assert "no-console-output" in text
 
     with pytest.raises(SystemExit) as exc:
         cli.main(["run", "--help"])
     assert exc.value.code == 0
     text = capsys.readouterr().out
     assert "--no-reboot" in text
-    assert "exits 124" in text
+    timeout_help = " ".join(text.split()).split("--ssh-timeout SSH_TIMEOUT")[-1]
+    assert "exits 124 and stops the VM unless --keep is set" in timeout_help
+    assert "metadata and serial log are preserved" in timeout_help
     description = " ".join(text.split())
     assert "exits 0 for guest exit 0 and 1 for any nonzero guest exit" in description
     assert "--format json" in description and "exit_code" in description

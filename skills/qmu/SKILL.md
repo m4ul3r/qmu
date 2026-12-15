@@ -222,10 +222,10 @@ qmu run --name X --no-replace --kernel ./bzImage --profile exploit-test -- './ex
 Exit 0 when the guest command exited 0, 1 when it exited non-zero (the guest's
 own code is JSON `exit_code`, never qmu's exit); `3` terminal panic; `124` the
 guest never answered SSH within `--ssh-timeout` or the command outran
-`--timeout` (default 60 s). A clean run reaps the VM; anything left to inspect (crash,
-survived report (`crash_detected`), timeout, boot failure) keeps it and
-prints `Inspect: qmu log --vm X --tail 200, or qmu crash --vm X` / `Clean up:
-qmu prune --vm X` on stderr. Raw QEMU args: `--qemu-arg=-M --qemu-arg=virt`.
+`--timeout` (default 60 s). Unless given `--keep`, `run` stops the VM and
+normally removes its record. A crash (even if survived), timeout or boot failure
+preserves metadata and serial logs: `qmu log --vm X --tail 200` or `qmu crash --vm X`.
+Clean up with `qmu prune --vm X`. Raw QEMU args: `--qemu-arg=-M --qemu-arg=virt`.
 `--harness`/`--no-wait-ssh` are exit 2 (`run` needs SSH). ≈7 s end to end.
 
 ## Crash triage

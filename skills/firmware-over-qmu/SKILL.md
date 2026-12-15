@@ -30,7 +30,8 @@ Exit codes you will branch on (full contract: `qmu --help`, `skill://qmu/referen
 | Command | Exit | Meaning | JSON key |
 |---|---|---|---|
 | `qmu launch` (SSH wait) | `0` | QEMU started and sshd answered | `ssh_status: "ready"` |
-| | `4` | SSH never answered within `--ssh-timeout`; VM **retained** for `qmu log`/`status` | `ok: false`, `ssh_status` (`no-console-output` = wrong `console=`/machine within ~10 s) |
+| | `124` | `--ssh-timeout` expired; VM **retained** for `qmu log`/`status` | `ssh_status: "timeout"`, `error_type: "TimeoutError"`, `timed_out: true`, `ssh_error: true` |
+| | `4` | Empty serial console after ~10 s of running vCPUs or sshd refused the login; VM **retained** | `ssh_status: "no-console-output"` or `"auth-failed"` |
 | `qmu launch --harness` / `--no-wait-ssh` | `0` | QEMU started; no SSH claim at all | `ssh_status` |
 | `qmu wait --vm X --pattern P` | `0` | a complete serial line matched P in the current boot | `matched_line`, `scan_scope` (`boot-banner`\|`epoch`), `scan_offset` |
 | | `3` | terminal kernel panic before a match | `reason: "crash"`, `crash` |
