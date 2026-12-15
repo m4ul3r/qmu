@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import json
 import os
 from unittest.mock import Mock
 
 import pytest
 
-from qmu import vm
+from qmu import cli, vm
+from qmu.commands import lifecycle
 from qmu.config import QMUConfig
 from qmu.instance import QMUError
 from qmu.qemu import QEMUNetdevCapabilities
@@ -233,6 +235,77 @@ def test_launch_probes_once_and_reuses_resolved_qemu_across_port_retry(
     probe.assert_called_once_with("qemu-system-x86_64")
     passt_lookup.assert_called_once_with("passt")
     assert [cmd[0] for cmd in commands] == [resolved, resolved]
+
+
+@pytest.mark.parametrize("field,label", [("rootfs", "Rootfs image"), ("ssh_key", "SSH key")])
+@pytest.mark.parametrize("empty", [False, True])
+def test_disk_and_key_must_be_files_before_launch(
+    tmp_path, monkeypatch, field, label, empty
+):
+    cfg, kernel = _launch_fixture(tmp_path, backend="user")
+    setattr(cfg, field, "" if empty else str(tmp_path))
+    port_allocator, popen = _watch_launch_side_effects(monkeypatch)
+
+    with pytest.raises(QMUError, match=f"{label} is not a regular file"):
+        vm.launch_vm(config=cfg, kernel=str(kernel))
+
+    _assert_no_launch_side_effects(port_allocator, popen)
+
+
+@pytest.mark.parametrize("command", ["launch", "run"])
+@pytest.mark.parametrize("bad, expected", [
+    ("kernel", "Kernel is not a regular file"),
+    ("initrd", "Initrd not found"),
+    ("rootfs", "Rootfs image is not a regular file"),
+    ("ssh-key", "SSH key not accessible"),
+    ("profile", "Unknown profile"),
+    ("drive-inject", "Rootfs image is not a regular file"),
+])
+def test_invalid_boot_leaves_namesake_and_injection_target_alone(
+    tmp_path, monkeypatch, capsys, command, bad, expected
+):
+    monkeypatch.chdir(tmp_path)
+    cfg, kernel = _launch_fixture(tmp_path, backend="user")
+    local = tmp_path / "message"
+    local.write_text("do not inject")
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    argv = [
+        command, "--format", "json", "--name", "victim",
+        "--kernel", str(kernel), "--rootfs", cfg.rootfs, "--ssh-key", cfg.ssh_key,
+    ]
+    if bad != "rootfs":
+        argv += ["--inject", f"{local}:/hello", "--mkdir"]
+    argv += {
+        "kernel": ["--kernel", str(tmp_path)],
+        "initrd": ["--initrd", "absent"],
+        "rootfs": ["--rootfs", str(tmp_path)],
+        "ssh-key": ["--ssh-key", str(loop)],
+        "profile": ["--profile", "unknown"],
+        "drive-inject": ["--drive", f"file={cfg.rootfs}", "--rootfs", str(tmp_path)],
+    }[bad]
+    if command == "run":
+        argv += ["--", "true"]
+
+    victim = Mock(vm_id="victim", pid=4242)
+    monkeypatch.setattr(lifecycle, "load_instance", lambda name: victim)
+    monkeypatch.setattr(lifecycle, "instance_alive", lambda inst: True)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid boot touched the old VM or opened the image")
+
+    for owner, verb in (
+        (lifecycle, "_release_from_daemon"), (lifecycle, "_kill_vm"),
+        (lifecycle.rootfs_mod, "preflight_inject"), (lifecycle.rootfs_mod, "inject"),
+    ):
+        monkeypatch.setattr(owner, verb, forbidden)
+    port_allocator, popen = _watch_launch_side_effects(monkeypatch)
+
+    assert cli.main(argv) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert not payload["ok"] and payload["error_type"] == "QMUError"
+    assert expected in payload["error"]
+    _assert_no_launch_side_effects(port_allocator, popen)
 
 
 @pytest.mark.parametrize(

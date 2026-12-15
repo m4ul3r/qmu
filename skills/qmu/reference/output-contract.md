@@ -104,7 +104,7 @@ Broken pipe` and exit 4.
 
 ## Guest-command text mode
 
-`exec`, `compile --run`, `dmesg`, `run`: stdout is the guest's stdout, **byte
+For `exec`, `compile --run`, `dmesg` and `run`, a pipe or redirect receives guest stdout **byte
 for byte** — no decode, no added newline (`printf x` arrives as the single
 byte `78`; a `0xff` byte passes through; `qmu exec … > out.txt` is
 checksum-comparable with what the guest wrote). Guest stderr goes to host
@@ -138,10 +138,10 @@ diagnostics stay in the envelope.
 - **text**: guest stdout chunks → stdout, guest stderr chunks → stderr, live;
   the `[exit code: N]` trailer and other notes follow on stderr once the
   command ends (on a fresh line if the guest's stderr ended without one).
-  Bytes are identical to the buffered rendering (`| sha256sum` matches).
-  `--out FILE` streams into the file as chunks arrive and prints the
-  `[qmu] Output written to …` line at the end. Without `--out`, output up to
-  the spill budget (40 000 bytes of stdout) streams inline; the chunk that
+  Pipes and redirects receive the complete stream, even beyond the preview
+  budget (`| sha256sum` matches). `--out FILE` streams into the file as
+  chunks arrive and prints the `[qmu] Output written to …` line at the end.
+  Only a terminal previews the first 40 000 bytes inline; the chunk that
   crosses it diverts the **rest** to a spill file, the file holds the whole
   output (prefix included, `.txt`, bytes verbatim), and the stream closes
   with `[qmu] Output spilled to <path> (~N tokens)` / `[qmu] Preview: first
@@ -168,7 +168,9 @@ every `exec`.
 
 ## Output spilling
 
-Results over ~10k estimated tokens (chars/4) are written to a file under the
+In text mode, byte-exact commands (`exec`, `run`, `compile --run`, `dmesg`,
+`rootfs cat`) never auto-spill to a pipe or redirected file. On a terminal,
+and for other results, outputs over ~10k estimated tokens are written under the
 spill root — `$QMU_TEMP_DIR/spills`, else `$XDG_RUNTIME_DIR/qmu/spills`, else
 `<platform temp>/qmu/spills` — and stdout is replaced:
 
@@ -206,5 +208,5 @@ text spill prints only the `[qmu] Output spilled to …` pointer and preview
 (no envelope), so there the failure is the process exit plus the stderr
 trailer. Branch on the exit code or `ok`, never on the presence of
 `artifact_path`.
-`rootfs cat` spills binary content to a `.bin`. Aged automatic spills are
+On a terminal, `rootfs cat` spills binary content to a `.bin`. Aged automatic spills are
 reclaimed by `qmu prune --runtime` (`reference/cache.md`).

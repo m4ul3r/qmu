@@ -2765,6 +2765,26 @@ class _StreamingServingSSH(_ServingSSH):
         return self._result
 
 
+@pytest.mark.parametrize("command", ["exec", "compile", "dmesg"])
+def test_large_guest_redirects_contain_only_guest_bytes(
+    command, cache, monkeypatch, capsysbinary, tmp_path
+):
+    """Both live and buffered stdout must survive a redirect past the preview budget."""
+    chunks = [("stdout", b"line\n" * 8_000), ("stdout", b"\xffend")]
+    _serving_subject(cache, monkeypatch, _StreamingServingSSH(0, chunks))
+    if command == "compile":
+        source = tmp_path / "report.c"
+        source.write_text("int main(void) { return 0; }\n")
+        argv = ["compile", "--vm", VM, str(source), "--run"]
+    else:
+        argv = _LOST_ARGV[command]
+
+    assert cli.main(argv) == 0
+    captured = capsysbinary.readouterr()
+    assert captured.out == b"line\n" * 8_000 + b"\xffend"
+    assert b"spilled" not in captured.err
+
+
 def test_streamed_text_ndjson_and_buffered_json_agree_on_the_guest_output(
     cache, monkeypatch, capsys
 ):

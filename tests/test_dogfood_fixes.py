@@ -56,17 +56,18 @@ def test_inject_runs_after_the_old_vm_is_killed(monkeypatch, tmp_path):
         lifecycle, "_kill_vm", lambda inst, **kw: order.append("kill")
     )
     monkeypatch.setattr(
-        lifecycle,
-        "_preflight_injects",
+        rootfs_mod,
+        "preflight_inject",
         lambda config, specs, partition=1, mkdir=False: order.append("preflight"),
     )
     monkeypatch.setattr(
-        lifecycle,
-        "_inject_into_rootfs",
+        rootfs_mod,
+        "inject",
         lambda config, specs, partition=1, mkdir=False: order.append("inject"),
     )
 
     def fake_launch_vm(**kwargs):
+        kwargs["before_start"](tmp_path / "rootfs.img")
         order.append("launch")
         return _instance(str(tmp_path / "new.serial.log"))
 
@@ -92,19 +93,21 @@ def test_inject_partition_reaches_the_injector(monkeypatch, tmp_path):
 
     monkeypatch.setattr(lifecycle, "load_instance", lambda name: None)
     monkeypatch.setattr(
-        lifecycle,
-        "_preflight_injects",
+        rootfs_mod,
+        "preflight_inject",
         lambda config, specs, partition=1, mkdir=False: None,
     )
     monkeypatch.setattr(
-        lifecycle,
-        "_inject_into_rootfs",
+        rootfs_mod,
+        "inject",
         lambda config, specs, partition=1, mkdir=False: seen.update(partition=partition),
     )
-    monkeypatch.setattr(
-        lifecycle, "launch_vm",
-        lambda **kw: _instance(str(tmp_path / "vm.serial.log")),
-    )
+
+    def fake_launch_vm(**kwargs):
+        kwargs["before_start"](tmp_path / "rootfs.img")
+        return _instance(str(tmp_path / "vm.serial.log"))
+
+    monkeypatch.setattr(lifecycle, "launch_vm", fake_launch_vm)
 
     cfg = tmp_path / "qmu.toml"
     cfg.write_text('[boot]\nkernel = "./bzImage"\n\n[drive]\nrootfs = "./rootfs.img"\n')

@@ -137,9 +137,9 @@ def test_no_replace_fails_instead_of_orphaning(monkeypatch, tmp_path, capsys):
     existing = _instance(pid=1111)
     monkeypatch.setattr(lifecycle, "load_instance", lambda name: existing)
     monkeypatch.setattr(lifecycle, "instance_alive", lambda i: True)
-    launched: list = []
+    (tmp_path / "b").touch()
     monkeypatch.setattr(
-        lifecycle, "launch_vm", lambda **kw: launched.append(kw) or _instance()
+        "qmu.vm.subprocess.Popen", lambda *a, **kw: pytest.fail("launched over live VM")
     )
 
     rc = cli.main(
@@ -148,7 +148,6 @@ def test_no_replace_fails_instead_of_orphaning(monkeypatch, tmp_path, capsys):
     )
 
     assert rc == 1
-    assert launched == []
     err = capsys.readouterr().err
     assert "already running" in err
     assert "qmu kill --vm orph" in err
@@ -156,7 +155,12 @@ def test_no_replace_fails_instead_of_orphaning(monkeypatch, tmp_path, capsys):
 
 def test_no_replace_is_fine_when_nothing_is_running(monkeypatch, tmp_path):
     monkeypatch.setattr(lifecycle, "load_instance", lambda name: None)
-    monkeypatch.setattr(lifecycle, "launch_vm", lambda **kw: _instance())
+
+    def launch(**kwargs):
+        kwargs["before_start"](None)
+        return _instance()
+
+    monkeypatch.setattr(lifecycle, "launch_vm", launch)
 
     rc = cli.main(
         ["launch", "--config", _cfg(tmp_path, '[boot]\nkernel = "./b"\n'),
@@ -172,7 +176,12 @@ def test_replace_still_kills_the_old_vm(monkeypatch, tmp_path):
     monkeypatch.setattr(lifecycle, "load_instance", lambda name: existing)
     monkeypatch.setattr(lifecycle, "instance_alive", lambda i: True)
     monkeypatch.setattr(lifecycle, "_kill_vm", lambda i, **kw: killed.append(i))
-    monkeypatch.setattr(lifecycle, "launch_vm", lambda **kw: _instance())
+
+    def launch(**kwargs):
+        kwargs["before_start"](None)
+        return _instance()
+
+    monkeypatch.setattr(lifecycle, "launch_vm", launch)
 
     rc = cli.main(
         ["launch", "--config", _cfg(tmp_path, '[boot]\nkernel = "./b"\n'),

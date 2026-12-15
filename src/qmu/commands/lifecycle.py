@@ -24,13 +24,14 @@ import signal
 import sys
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Sequence
 
 from dataclasses import dataclass, field, replace
 
-from ..config import resolve_config
+from ..config import QMUConfig, resolve_config
 from .. import debug as debug_mod
 from ..debug import debug_session_present, reset_dropped_breakpoints_warning
 from ..instance import (
@@ -91,7 +92,7 @@ from ..serial import (
     serial_log_offset,
 )
 from ..ssh import probe_refused_auth
-from ..vm import launch_vm, suspect_dotted_params
+from ..vm import BootFile, inspect_boot_file, launch_vm, resolve_cmdline, suspect_dotted_params
 from .._cliutil import (
     Result,
     _add_common_opts,
@@ -275,7 +276,7 @@ def _warn_suspect_dotted_params(
     """
     full = " ".join(
         part for part in (
-            config.cmdline or config.profiles.get(config.profile, ""),
+            config.cmdline if config.cmdline is not None else config.profiles.get(config.profile, ""),
             append or "",
         ) if part
     )
@@ -312,7 +313,7 @@ def _warn_arch_cmdline_mismatch(
     arch = config.arch
     resolved = " ".join(
         part for part in (
-            config.cmdline or config.profiles.get(config.profile, ""),
+            config.cmdline if config.cmdline is not None else config.profiles.get(config.profile, ""),
             args.append or "",
         ) if part
     )
@@ -426,42 +427,6 @@ def _warn_unknown_kernel_params(inst: Any) -> dict[str, list[str]]:
     return {"all": unknown, "operator": operator, "profile": inherited}
 
 
-def _require_inject_rootfs(config: Any) -> str:
-    if config.rootfs is None:
-        raise QMUError(
-            "--inject needs a rootfs image. Set [drive] rootfs in qmu.toml or pass --rootfs."
-        )
-    return config.rootfs
-
-
-def _preflight_injects(
-    config: Any, specs: list[str], partition: int = 1, mkdir: bool = False
-) -> None:
-    """Reject a bad --inject BEFORE the VM it replaces is killed.
-
-    A typo'd guest directory used to surface only from the write pass, which
-    runs after the namesake is gone: the healthy VM was killed and then the
-    launch failed, leaving nothing. The checks here open the image read-only,
-    which works while the old VM still holds it.
-    """
-    image = _require_inject_rootfs(config)
-    mappings = [rootfs_mod.parse_mapping(spec) for spec in specs]
-    rootfs_mod.preflight_inject(image, mappings, partition=partition, mkdir=mkdir)
-
-
-def _inject_into_rootfs(
-    config: Any, specs: list[str], partition: int = 1, mkdir: bool = False
-) -> None:
-    """Copy host files into the rootfs image before the VM boots."""
-    image = _require_inject_rootfs(config)
-    # The busy-image guard lives in rootfs.require_image_free so it covers the
-    # standalone `qmu rootfs *` commands too, not just this path.
-    mappings = [rootfs_mod.parse_mapping(spec) for spec in specs]
-    rootfs_mod.inject(image, mappings, partition=partition, mkdir=mkdir)
-    for local, guest in mappings:
-        sys.stderr.write(f"[qmu] Injected {local} -> {guest}\n")
-
-
 def _config_layers(config: Any) -> tuple[list[str], str | None]:
     """(config files that applied, in precedence order; the project/explicit one)."""
     applied: list[str] = []
@@ -478,8 +443,8 @@ def _config_layers(config: Any) -> tuple[list[str], str | None]:
 
 def _prepare_boot(
     args: argparse.Namespace, prep: _BootPrep | None = None
-) -> tuple[Any, str | None]:
-    """Resolve config and clear the way for a boot; returns (config, name).
+) -> tuple[QMUConfig, str | None, Callable[[Path | None], None]]:
+    """Resolve config and return (config, name, before_start) for launch_vm.
 
     Shared by ``launch`` and ``run`` (``commands.run``). Both register the same
     boot-describing flags through ``_add_launch_opts``, so both must ALSO apply
@@ -563,33 +528,38 @@ def _prepare_boot(
     _warn_suspect_dotted_params(config, args.append, prep)
     _warn_arch_cmdline_mismatch(args, config, prep)
 
-    # Validate --inject targets BEFORE the namesake is killed: the write pass
-    # below cannot run while the old VM holds the image, but the read-only
-    # checks can, and a typo'd guest directory must not cost a healthy VM.
-    if args.injects:
-        _preflight_injects(
-            config, args.injects, partition=args.partition, mkdir=args.mkdir
-        )
+    def before_start(rootfs: Path | None) -> None:
+        # launch_vm has validated the boot files and active profile. Check
+        # injection targets read-only while the namesake still holds the
+        # image; a typo here must not cost the caller a healthy VM.
+        if args.injects:
+            if rootfs is None:
+                # --drive suppresses the implicit disk, not --inject's target.
+                if config.rootfs is None:
+                    raise QMUError(
+                        "--inject needs a rootfs image. Set [drive] rootfs in qmu.toml or pass --rootfs."
+                    )
+                rootfs = inspect_boot_file(config.rootfs).require(
+                    "Rootfs image", config.describe_path_source("rootfs")
+                )
+            image = str(rootfs)
+            mappings = [rootfs_mod.parse_mapping(spec) for spec in args.injects]
+            rootfs_mod.preflight_inject(image, mappings, partition=args.partition, mkdir=args.mkdir)
 
-    # Replace existing VM with the same name (default behavior)
-    replaced = _replace_existing_named_vm(name, args.no_replace)
-    if replaced is not None and prep is not None:
-        prep.replaced = {"vm_id": replaced.vm_id, "pid": replaced.pid}
-        prep.warnings.append(
-            f"replaced existing VM '{replaced.vm_id}' (pid={replaced.pid})"
-        )
+        replaced = _replace_existing_named_vm(name, args.no_replace)
+        if replaced is not None and prep is not None:
+            prep.replaced = {"vm_id": replaced.vm_id, "pid": replaced.pid}
+            prep.warnings.append(
+                f"replaced existing VM '{replaced.vm_id}' (pid={replaced.pid})"
+            )
 
-    # Inject only AFTER the previous VM is gone. libguestfs cannot open an
-    # image a live QEMU still holds, and it reports that as an opaque
-    # "appliance closed the connection unexpectedly" — so injecting first
-    # would break iteration 2 of the boot-and-check loop and blame the wrong
-    # component.
-    if args.injects:
-        _inject_into_rootfs(
-            config, args.injects, partition=args.partition, mkdir=args.mkdir
-        )
+        # The write pass needs exclusive access; the old VM is gone now.
+        if args.injects:
+            rootfs_mod.inject(image, mappings, partition=args.partition, mkdir=args.mkdir)
+            for local, guest in mappings:
+                sys.stderr.write(f"[qmu] Injected {local} -> {guest}\n")
 
-    return config, name
+    return config, name, before_start
 
 
 # Seconds of SSH waiting after which a serial log that is still EMPTY means
@@ -712,7 +682,7 @@ def _no_console_output_error(inst: Any, arch: str | None) -> str:
 
 def _handle_launch(args: argparse.Namespace) -> Result:
     prep = _BootPrep()
-    config, name = _prepare_boot(args, prep)
+    config, name, before_start = _prepare_boot(args, prep)
 
     launch_notes: list[str] = []
     try:
@@ -735,6 +705,7 @@ def _handle_launch(args: argparse.Namespace) -> Result:
             net_backend=args.net_backend,
             harness=args.harness,
             notes=launch_notes,
+            before_start=before_start,
         )
     except QMUError as exc:
         # The lint already printed on stderr (`console=ttyS0` on aarch64) is
@@ -4095,7 +4066,7 @@ def _path_hint(key: str, flag: str) -> str:
     return f"set {key} in qmu.toml or pass {flag}"
 
 
-def _ssh_key_permissions_row(written: str, key_path: Path) -> dict[str, Any]:
+def _ssh_key_permissions_row(key_path: Path, st: os.stat_result) -> dict[str, Any]:
     """Classify the private key's mode the way OpenSSH will, not by a 0600 ideal.
 
     `sshkey_perm_ok` refuses a key the caller owns whose group/other bits are
@@ -4107,27 +4078,22 @@ def _ssh_key_permissions_row(written: str, key_path: Path) -> dict[str, Any]:
     the old row warned on every non-0600 mode and let the unusable case pass
     as non-blocking.
     """
-    try:
-        st = key_path.stat()
-    except OSError as exc:
-        return _doctor_row(
-            "SSH key permissions", "fail", f"cannot stat: {exc}",
-            hint=f"chmod 600 {written}",
-        )
+    owned = st.st_uid == os.getuid()
+    chmod = f"chmod 600 {shlex.quote(str(key_path))}"
     mode = oct(st.st_mode)[-3:]
     if not os.access(key_path, os.R_OK):
         return _doctor_row(
             "SSH key permissions", "fail",
             f"mode={mode} is not readable by you, so ssh cannot load the key",
-            hint=f"chmod 600 {written}",
+            hint=chmod if owned else _path_hint("[ssh] key", "--ssh-key"),
         )
-    if st.st_uid == os.getuid() and st.st_mode & 0o077:
+    if owned and st.st_mode & 0o077:
         return _doctor_row(
             "SSH key permissions", "fail",
             f"mode={mode} is group/other-accessible — OpenSSH refuses it "
             f"(UNPROTECTED PRIVATE KEY FILE) and every ssh/scp will be denied "
-            f"until `chmod 600 {written}`",
-            hint=f"chmod 600 {written}",
+            f"until `{chmod}`",
+            hint=chmod,
         )
     return _doctor_row("SSH key permissions", "ok", f"mode={mode}")
 
@@ -4142,14 +4108,17 @@ _STARTER_PLACEHOLDERS = {
 }
 
 
-def _missing_path_detail(config: Any, field_name: str) -> str:
-    """`<as written> (…not found) — resolves to <abs> [<layer>]` for a
-    configured path that does not exist."""
+def _invalid_path_detail(config: QMUConfig, field_name: str, file: BootFile) -> str:
+    """Name the written value, the launch preflight's verdict and its source."""
     written = config.written_path(field_name)
-    value = getattr(config, field_name)
+    problem = file.problem
+    if written == "":
+        written, problem = '""', f"empty path; {problem}"
+    if file.reason:
+        problem += f": {file.reason}"
     note = "CHANGE ME placeholder; " if written == _STARTER_PLACEHOLDERS.get(field_name) else ""
-    text = f"{written} ({note}not found)"
-    resolved = str(Path(value).expanduser())
+    text = f"{written} ({note}{problem})"
+    resolved = str(file.path)
     if resolved != written:
         text += f" — resolves to {resolved}"
     return f"{text} [{config.source_layer(field_name)}]"
@@ -4255,16 +4224,16 @@ def _handle_doctor(args: argparse.Namespace) -> Result:
     # only warns, because --harness and --kernel launches still work. The
     # starter's live `kernel = "./bzImage"  # CHANGE ME` line lands here
     # until edited, and is named as the placeholder it is.
-    kernel_configured = bool(config.kernel)
+    kernel_configured = config.kernel is not None
     if kernel_configured:
-        if Path(config.kernel).expanduser().is_file():
+        kernel = inspect_boot_file(config.kernel)
+        if kernel.st is not None:
             checks.append(_doctor_row("kernel", "ok", config.kernel))
         else:
             checks.append(_doctor_row(
                 "kernel", "fail",
-                _missing_path_detail(config, "kernel")
-                + "; set [boot] kernel in qmu.toml or pass --kernel — launch "
-                  "will fail with `Kernel not found`.",
+                _invalid_path_detail(config, "kernel", kernel)
+                + "; set [boot] kernel in qmu.toml or pass --kernel",
                 hint=_path_hint("[boot] kernel", "--kernel"),
             ))
     else:
@@ -4278,21 +4247,31 @@ def _handle_doctor(args: argparse.Namespace) -> Result:
     # Initrd (#75): same shape as the kernel row. A configured file that is
     # missing blocks — launch fails on it identically — while "not configured"
     # is merely informational: most rootfs boots have none.
-    if config.initrd:
-        if Path(config.initrd).expanduser().is_file():
+    if config.initrd is not None:
+        initrd = inspect_boot_file(config.initrd)
+        if initrd.st is not None:
             checks.append(_doctor_row("initrd", "ok", config.initrd))
         else:
             checks.append(_doctor_row(
                 "initrd", "fail",
-                _missing_path_detail(config, "initrd")
-                + "; set [boot] initrd in qmu.toml or pass --initrd — launch "
-                  "will fail with `Initrd not found`.",
+                _invalid_path_detail(config, "initrd", initrd)
+                + "; set [boot] initrd in qmu.toml or pass --initrd",
                 hint=_path_hint("[boot] initrd", "--initrd"),
             ))
     else:
         checks.append(_doctor_row(
             "initrd", "info", "not configured (optional; set [boot] initrd or pass --initrd)",
         ))
+
+    try:
+        resolve_cmdline(config, profile=config.profile, cmdline=config.cmdline)
+    except QMUError as exc:
+        checks.append(_doctor_row("boot profile", "fail", str(exc), hint=exc.hint))
+    else:
+        if config.cmdline is None:
+            checks.append(_doctor_row("boot profile", "ok", config.profile))
+        else:
+            checks.append(_doctor_row("boot profile", "info", "overridden by [boot] cmdline"))
 
     # Rootfs and SSH key. "Not configured" gates only when a flagless
     # `qmu launch` would actually fail on it: [boot] kernel is set and the
@@ -4304,12 +4283,15 @@ def _handle_doctor(args: argparse.Namespace) -> Result:
     harness_shaped = config.initrd is not None and config.rootfs is None
     unconfigured = "fail" if kernel_configured and not harness_shaped else "warn"
     rootfs_hint = _path_hint("[drive] rootfs", "--rootfs")
-    if config.rootfs:
-        if Path(config.rootfs).expanduser().exists():
+    rootfs_path = None
+    if config.rootfs is not None:
+        rootfs = inspect_boot_file(config.rootfs)
+        if rootfs.st is not None:
+            rootfs_path = rootfs.path
             checks.append(_doctor_row("rootfs image", "ok", config.rootfs))
         else:
             checks.append(_doctor_row(
-                "rootfs image", "fail", _missing_path_detail(config, "rootfs"),
+                "rootfs image", "fail", _invalid_path_detail(config, "rootfs", rootfs),
                 hint=rootfs_hint,
             ))
     else:
@@ -4320,15 +4302,19 @@ def _handle_doctor(args: argparse.Namespace) -> Result:
         ))
 
     key_hint = _path_hint("[ssh] key", "--ssh-key")
-    if config.ssh_key:
-        key_path = Path(config.ssh_key).expanduser()
-        if key_path.exists():
+    if config.ssh_key is not None:
+        key = inspect_boot_file(config.ssh_key)
+        if key.st is not None:
             checks.append(_doctor_row("SSH key", "ok", config.ssh_key))
-            checks.append(_ssh_key_permissions_row(config.ssh_key, key_path))
+            if not harness_shaped:
+                checks.append(_ssh_key_permissions_row(key.path, key.st))
         else:
+            detail = _invalid_path_detail(config, "ssh_key", key)
+            if harness_shaped:
+                detail += "; not needed for --harness boots"
             checks.append(_doctor_row(
-                "SSH key", "fail", _missing_path_detail(config, "ssh_key"),
-                hint=key_hint,
+                "SSH key", "warn" if harness_shaped else "fail", detail,
+                hint="omit [ssh] key for --harness boots" if harness_shaped else key_hint,
             ))
     else:
         checks.append(_doctor_row(
@@ -4376,12 +4362,9 @@ def _handle_doctor(args: argparse.Namespace) -> Result:
     libguestfs_row, appliance_runs = _check_libguestfs()
     checks.append(libguestfs_row)
 
-    # Rootfs sshd policy (#75): only an image that exists can be opened, and
-    # a missing one already has its `[!] rootfs image` row above.
-    if config.rootfs and Path(config.rootfs).expanduser().exists():
-        checks.append(_check_rootfs_sshd_policy(
-            str(Path(config.rootfs).expanduser()), appliance_runs,
-        ))
+    # Only probe a usable image; the file check above diagnosed invalid paths.
+    if rootfs_path is not None:
+        checks.append(_check_rootfs_sshd_policy(str(rootfs_path), appliance_runs))
 
     # pry (optional — only needed for `qmu gdb`)
     pry = shutil.which("pry")

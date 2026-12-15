@@ -376,6 +376,7 @@ def test_text_spill_preserves_the_bytes_in_the_artifact(
     STREAM_SPILL_BYTES go by live, the rest is diverted to a spill file that
     holds the whole output, and the pointer + preview trailer close the
     stream (they used to open a buffered one)."""
+    monkeypatch.setattr(guest, "_stdout_is_terminal", lambda: True)
     monkeypatch.setenv("QMU_TEMP_DIR", str(tmp_path / "rt"))
     body = b"\xff" + b"0" * 200_000
     wired(rc=0, stdout=GuestText(body))
@@ -461,6 +462,7 @@ def test_a_spilled_failure_keeps_its_classification_on_the_pointer(
 def test_failed_command_text_spill_keeps_the_bytes_and_the_failure(
     wired, capsysbinary, monkeypatch, tmp_path
 ):
+    monkeypatch.setattr(guest, "_stdout_is_terminal", lambda: True)
     monkeypatch.setenv("QMU_TEMP_DIR", str(tmp_path / "rt"))
     body = b"\xff" + b"0" * 200_000
     wired(rc=7, stdout=GuestText(body))
@@ -1096,6 +1098,25 @@ def test_text_mode_streamed_stdout_is_byte_identical_to_the_buffered_rendering(
 
     assert rc == 0
     assert capsysbinary.readouterr().out == buffered == body
+
+
+@pytest.mark.parametrize("size,byte,guest_rc", [
+    (40_000, b"x", 0),
+    (40_001, b"\xff", 0),
+    (65_536, b"\x00", 7),
+])
+def test_redirected_stream_never_substitutes_a_spill_pointer(
+    streaming, capsysbinary, size, byte, guest_rc
+):
+    body = byte * size
+    streaming([("stdout", body[:39_999]), ("stdout", body[39_999:])], rc=guest_rc)
+
+    rc = cli.main(["exec", "--vm", "exec-vm", "cmd"])
+
+    captured = capsysbinary.readouterr()
+    assert rc == (1 if guest_rc else 0)
+    assert captured.out == body
+    assert captured.err == (b"[exit code: 7]\n" if guest_rc else b"")
 
 
 def test_ndjson_mode_emits_chunk_events_then_the_final_envelope(streaming, capsys):

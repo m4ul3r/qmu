@@ -187,17 +187,18 @@ new VM; if both are given `--name` wins). The global `--vm` help string
 
 ## Output spilling
 
-Large outputs (>10k estimated tokens) auto-spill to a file under the
+Text-mode guest stdout and `rootfs cat` go to pipes and redirects in full.
+Otherwise large outputs (>10k estimated tokens) auto-spill to a file under the
 centralized spill root, in precedence order: `$QMU_TEMP_DIR/spills`, then
 `$XDG_RUNTIME_DIR/qmu/spills` when that XDG runtime directory is
 absolute/existing/writable/searchable, then `<platform temp>/qmu/spills`.
 Automatic spills are marked with an adjacent ownership sidecar; explicit
 `--out` paths are never marked as qmu-owned. **Callers must consume the
-printed path** — never reconstruct spill names. Under `--format text` stdout
-is `[qmu] Output spilled to <path> (~N tokens)` followed by the first 40
-lines of the text; under json/ndjson (and with `--out`, in every format) a
-pointer envelope with `artifact_path` replaces the result. The same `[qmu]
-Output spilled to <path>` line goes to stderr in every mode. The envelope's
+printed path** — never reconstruct spill names. Buffered text spills show a
+pointer then a preview; streamed terminal output shows the preview first.
+JSON/NDJSON spills and `--out` return an `artifact_path` envelope; text
+`--out` prints the path after saving the complete output. A spill also
+prints `[qmu] Output spilled to <path>` on stderr. The envelope's
 `{"token_estimate": <int>, "estimator": "chars/4"}` is a tokenizer-agnostic
 heuristic for sizing only. Shapes: `output-contract.md`.
 
@@ -218,7 +219,8 @@ project/`--config` layer loaded). `doctor --config PATH` checks that file.
 | `global config` | `[!]` when `~/.config/qmu/config.toml` exists but is invalid (it was skipped; `qmu config init` writes a *project* file and will not clear it) |
 | `kernel` | `[+]` regular file; `[!]` configured but missing — `<as written> (not found) — resolves to <abs> [<layer>]`, `CHANGE ME placeholder;` when the starter literal is unedited; `[~]` not configured (`--kernel`/`--harness` launches still work) |
 | `initrd` | same shape: `[+]` regular file; `[!]` configured but missing (launch fails with `Initrd not found`); `[i] initrd: not configured` (optional) |
-| `rootfs image`, `SSH key` | `[!]` missing/unconfigured only when `[boot] kernel` is set and the boot is not harness-shaped (`initrd` set, no `rootfs`); otherwise `[~] … not needed for --harness boots` |
+| `boot profile` | `[!]` unknown active `[boot] profile`; `[+]` built-in or user-defined profile; `[i]` an explicit `[boot] cmdline` replaces the profile |
+| `rootfs image`, `SSH key` | `[+]` regular file (including a symlink to one); `[!]` configured but missing, empty or not a file. Unset fields block only when a kernel is configured for a normal boot. With an initrd and no rootfs, a missing key is `[~]` and key permissions are not checked: `--harness` doesn't use SSH. |
 | `SSH key permissions` | `[!]` (blocking, `chmod 600 <key>` hint) when a key you own has any group/other bit (`mode=644 is group/other-accessible — OpenSSH refuses it (UNPROTECTED PRIVATE KEY FILE)`) or is unreadable; `[+]` for `0600`, `0400`, `0700` or a key another user owns |
 | `qemu-system-<arch>`, `KVM` | `[!]` binary missing / `accel=kvm` without `/dev/kvm`; `[i]` disabled by `accel=tcg` |
 | `cross compiler for <arch> (compile --host)`, `gdb-multiarch` | only when `[machine] arch` ≠ host arch; `[~]` when missing, naming `apt install gcc-<triple>` / `apt install gdb-multiarch` |

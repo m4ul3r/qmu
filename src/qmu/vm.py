@@ -9,7 +9,7 @@ import stat
 import subprocess
 import time
 import uuid
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from difflib import get_close_matches
@@ -23,38 +23,47 @@ from .qemu import native_passt_problem, probe_qemu_netdevs
 from .qmp import QMPBusyError, QMPClient, QMPError
 
 
-def _resolve_boot_file(value: str, label: str, source: str = "") -> Path:
-    """Resolve a kernel/initrd path, naming the absolute path on failure.
+@dataclass(frozen=True)
+class BootFile:
+    """One filesystem observation shared by launch and doctor. Only regular
+    files carry a stat result, reusable for the key permissions check."""
 
-    `source` is the config provenance suffix (see
-    `QMUConfig.describe_path_source`) so a value that came from a qmu.toml in
-    a parent directory is reported as the file it resolved to and the file
-    that set it, not as the bare relative string the user never typed here.
-    """
-    path = Path(value).expanduser()
+    path: Path
+    st: os.stat_result | None = None
+    problem: str = ""
+    reason: str = ""
+
+    def require(self, label: str, source: str = "") -> Path:
+        if self.st is not None:
+            return self.path
+        if self.reason:
+            message = f"{self.problem}: {self.path} ({self.reason})"
+            hint = f"ls -l {self.path}; check the path and its permissions"
+        elif self.problem == "not found":
+            message = f"{self.problem}: {self.path}"
+            hint = f"ls -l {self.path}; qmu config show names the file that set it"
+        else:
+            message = f"is {self.problem}: {self.path}"
+            hint = f"ls -l {self.path}; specify a regular file for the {label.lower()}"
+        raise QMUError(f"{label} {message}{source}", hint=hint)
+
+
+def inspect_boot_file(value: str) -> BootFile:
+    """Stat the supplied path before resolving symlinks so ELOOP and EACCES
+    aren't swallowed by exists()/is_file() or non-strict resolution."""
+    path = Path(value)
     try:
-        # Before 3.13, resolve() raises RuntimeError on a symlink loop even in
-        # non-strict mode; from 3.13 the loop surfaces as ELOOP from stat().
-        path = path.resolve()
-        mode = path.stat().st_mode
+        path = path.expanduser().absolute()
+        st = path.stat()
+        if not stat.S_ISREG(st.st_mode):
+            return BootFile(path, problem="not a regular file")
+        return BootFile(path.resolve(), st)
     except (FileNotFoundError, NotADirectoryError):
-        raise QMUError(
-            f"{label} not found: {path}{source}",
-            hint=f"ls -l {path}; qmu config show names the file that set it",
-        ) from None
+        return BootFile(path, problem="not found")
     except OSError as exc:
-        raise QMUError(
-            f"{label} not accessible: {path} ({exc.strerror}){source}",
-            hint=f"ls -l {path}; check its permissions",
-        ) from None
+        return BootFile(path, problem="not accessible", reason=exc.strerror or str(exc))
     except RuntimeError as exc:
-        raise QMUError(f"{label} not accessible: {path} ({exc}){source}") from None
-    if not stat.S_ISREG(mode):
-        raise QMUError(
-            f"{label} is not a regular file: {path}{source}",
-            hint=f"ls -l {path}; point at the image file itself",
-        )
-    return path
+        return BootFile(path, problem="not accessible", reason=str(exc))
 
 
 def _terminate_and_reap(
@@ -732,17 +741,17 @@ def resolve_cmdline(
     forced through `--cmdline` — restating the whole line is how `root=` gets
     dropped by accident.
     """
-    if profile not in config.profiles:
-        valid = ", ".join(config.profiles.keys())
-        raise QMUError(
-            f"Unknown profile '{profile}'. Valid: {valid}",
-            hint=f"pass one of --profile {valid}, or define [profiles] in qmu.toml",
-        )
-
-    resolved = config.profiles[profile] if cmdline is None else cmdline
+    if cmdline is None:
+        cmdline = config.profiles.get(profile)
+        if cmdline is None:
+            valid = ", ".join(config.profiles)
+            raise QMUError(
+                f"Unknown profile '{profile}'. Valid: {valid}",
+                hint=f"pass one of --profile {valid}, or define [profiles] in qmu.toml",
+            )
     if append:
-        resolved = f"{resolved} {append}".strip()
-    return resolved
+        cmdline = f"{cmdline} {append}".strip()
+    return cmdline
 
 
 def launch_vm(
@@ -765,17 +774,20 @@ def launch_vm(
     net_backend: str | None = None,
     harness: bool = False,
     notes: list[str] | None = None,
+    before_start: Callable[[Path | None], None] | None = None,
 ) -> VMInstance:
     """Launch a QEMU VM and return the instance.
 
     `notes`, when given, collects what a successful launch wants the caller
     to report alongside the instance (the first-QMP-connect retry note); the
     CLI mirrors it into `warnings[]`.
+    `before_start` receives the resolved implicit disk, if any. Run the
+    caller's replacement/injection exactly once after preflight, before
+    allocating ports or touching any of the named VM's artifacts.
     """
     # Validate files. Provenance only applies when the value is the one the
     # config layer resolved; a caller passing its own string gets no suffix.
-    kernel_path = _resolve_boot_file(
-        kernel,
+    kernel_path = inspect_boot_file(kernel).require(
         "Kernel",
         config.describe_path_source("kernel") if kernel == config.kernel else "",
     )
@@ -785,13 +797,11 @@ def launch_vm(
     # --drive launch that recorded the configured image it never attached was
     # reported as holding an image it did not use (and not holding the one it
     # did). Explicit --drive specs replace the implicit rootfs drive entirely;
-    # a harness launch WITHOUT --drive attaches the configured rootfs if it
-    # exists (the caller may rely on it for `root=`), so it stays recorded.
+    # a harness launch WITHOUT --drive may omit rootfs, but a configured
+    # disk is still an input (the caller may rely on it for `root=`).
     rootfs_path: Path | None = None
-    if drives:
-        pass
-    elif not harness:
-        if config.rootfs is None:
+    if not drives:
+        if config.rootfs is None and not harness:
             raise QMUError(
                 "No rootfs configured. Set [drive] rootfs in qmu.toml or pass --rootfs. "
                 "For a boot-and-die kernel (initramfs-only, kernelCTF, syzkaller repro) "
@@ -800,17 +810,10 @@ def launch_vm(
                 hint="pass --rootfs <image> (or --harness for initramfs-only kernels); "
                      "tools/mkrootfs.sh builds one",
             )
-        rootfs_path = Path(config.rootfs).expanduser().resolve()
-        if not rootfs_path.exists():
-            raise QMUError(
-                f"Rootfs image not found: {rootfs_path}"
-                f"{config.describe_path_source('rootfs')}",
-                hint=f"ls -l {rootfs_path}; qmu config show names the file that set it",
+        if config.rootfs is not None:
+            rootfs_path = inspect_boot_file(config.rootfs).require(
+                "Rootfs image", config.describe_path_source("rootfs")
             )
-    elif config.rootfs is not None:
-        candidate = Path(config.rootfs).expanduser().resolve()
-        if candidate.exists():
-            rootfs_path = candidate
 
     key_path: Path | None = None
     if not harness:
@@ -819,17 +822,13 @@ def launch_vm(
                 "No SSH key configured. Set [ssh] key in qmu.toml or pass --ssh-key",
                 hint="qmu config init (writes a starter [ssh] key); or pass --ssh-key <key>",
             )
-        key_path = Path(config.ssh_key).expanduser().resolve()
-        if not key_path.exists():
-            raise QMUError(
-                f"SSH key not found: {key_path}{config.describe_path_source('ssh_key')}",
-                hint=f"ls -l {key_path}; qmu config show names the file that set it",
-            )
+        key_path = inspect_boot_file(config.ssh_key).require(
+            "SSH key", config.describe_path_source("ssh_key")
+        )
 
     initrd_path: Path | None = None
     if initrd is not None:
-        initrd_path = _resolve_boot_file(
-            initrd,
+        initrd_path = inspect_boot_file(initrd).require(
             "Initrd",
             config.describe_path_source("initrd") if initrd == config.initrd else "",
         )
@@ -847,6 +846,9 @@ def launch_vm(
         no_net=no_net,
         harness=harness,
     )
+
+    if before_start is not None:
+        before_start(rootfs_path)
 
     idir = instances_dir()
     idir.mkdir(parents=True, exist_ok=True)
