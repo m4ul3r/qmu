@@ -2336,16 +2336,21 @@ def _handle_wait(args: argparse.Namespace) -> Result:
         start + args.timeout if args.timeout is not None else None
     )
 
-    daemon = _daemon_state(inst)
-    if daemon is not None:
-        return _wait_via_daemon(args, inst, daemon, start=start, deadline=deadline)
-    return _wait_standalone(args, inst, start=start, deadline=deadline, warnings=[])
+    # Both backends read the final receipt in this client. Pin it before
+    # daemon discovery and keep it across any handoff to standalone polling.
+    tail = SerialTail(inst.serial_log)
+    with tail.follow(lambda: instance_alive(inst), optional=True):
+        daemon = _daemon_state(inst)
+        if daemon is not None:
+            return _wait_via_daemon(args, inst, daemon, tail=tail, start=start, deadline=deadline)
+        return _wait_standalone(args, inst, tail=tail, start=start, deadline=deadline, warnings=[])
 
 
 def _wait_standalone(
     args: argparse.Namespace,
     inst: Any,
     *,
+    tail: SerialTail,
     start: float,
     deadline: float | None,
     warnings: list[str],
@@ -2364,7 +2369,6 @@ def _wait_standalone(
     """
     reason = "timeout"
     stopped = False
-    crash: str | None = None
     guest: str | None = None
     probe: _QMPProbe | None = None
     qemu_status = "unknown"
@@ -2411,11 +2415,6 @@ def _wait_standalone(
                 warnings.append(reset_warning)
         return panicked
 
-    def terminal_panic_report() -> str | None:
-        return _settled_crash(inst, boot_offset) or extract_crash(
-            inst.serial_log, start_offset=boot_offset
-        )
-
     while True:
         # The recorded process identity is the only terminal authority. Checked
         # first so --timeout 0 is "check once, then time out".
@@ -2430,7 +2429,7 @@ def _wait_standalone(
         if scan_console():
             reason = _WAIT_REASON_TERMINAL_PANIC
             guest = GUEST_PANICKED
-            crash = terminal_panic_report()
+            _settle_console(inst)
             break
 
         probe = _query_qmp(inst)
@@ -2488,13 +2487,10 @@ def _wait_standalone(
         if scan_console():
             reason = _WAIT_REASON_TERMINAL_PANIC
             guest = GUEST_PANICKED
-            crash = terminal_panic_report()
+            _settle_console(inst)
 
     elapsed = time.monotonic() - start
     if stopped:
-        # The guest may have rebooted between the last scan and its exit.
-        boot_offset = last_boot_offset(inst.serial_log, start_offset=boot_offset)
-        crash = extract_crash(inst.serial_log, start_offset=boot_offset)
         # No process, no guest axis: `unknown` here read as "qmu could not
         # tell", when the honest answer is that there is nothing to classify.
         guest = None
@@ -2510,10 +2506,10 @@ def _wait_standalone(
         args, inst,
         stopped=stopped, reason=reason, elapsed=elapsed, guest=guest,
         guest_detail=guest_detail,
-        crash=crash, qmp_state=probe.state if probe is not None else None,
+        qmp_state=probe.state if probe is not None else None,
         qemu_status=qemu_status,
         last_event=last_event, event_data=event_data,
-        console_tail=_console_tail(inst.serial_log, boot_offset),
+        tail=tail, boot_offset=boot_offset,
         warnings=warnings,
     )
 
@@ -2621,7 +2617,7 @@ def _daemon_wait_request(
 
 def _wait_via_daemon(
     args: argparse.Namespace, inst: Any, state: dict[str, Any], *,
-    start: float, deadline: float | None,
+    tail: SerialTail, start: float, deadline: float | None,
 ) -> Result:
     """Bare `wait` served by the daemon's event stream instead of a poll loop.
 
@@ -2641,7 +2637,7 @@ def _wait_via_daemon(
         daemon_client.mark_released(inst.vm_id)
         warnings.append(released.note)
         return _wait_standalone(
-            args, inst, start=start, deadline=deadline, warnings=warnings,
+            args, inst, tail=tail, start=start, deadline=deadline, warnings=warnings,
             last_event=released.last_event, event_data=released.event_data,
         )
     stopped = bool(reply.get("stopped"))
@@ -2655,17 +2651,12 @@ def _wait_via_daemon(
     last_event = reply.get("last_event")
     event_data = reply.get("event_data")
 
-    crash: str | None = None
     guest: str | None = None
     guest_detail: str | None = None
     if reason == _WAIT_REASON_TERMINAL_PANIC:
         guest = GUEST_PANICKED
-        crash = _settled_crash(inst, boot_offset) or extract_crash(
-            inst.serial_log, start_offset=boot_offset
-        )
+        _settle_console(inst)
     if stopped:
-        boot_offset = last_boot_offset(inst.serial_log, start_offset=boot_offset)
-        crash = extract_crash(inst.serial_log, start_offset=boot_offset)
         guest = None
     elif guest is None:
         probe = _probe_from_daemon({**state, **{
@@ -2678,9 +2669,9 @@ def _wait_via_daemon(
     return _finish_wait(
         args, inst,
         stopped=stopped, reason=reason, elapsed=elapsed, guest=guest,
-        guest_detail=guest_detail, crash=crash, qmp_state=QMP_DAEMON,
+        guest_detail=guest_detail, qmp_state=QMP_DAEMON,
         qemu_status=qemu_status, last_event=last_event, event_data=event_data,
-        console_tail=_console_tail(inst.serial_log, boot_offset),
+        tail=tail, boot_offset=boot_offset,
         warnings=warnings,
     )
 
@@ -2689,23 +2680,6 @@ def _wait_via_daemon(
 # prints its marker and powers off; without this the only evidence of a
 # successful run was a log that the harness auto-clean had already removed.
 _CONSOLE_TAIL_LINES = 20
-
-
-def _console_tail(log_path: str | None, start: int) -> list[str]:
-    """The last `_CONSOLE_TAIL_LINES` lines of the current boot's console."""
-    if not log_path:
-        return []
-    try:
-        with Path(log_path).open("rb") as stream:
-            size = os.fstat(stream.fileno()).st_size
-            stream.seek(start if 0 <= start <= size else 0)
-            text = stream.read().decode("utf-8", errors="replace")
-    except OSError:
-        return []
-    lines = [line.rstrip("\r") for line in text.splitlines()]
-    while lines and not lines[-1].strip():
-        lines.pop()
-    return lines[-_CONSOLE_TAIL_LINES:]
 
 
 def _wait_already_stopped(args: argparse.Namespace, inst: Any) -> Result:
@@ -2718,14 +2692,12 @@ def _wait_already_stopped(args: argparse.Namespace, inst: Any) -> Result:
     last boot — a `panic=N` guest's earlier panics were never in this
     payload, so deleting the log lost them for good (#214).
     """
-    scope = current_boot_offset(inst.serial_log, inst.guest_epoch_serial_offset)
-    crash = extract_crash(inst.serial_log, start_offset=scope)
     return _finish_wait(
         args, inst,
         stopped=True, reason=_WAIT_REASON_ALREADY_STOPPED, elapsed=0.0,
-        guest=None, guest_detail=None, crash=crash, qmp_state=None,
+        guest=None, guest_detail=None, qmp_state=None,
         qemu_status="unknown", last_event=None, event_data=None,
-        console_tail=_console_tail(inst.serial_log, scope),
+        tail=SerialTail(inst.serial_log), boot_offset=inst.guest_epoch_serial_offset or 0,
     )
 
 
@@ -2747,12 +2719,12 @@ def _finish_wait(
     elapsed: float,
     guest: str | None,
     guest_detail: str | None,
-    crash: str | None,
     qmp_state: str | None,
     qemu_status: str,
     last_event: str | None,
     event_data: Any,
-    console_tail: list[str],
+    tail: SerialTail,
+    boot_offset: int,
     warnings: Sequence[str] = (),
 ) -> Result:
     """Render one bare-`wait` outcome and map it to the exit code.
@@ -2761,6 +2733,10 @@ def _finish_wait(
     3 — the guest took a terminal panic while its QEMU process lives on.
     124 — the deadline passed with the process alive and the guest not gone.
     """
+    crash, console_tail = tail.receipt(
+        boot_offset, lines=_CONSOLE_TAIL_LINES, stopped=stopped,
+        panicked=reason == _WAIT_REASON_TERMINAL_PANIC,
+    )
     # Operator typos are still worth a line here; the profile bucket is never
     # printed by any command.
     _unknown_params = _warn_unknown_kernel_params(inst)
@@ -2864,8 +2840,8 @@ _CRASH_SETTLE_INTERVAL = 0.2
 _CRASH_SETTLE_MAX = 3.0
 
 
-def _settled_crash(inst: Any, start_offset: int, *, tail: SerialTail | None = None) -> str | None:
-    """Re-extract a crash once the serial log stops growing.
+def _settle_console(inst: Any) -> None:
+    """Wait until the serial log stops growing before extracting a crash.
 
     Bounded: a guest that keeps printing forever must not stall the wait.
     """
@@ -2877,9 +2853,6 @@ def _settled_crash(inst: Any, start_offset: int, *, tail: SerialTail | None = No
         if current == previous:
             break
         previous = current
-    if tail is not None:
-        return tail.crash(start_offset)
-    return extract_crash(inst.serial_log, start_offset=start_offset)
 
 
 def _wait_for_pattern(args: argparse.Namespace) -> Result:
@@ -2998,7 +2971,8 @@ def _pattern_wait_standalone(
             # visible several hundred ms before the panic epilogue that follows
             # it, so extracting immediately returns whichever half had landed.
             # Let the log settle first, or `crash` is a flake.
-            crash = _settled_crash(inst, start_offset, tail=tail)
+            _settle_console(inst)
+            crash = tail.crash(start_offset)
             reason = "crash"
             break
 
@@ -3176,8 +3150,8 @@ def _pattern_wait_via_daemon(
     terminal_panic_seen = bool(reply.get("terminal_panic_seen"))
     crash: str | None = None
     if reason == "crash":
-        crash = _settled_crash(inst, start_offset, tail=tail)
-    elif reason == "process_exited":
+        _settle_console(inst)
+    if reason in ("crash", "process_exited"):
         crash = tail.crash(start_offset)
     # A timeout can end paused even without a debugger. A busy or lost
     # connection cannot establish a current halt.

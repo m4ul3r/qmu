@@ -121,6 +121,9 @@ harness guest has console output in this boot and `null` once QEMU has
 exited (never `"unknown"` for an exited VM). Text mode prints the tail under
 `Console tail:` when QEMU exited without a crash — that, or `matched_line`
 from a `--pattern` wait, is the receipt for a successful harness run.
+An in-flight wait keeps the log open: a concurrent clean `kill` can remove
+the file but not the wait's final report or tail. For later `log` or `crash`
+commands, use `kill --no-clean`.
 
 | Exit | `reason` | Meaning |
 |---|---|---|
@@ -208,5 +211,5 @@ only the `--pattern` codes; the bare-wait table above is the contract.
 | `0` | matched; `matched_line`, `scan_offset`, `scan_scope` |
 | `3` | a terminal panic appeared first (`crash`); a *survived* Oops does not abort; `--ignore-crash` suppresses even the terminal abort |
 | `1` | the VM exited without the pattern and without terminal-panic evidence (a survived report stays in `crash`); or `reason: "debugger_stop"`: the guest halted at a breakpoint/watchpoint/step stop (QEMU `debug`), with `guest_state: "paused"`, `qemu_status` and the resume `hint` |
-| `124` | `--timeout` elapsed with the VM running (a `--gdb` guest halted at the end adds `guest_state: "paused"`, `qemu_status` and the resume `hint`) |
+| `124` | `--timeout` elapsed while QEMU was alive. An observed halt, with or without `--gdb`, adds `guest_state: "paused"`, `qemu_status` and a recovery `hint`. |
 | `4` | `inconclusive: true`: the serial log is missing or unreadable — on a running VM (removed from under it) as on a stopped one (`error`, `error_type`, `serial_log`; text `[qmu] Error: Cannot inspect serial log … inconclusive.` on stderr). Never the exit 1 of a genuine no-match, nor a `124` timeout |

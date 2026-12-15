@@ -679,6 +679,7 @@ def test_kill_ends_in_flight_bare_and_pattern_waits_promptly(flags, daemon_env, 
     bare_res, pattern_res = bare.finish(), pattern.finish()
     assert bare_res.exit_code == 0 and bare_res.data["reason"] == "process_exited", bare_res.data
     assert bare_res.data["stopped"] is True and bare_res.data["qmp"] == "daemon"
+    assert bare_res.data["console_tail"][-1] == "booting"
     assert pattern_res.exit_code == 1 and pattern_res.data["reason"] == "process_exited", pattern_res.data
     assert pattern_res.data["matched"] is False
     assert "kill --no-clean" in pattern_res.data["hint"]

@@ -228,6 +228,45 @@ def test_wait_reports_the_crash_of_a_process_that_exited(
     assert payload["console_tail"][-1] == TERMINAL_PANIC.rstrip("\n").splitlines()[-1]
 
 
+@pytest.mark.parametrize("backend", ["standalone", "daemon", "released"])
+@pytest.mark.parametrize("final", ["done", TERMINAL_PANIC])
+def test_clean_kill_keeps_the_last_boot_receipt(
+    backend, final, monkeypatch, capsys, tmp_path
+):
+    """The last write and unlink both occur after subscription, before the verdict."""
+    inst = _instance(tmp_path)
+    log = Path(inst.serial_log)
+    alive = True
+
+    def exit_and_clean():
+        nonlocal alive
+        with log.open("a") as stream:
+            stream.write(BOOT + final)
+        alive = False
+        log.unlink()
+
+    def daemon_reply(*args, **kwargs):
+        exit_and_clean()
+        if backend == "released":
+            raise lifecycle._WaitReleased("released")
+        return {"reason": "process_exited", "stopped": True, "boot_offset": 0}
+
+    def last_probe():
+        exit_and_clean()
+        return "running"
+
+    if backend != "standalone":
+        monkeypatch.setattr(lifecycle, "_daemon_state", lambda inst: {})
+        monkeypatch.setattr(lifecycle, "_daemon_wait_request", daemon_reply)
+    rc, payload, *_ = _invoke_wait(
+        monkeypatch, capsys, tmp_path, inst=inst, alive=lambda now: alive,
+        statuses=[last_probe], serial=BOOT + SURVIVED_OOPS + "old boot\n",
+    )
+    assert rc == 0 and payload["reason"] == "process_exited"
+    assert payload["console_tail"] == (BOOT + final).splitlines()
+    assert payload["crash"] == (TERMINAL_PANIC if final == TERMINAL_PANIC else None)
+
+
 def test_wait_non_harness_exit_does_not_auto_clean(monkeypatch, capsys, tmp_path):
     rc, payload, _, _, _, remove_calls = _invoke_wait(
         monkeypatch, capsys, tmp_path, alive=[False], harness=False,

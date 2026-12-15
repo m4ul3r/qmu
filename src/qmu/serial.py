@@ -243,13 +243,21 @@ class SerialTail:
         self._pinned: tuple[BinaryIO, Callable[[], bool]] | None = None
 
     @contextmanager
-    def follow(self, alive: Callable[[], bool]) -> Iterator[SerialTail]:
+    def follow(self, alive: Callable[[], bool], *, optional: bool = False) -> Iterator[SerialTail]:
         """Keep this VM's log readable through cleanup after its exit (#260).
 
         An open descriptor survives unlink. While QEMU is alive the path
         must still identify the log: losing it is inconclusive, not EOF.
         """
-        with self.path.open("rb") as stream:
+        try:
+            stream = self.path.open("rb")
+        except OSError:
+            if not optional:
+                raise
+            # Bare wait can still establish process exit without a log.
+            yield self
+            return
+        with stream:
             self._pinned = stream, alive
             try:
                 yield self
@@ -304,6 +312,32 @@ class SerialTail:
         if self._pinned is None:
             return extract_crash(self.path, start_offset=start_offset)
         return _crash_from_stream(self._pinned[0], start_offset)
+
+    def receipt(
+        self, start_offset: int, *, lines: int, stopped: bool, panicked: bool
+    ) -> tuple[str | None, list[str]]:
+        """Bare wait's report and tail, from one read of the original log.
+
+        A guest can print a new boot banner and exit between polls. Re-scope
+        the final bytes before looking for a report, even after a clean kill
+        has unlinked the log. A timeout only needs the tail.
+        """
+        try:
+            if self._pinned is not None:
+                chunk = _read_scope(self._pinned[0], start_offset)
+            else:
+                with self.path.open("rb") as stream:
+                    chunk = _read_scope(stream, start_offset)
+        except OSError:
+            return None, []
+        if stopped:
+            chunk = chunk[_last_boot_index(chunk):]
+        text = chunk.decode("utf-8", errors="replace")
+        tail = text.splitlines()
+        crash = _crash_from_text(text, tail) if stopped or panicked else None
+        while tail and not tail[-1].strip():
+            tail.pop()
+        return crash, tail[-lines:]
 
     def peek_fragment(self) -> str | None:
         """The withheld trailing fragment, left in place; None when empty.
@@ -406,12 +440,18 @@ def extract_crash(
         return None
 
 
-def _crash_from_stream(stream: BinaryIO, start_offset: int) -> str | None:
+def _read_scope(stream: BinaryIO, start_offset: int) -> bytes:
     size = os.fstat(stream.fileno()).st_size
     stream.seek(start_offset if 0 <= start_offset <= size else 0)
-    text = stream.read().decode("utf-8", errors="replace")
+    return stream.read()
 
-    tail = text.splitlines()
+
+def _crash_from_stream(stream: BinaryIO, start_offset: int) -> str | None:
+    text = _read_scope(stream, start_offset).decode("utf-8", errors="replace")
+    return _crash_from_text(text, text.splitlines())
+
+
+def _crash_from_text(text: str, tail: list[str]) -> str | None:
     if not tail:
         return None
 
@@ -759,10 +799,14 @@ def last_boot_offset(log_path: str | Path, *, start_offset: int = 0) -> int:
     except OSError:
         return start_offset
 
-    last = None
+    return offset + _last_boot_index(chunk)
+
+
+def _last_boot_index(chunk: bytes) -> int:
+    index = 0
     for match in _BOOT_BANNER.finditer(chunk):
-        last = match
-    return offset + last.start() if last is not None else offset
+        index = match.start()
+    return index
 
 
 def count_boot_banners(
