@@ -20,13 +20,15 @@ verification lives.
 from __future__ import annotations
 
 import json
+import shlex
+from pathlib import Path
 
 import pytest
 
 from qmu import cli
-from qmu.commands import lifecycle, run
-from qmu.instance import VMInstance
-from qmu.ssh import GuestText, SSHError
+from qmu.commands import guest, lifecycle, run
+from qmu.instance import VMInstance, save_instance
+from qmu.ssh import PROBE_AUTH_FAILED, GuestText, SSHAborted, SSHAuthError, SSHError
 
 # Captured before any test stubs it: the fixture replaces this seam with a
 # no-op, and the --no-replace test needs the real guard back.
@@ -175,6 +177,102 @@ def test_non_zero_guest_command_exits_1_and_still_reaps(harness):
 
     assert rc == 1
     assert state["kills"] == [True]
+
+
+@pytest.mark.parametrize("delivery", ["inline", "spill", "out"])
+def test_reaped_guest_exit_hint_survives_json_delivery(
+    harness, capsys, tmp_path, monkeypatch, delivery
+):
+    install, _ = harness
+    monkeypatch.setenv("QMU_TEMP_DIR", str(tmp_path))
+    stdout = "x" * 50_000 if delivery == "spill" else ""
+    install(run_result=(7, stdout, ""))
+    extra = ["--out", str(tmp_path / "result.json")] if delivery == "out" else []
+
+    assert cli.main(_argv("--format", "json", *extra, "exit 7")) == 1
+    payload = json.loads(capsys.readouterr().out)
+    if delivery != "inline":
+        stored = json.loads(Path(payload["artifact_path"]).read_text())
+        assert payload["hint"] == stored["hint"]
+        assert stored["stdout"] == stdout
+    assert payload["ok"] is False and payload["exit_code"] == 7
+    hint = payload["hint"]
+    assert "exited 7" in hint and "stderr" in hint and "--keep" in hint
+    assert "--vm" not in hint and "qmu exec" not in hint
+
+
+@pytest.mark.parametrize("alive", [True, False])
+def test_keep_guest_exit_recommends_only_available_diagnostics(harness, capsys, alive):
+    install, state = harness
+    install(run_result=(7, "", "failed"), alive=alive, serial_text="this guest\n")
+    name = "daily check"
+    state["inst"].vm_id = name
+    save_instance(state["inst"])
+
+    assert cli.main(_argv("--format", "json", "--name", name, "--keep", "exit 7")) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["vm_id"] == name and payload["exit_code"] == 7
+    assert payload["stderr"] == "failed"
+    hint = payload["hint"]
+    if alive:
+        assert "qmu exec --vm 'daily check' 'dmesg | tail -n 30'" in hint
+    else:
+        assert "qmu exec" not in hint and "qmu kill" not in hint
+        # Copy the actual read-only recovery, including its shell quoting.
+        command = shlex.split(hint[hint.index("qmu log"):])
+        assert cli.main(command[1:]) == 0
+        assert capsys.readouterr().out == "this guest\n"
+
+
+@pytest.mark.parametrize("fmt", ["text", "json"])
+def test_reaped_halt_does_not_offer_to_resume_the_guest(harness, capsys, tmp_path, fmt):
+    install, _ = harness
+    install(run_raises=SSHAborted(
+        "halted", detached_output=tmp_path / "partial", stdout="out", stderr="err"
+    ))
+
+    assert cli.main(_argv("--format", fmt, "id")) == 1
+    captured = capsys.readouterr()
+    if fmt == "json":
+        payload = json.loads(captured.out)
+        assert payload["guest_state"] == "paused" and payload["vm_state"] == "reaped"
+        advice = payload["hint"]
+        assert "--keep" in advice
+    else:
+        assert captured.out == "out" and captured.err.startswith("err")
+        advice = captured.err
+    assert "halted" in advice and "qmu cont" not in advice
+    assert "still running" not in advice
+
+
+@pytest.mark.parametrize("at_boot", [True, False])
+def test_refused_login_after_cleanup_has_no_kill_step(harness, capsys, at_boot):
+    install, state = harness
+    ssh = install(ready=not at_boot, run_result=(255, "", ""))
+    ssh.last_probe = PROBE_AUTH_FAILED
+    ssh.last_client_log = "Permission denied (publickey)."
+    ssh.auth_error = lambda stderr=None: SSHAuthError(
+        "login refused", user="root", key_path=state["inst"].ssh_key
+    )
+
+    assert cli.main(_argv("--format", "json", "--ssh-timeout", "0", "id")) == 4
+    payload = json.loads(capsys.readouterr().out)
+    assert state["kills"] == [False] and payload["ssh_status"] == "auth-failed"
+    assert "[ssh]" in payload["hint"] and "qmu kill" not in payload["hint"]
+
+
+def test_stopped_after_severed_session_does_not_suggest_a_live_retry(
+    harness, capsys, monkeypatch
+):
+    install, _ = harness
+    install(run_result=(255, "", ""))
+    monkeypatch.setattr(guest, "_severed_by", lambda inst, started_at: "snapshot load")
+
+    assert cli.main(_argv("--format", "json", "id")) == 4
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["exit_code"] is None and payload["severed_by"] == "snapshot load"
+    assert "snapshot load" in payload["hint"] and "qmu log --vm run-vm" in payload["hint"]
+    assert "re-run it on the restored guest" not in payload["hint"]
 
 
 def test_crash_during_the_command_exits_3_and_preserves_state(harness, capsys):
@@ -436,6 +534,7 @@ def test_json_envelope_on_a_crash_reports_preserved_state(harness, capsys):
     assert "Kernel panic" in payload["crash"]
     assert payload["state_preserved"] is True
     assert payload["vm_state"] == "stopped (state preserved)"
+    assert "qmu crash --vm run-vm" in payload["hint"]
 
 
 # --- parser surface --------------------------------------------------------
@@ -695,9 +794,20 @@ def test_healthy_command_timeout_is_124_not_a_crash(harness, capsys):
     assert payload["exit_code"] is None
     assert payload["stdout"] == "partial\n"
     assert payload["stderr"] == "progress\n"
+    assert "--timeout" in payload["hint"] and "qmu log --vm run-vm" in payload["hint"]
     # Nothing crashed, but the run did not succeed either: the VM is preserved
     # so the caller can look at what the command was stuck on.
     assert state["kills"] == [False]
+
+
+def test_timeout_text_distinguishes_last_probe_from_retained_logs(harness, capsys):
+    install, _ = harness
+    install(run_raises=SSHError("SSH command timed out after 1s: sleep 10", stdout="partial"))
+    assert cli.main(_argv("--timeout", "1", "sleep 10")) == 124
+    captured = capsys.readouterr()
+    assert captured.out == "partial"
+    assert "answered the SSH probe" in captured.err and "still reachable" not in captured.err
+    assert "stopped (state preserved)" in captured.err and "qmu log --vm run-vm" in captured.err
 
 
 def test_no_net_is_accepted_and_forwarded(harness):
@@ -742,4 +852,5 @@ def test_no_replace_refuses_to_launch_over_a_live_namesake(monkeypatch, harness,
     assert state["launched"] is False          # nothing was booted over it
     err = capsys.readouterr().err
     assert "already running" in err
-    assert "qmu kill --vm run-vm" in err
+    assert "different --name" in err and "--no-replace" in err
+    assert "qmu status --vm run-vm" in err and "qmu kill" not in err

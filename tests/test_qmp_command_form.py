@@ -61,8 +61,11 @@ def qmp(monkeypatch):
     return fake
 
 
-def test_bare_method_name_is_passed_through(qmp):
-    assert cli.main(["qmp", "query-status"]) == 0
+def test_bare_method_name_is_passed_through(qmp, capsys):
+    assert cli.main(["--format", "ndjson", "qmp", "query-status"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True and payload["vm_id"] == "dev"
+    assert payload["result"] == {"status": "running"}
     assert qmp.calls == [("query-status", None)]
 
 
@@ -370,6 +373,7 @@ def test_state_error_json_envelope_names_the_reply_class(erroring, capsys):
     assert cli.main(["--format", "json", "qmp", "device_del"]) == 1
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is False
+    assert payload["vm_id"] == "dev"
     assert payload["error_type"] == "QMUError"
     assert "DeviceNotFound" in payload["error"]
     assert "Device 'nope' not found" in payload["error"]
@@ -382,6 +386,7 @@ def test_command_not_found_json_envelope_is_the_caller_error_class(
     assert cli.main(["--format", "json", "qmp", "x"]) == 1
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is False
+    assert payload["vm_id"] == "dev"
     assert payload["error_type"] == "QMUError"
 
 

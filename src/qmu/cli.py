@@ -107,7 +107,9 @@ class _VersionAction(argparse.Action):
         super().__init__(option_strings, dest=dest, nargs=0, help=kwargs.get("help"))
 
     def __call__(self, parser, namespace, values, option_string=None):
-        fmt = getattr(namespace, "format", None) or "text"
+        # This action exits during parsing, before a caller can override
+        # the parsed format for ordinary commands.
+        fmt = getattr(namespace, "_managed_format", namespace.format)
         if fmt == "text":
             sys.stdout.write(f"qmu {VERSION}\n")
         else:
@@ -246,7 +248,7 @@ def _usage_hint(exc: _UsageError, argv: list[str]) -> str | None:
     return None
 
 
-def _emit_usage_error(exc: _UsageError, argv: list[str]) -> NoReturn:
+def _emit_usage_error(exc: _UsageError, argv: list[str], fmt: str) -> NoReturn:
     """Report a usage error, then exit 2 exactly as argparse would have.
 
     Text mode reproduces argparse's own output (usage, then
@@ -260,7 +262,6 @@ def _emit_usage_error(exc: _UsageError, argv: list[str]) -> NoReturn:
     `ok: false` envelope carries a hint) and text mode stays as argparse
     prints it.
     """
-    fmt = _requested_format(argv)
     usage = exc.parser.format_usage()
     hint = _usage_hint(exc, argv)
     if fmt == "text":
@@ -287,7 +288,7 @@ def _emit_usage_error(exc: _UsageError, argv: list[str]) -> NoReturn:
     exc.parser.exit(2)
 
 
-def _parse(argv: list[str]) -> argparse.Namespace | None:
+def _parse(argv: list[str], *, managed_format: str | None = None) -> argparse.Namespace | None:
     """Parse `argv` into a dispatchable namespace.
 
     A usage error is reported as argparse would and raises ``SystemExit(2)``
@@ -303,16 +304,19 @@ def _parse(argv: list[str]) -> argparse.Namespace | None:
     reset_coherence_warnings()
     reset_autoselection()
     parser = build_parser()
+    if managed_format is not None:
+        parser.set_defaults(_managed_format=managed_format)
     try:
         args = parser.parse_args(argv)
     except _UsageError as exc:
-        _emit_usage_error(exc, argv)
+        _emit_usage_error(exc, argv, managed_format or _requested_format(argv))
 
     if not args.subcommand or getattr(args, "handler", None) is None:
-        if _requested_format(argv) == "text":
+        fmt = managed_format or _requested_format(argv)
+        if fmt == "text":
             parser.print_help()
             return None
-        _emit_usage_error(_UsageError(parser, "a subcommand is required"), argv)
+        _emit_usage_error(_UsageError(parser, "a subcommand is required"), argv, fmt)
     return args
 
 

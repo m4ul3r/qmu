@@ -11,6 +11,10 @@ json`). `--vm` and `--out` are accepted in both positions too. `qmu --version`
 (and `qmu version`) prints `qmu <ver>`; under `--format json` given before it,
 `{"ok": true, "version": "…"}`.
 
+Once a single VM is resolved its `vm_id` stays in structured results, including
+snapshot successes, raw `qmp`/`monitor` replies, and SSH preflight refusals.
+Read it from the envelope, not QEMU's own `result` or `output`.
+
 ## The envelope
 
 Under `json`/`ndjson`, every command that gets past argument parsing emits one

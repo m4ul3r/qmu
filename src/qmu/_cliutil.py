@@ -34,6 +34,8 @@ from .instance import (
     autoselected_vm,
     is_pid_alive,
     remove_instance,
+    selected_vm_id,
+    vm_selector,
 )
 from .output import release_closed_streams, write_bytes_result, write_output_result
 from .qmp import QMPBusyError, QMPClient, QMPError
@@ -83,7 +85,7 @@ def forward_label(forward: dict[str, Any]) -> str:
     return f"{forward['host']}:{forward['host_port']} -> guest:{forward['guest_port']}"
 
 
-def _auth_refused_hint(inst: VMInstance) -> str:
+def _auth_refused_hint(inst: VMInstance, *, running: bool = True) -> str:
     """Recovery for sshd refusing the VM's recorded user/key (#158).
 
     The account is fixed at launch from `[ssh] user`, so the fix is a
@@ -92,10 +94,11 @@ def _auth_refused_hint(inst: VMInstance) -> str:
     the root login.
     """
     user = inst.ssh_user
+    stop = f"qmu kill {vm_selector(inst.vm_id)}, " if running else ""
     hint = (
         f"The guest booted and sshd answers, but refuses user '{user}' with "
         f"key {inst.ssh_key}. The user is recorded at launch from [ssh] user: "
-        f"qmu kill --vm {inst.vm_id}, fix [ssh] user/key in qmu.toml to an "
+        f"{stop}fix [ssh] user/key in qmu.toml to an "
         "account the image accepts (root for qmu-built rootfs), then relaunch."
     )
     if user != "root":
@@ -119,15 +122,15 @@ def _auth_refused_error(
 
 def _require_ssh(inst: VMInstance) -> None:
     """Raise QMUError if `inst` has no SSH (harness mode, --no-net, unconfigured)."""
-    serial_only = (
-        f"qmu log --vm {inst.vm_id} --tail 50; qmu wait --vm {inst.vm_id}; "
-        f"qmu crash --vm {inst.vm_id}"
-    )
+    if not inst.harness and inst.ssh_port is not None and inst.ssh_key is not None:
+        return
+    selector = vm_selector(inst.vm_id)
+    serial_only = f"qmu log {selector} --tail 50; qmu wait {selector}; qmu crash {selector}"
     if inst.harness:
         raise QMUError(
             f"VM '{inst.vm_id}' is harness-mode (no SSH). "
             f"Use 'qmu log', 'qmu crash', 'qmu qmp', or 'qmu wait' instead.",
-            hint=serial_only,
+            hint=serial_only, vm_id=inst.vm_id,
         )
     if inst.ssh_port is None:
         # A non-harness VM with no port was launched with --no-net and no
@@ -137,13 +140,14 @@ def _require_ssh(inst: VMInstance) -> None:
             "it has no SSH endpoint. Relaunch with --ssh-port N and a matching "
             "hostfwd, or without --no-net.",
             hint=f"{serial_only}; or relaunch with --ssh-port N",
+            vm_id=inst.vm_id,
         )
-    if inst.ssh_key is None:
-        raise QMUError(
-            f"VM '{inst.vm_id}' has no SSH key recorded (no SSH). "
-            f"Use 'qmu log', 'qmu crash', 'qmu qmp', or 'qmu wait' instead.",
-            hint=f"{serial_only}; or relaunch with --ssh-key <key>",
-        )
+    raise QMUError(
+        f"VM '{inst.vm_id}' has no SSH key recorded (no SSH). "
+        f"Use 'qmu log', 'qmu crash', 'qmu qmp', or 'qmu wait' instead.",
+        hint=f"{serial_only}; or relaunch with --ssh-key <key>",
+        vm_id=inst.vm_id,
+    )
 
 
 def _qmp_ctx(inst: VMInstance) -> Any:
@@ -435,7 +439,7 @@ def render(args: argparse.Namespace, result: Result) -> int:
 # It is deliberately neutral (no `qmu doctor`: most failed Results are guest/
 # caller conditions doctor does not check) and a test pins that the known
 # producers do NOT rely on it.
-_BACKSTOP_HINT = "qmu status --vm {vm}; qmu log --vm {vm} --tail 50"
+_BACKSTOP_HINT = "qmu status {selector}; qmu log {selector} --tail 50"
 
 
 def _with_backstop_hint(data: Any, args: argparse.Namespace) -> Any:
@@ -444,7 +448,7 @@ def _with_backstop_hint(data: Any, args: argparse.Namespace) -> Any:
         and data.get("ok") is False
         and not data.get("hint")
     ):
-        return {**data, "hint": _BACKSTOP_HINT.format(vm=_vm_for_hint(args))}
+        return {**data, "hint": _BACKSTOP_HINT.format(selector=_selector_for_hint(args))}
     return data
 
 
@@ -567,10 +571,11 @@ def _stopped_guest_payload(
     vCPU halts again at once, and attaching a debugger is what clears it (#237).
     """
     resume = debugger_resume(inst, qemu_status)
+    selector = vm_selector(inst.vm_id)
     if qemu_status == "restore-vm":
         recovery = (
-            f"qmu snapshot load <known-good> --vm {inst.vm_id}, or "
-            f"qmu kill --vm {inst.vm_id} and relaunch"
+            f"qmu snapshot load <known-good> {selector}, or "
+            f"qmu kill {selector} and relaunch"
         )
         hint = (
             f"VM '{inst.vm_id}' is restore-vm: the last snapshot load failed "
@@ -587,20 +592,20 @@ def _stopped_guest_payload(
         command, gloss = resume
         hint = (
             f"VM '{inst.vm_id}' is {qemu_status}: a debugger holds this stop. "
-            f"Resume with: {command}{gloss}. Not qmu cont --vm {inst.vm_id}: "
+            f"Resume with: {command}{gloss}. Not qmu cont {selector}: "
             f"{CONT_BEHIND_DEBUGGER}."
         )
         text = [
             f"VM '{inst.vm_id}' is {qemu_status} (vCPU halted by a debugger).",
             f"Resume with: {command}{gloss}",
-            f"Do not: qmu cont --vm {inst.vm_id} "
+            f"Do not: qmu cont {selector} "
             f"({CONT_BEHIND_DEBUGGER.removeprefix('`qmu cont` ')})",
         ]
     elif orphaned_breakpoint_stop(inst, qemu_status):
         recovery = orphaned_stop_recovery(inst)
         hint = (
             f"VM '{inst.vm_id}' is {qemu_status}: {ORPHANED_STOP}, and no "
-            f"debugger is attached to its stub. Not qmu cont --vm {inst.vm_id}: "
+            f"debugger is attached to its stub. Not qmu cont {selector}: "
             "it re-runs the trap and the vCPU halts again at once. "
             f"{recovery[0].upper()}{recovery[1:]}."
         )
@@ -608,18 +613,18 @@ def _stopped_guest_payload(
             f"VM '{inst.vm_id}' is {qemu_status} (vCPU {ORPHANED_STOP}; no "
             "debugger attached).",
             f"Clear it: {recovery.removeprefix('attach a debugger to clear it: ')}",
-            f"Do not: qmu cont --vm {inst.vm_id} (it re-runs the trap; the vCPU "
+            f"Do not: qmu cont {selector} (it re-runs the trap; the vCPU "
             "halts again at once)",
         ]
     else:
         hint = (
             f"VM '{inst.vm_id}' is {qemu_status}. "
-            f"Resume with: qmu cont --vm {inst.vm_id}. "
+            f"Resume with: qmu cont {selector}. "
             "If a debugger halted the vCPU, use: pry continue."
         )
         text = [
             f"VM '{inst.vm_id}' is {qemu_status} (vCPU halted).",
-            f"Resume with: qmu cont --vm {inst.vm_id}",
+            f"Resume with: qmu cont {selector}",
             "Debugger alternative: pry continue",
         ]
     data: dict[str, Any] = {
@@ -636,11 +641,12 @@ def _stopped_guest_payload(
 
 def _panicked_guest_payload(inst: VMInstance) -> tuple[dict[str, Any], list[str]]:
     """The (data, text) pair for a guest whose current boot took a terminal panic."""
+    selector = vm_selector(inst.vm_id)
     hint = (
         f"VM '{inst.vm_id}' guest is PANICKED: a terminal kernel panic predates "
         f"this command, so nothing can run until relaunch. "
-        f"Read it with: qmu crash --vm {inst.vm_id}; then reap with: "
-        f"qmu kill --vm {inst.vm_id}"
+        f"Read it with: qmu crash {selector}; then reap with: "
+        f"qmu kill {selector}"
     )
     data: dict[str, Any] = {
         "ok": False,
@@ -653,8 +659,8 @@ def _panicked_guest_payload(inst: VMInstance) -> tuple[dict[str, Any], list[str]
     text = [
         f"VM '{inst.vm_id}' guest is PANICKED (terminal kernel panic before "
         "this command); SSH operation was not started.",
-        f"Read the report: qmu crash --vm {inst.vm_id}",
-        f"Then reap it:    qmu kill --vm {inst.vm_id}",
+        f"Read the report: qmu crash {selector}",
+        f"Then reap it:    qmu kill {selector}",
     ]
     return data, text
 
@@ -697,25 +703,25 @@ def _preflight_ssh_guest(
 # Per-`error_type` recovery hints for `{"ok": false}` envelopes whose exception
 # carries no specific `hint` (#74). Keyed on the class name as it appears in
 # `error_type`; subclasses fall back through their MRO, and anything else gets
-# the catch-all. `{vm}` is the VM the command addressed. The catch-all must
+# the catch-all. `{selector}` pins the VM the command addressed. The catch-all must
 # not promise that `qmu doctor` resolves an operational error — doctor checks
 # the host environment, not the guest path or VM state most QMUErrors are
 # about — so it names both and says which is which.
 _DEFAULT_HINTS: dict[str, str] = {
     "SSHError": (
-        "Check the guest: qmu status --vm {vm}; qmu log --vm {vm} --tail 50"
+        "Check the guest: qmu status {selector}; qmu log {selector} --tail 50"
     ),
     "QMPBusyError": (
         "Another client holds QMP (a running `qmu wait`, `qmu gdb` or snapshot "
-        "op); retry when it finishes, or check with qmu status --vm {vm}"
+        "op); retry when it finishes, or check with qmu status {selector}"
     ),
     "QMPTimeoutError": (
-        "QEMU did not answer within the budget; check qmu status --vm {vm}, "
+        "QEMU did not answer within the budget; check qmu status {selector}, "
         "then retry with a larger --timeout"
     ),
     "QMPError": (
-        "Check that the VM is running: qmu status --vm {vm}; if its QMP socket "
-        "is gone, qmu prune --vm {vm}"
+        "Check that the VM is running: qmu status {selector}; if its QMP socket "
+        "is gone, qmu prune {selector}"
     ),
     "ConfigError": (
         "qmu config show names the file and key; qmu doctor checks the "
@@ -723,12 +729,13 @@ _DEFAULT_HINTS: dict[str, str] = {
     ),
 }
 _CATCH_ALL_HINT = (
-    "qmu status --vm {vm} for VM state; qmu doctor for the host environment"
+    "qmu status {selector} for VM state; qmu doctor for the host environment"
 )
 
 
-def _vm_for_hint(args: argparse.Namespace) -> str:
-    return getattr(args, "vm", None) or autoselected_vm() or "<vm_id>"
+def _selector_for_hint(args: argparse.Namespace) -> str:
+    vm_id = selected_vm_id() or getattr(args, "vm", None)
+    return vm_selector(vm_id) if vm_id is not None else "--vm <vm_id>"
 
 
 def default_hint(error_type: type, args: argparse.Namespace) -> str:
@@ -741,7 +748,7 @@ def default_hint(error_type: type, args: argparse.Namespace) -> str:
         ),
         _CATCH_ALL_HINT,
     )
-    return template.format(vm=_vm_for_hint(args))
+    return template.format(selector=_selector_for_hint(args))
 
 
 def _emit_error(args: argparse.Namespace, exc: BaseException, text_prefix: str) -> None:
@@ -795,6 +802,8 @@ def _write_error(args: argparse.Namespace, exc: BaseException, text_prefix: str)
     # hint/errors[]) merges it into the envelope; every other error is the
     # three-key shape above.
     payload.update(getattr(exc, "envelope_fields", dict)())
+    if "vm_id" not in payload and (vm_id := selected_vm_id()) is not None:
+        payload["vm_id"] = vm_id
     if payload.get("hint") is None:
         payload["hint"] = specific or default_hint(type(exc), args)
     payload = _with_envelope_warnings(payload, warnings)
@@ -1079,7 +1088,9 @@ def _add_launch_opts(parser: argparse.ArgumentParser, *, run_mode: bool = False)
         parser.add_argument("extra", nargs="*", help="Extra QEMU arguments")
 
 
-def _add_common_opts(parser: argparse.ArgumentParser) -> None:
+def _add_common_opts(
+    parser: argparse.ArgumentParser, *, vm_help: str = "VM instance ID (auto-selects if only one)"
+) -> None:
     """Register --vm/--format/--out on a SUBPARSER so the flags also work AFTER
     the subcommand (e.g. ``qmu exec --vm X``).
 
@@ -1088,10 +1099,7 @@ def _add_common_opts(parser: argparse.ArgumentParser) -> None:
     any value parsed by the top-level parser before the subcommand. The
     top-level defaults (None/"text") guarantee the attributes always exist.
     """
-    parser.add_argument(
-        "--vm", default=argparse.SUPPRESS,
-        help="VM instance ID (auto-selects if only one)",
-    )
+    parser.add_argument("--vm", default=argparse.SUPPRESS, help=vm_help)
     parser.add_argument(
         "--format", choices=["text", "json", "ndjson"], default=argparse.SUPPRESS,
     )

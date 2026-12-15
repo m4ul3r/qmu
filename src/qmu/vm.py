@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import FORWARD_SPEC_HINT, QMUConfig, parse_forward_spec
-from .instance import QMUError, VMInstance, list_instances, proc_pid_start, save_instance
+from .instance import QMUError, VMInstance, list_instances, proc_pid_start, save_instance, vm_selector
 from .paths import instances_dir, qmp_socket_path, qemu_log_path, serial_log_path
 from .qemu import native_passt_problem, probe_qemu_netdevs
 from .qmp import QMPBusyError, QMPClient, QMPError
@@ -1086,8 +1086,8 @@ def launch_vm(
                     f"{QMP_STARTUP_SECONDS:g}s of launch, but QEMU (pid {proc.pid}) "
                     f"is alive. A fresh VM has no other QMP client, so QEMU is still "
                     f"initialising (host load or a slow TCG start); VM '{vm_id}' is "
-                    f"retained — `qmu status --vm {vm_id}` re-checks QMP, "
-                    f"`qmu log --vm {vm_id}` shows the console"
+                    f"retained — `qmu status {vm_selector(vm_id)}` re-checks QMP, "
+                    f"`qmu log {vm_selector(vm_id)}` shows the console"
                 )
 
             # Build and save instance under the attempt transaction.

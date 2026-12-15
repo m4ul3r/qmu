@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, NamedTuple, Sequence
 
-from .instance import QMUError
+from .instance import QMUError, vm_selector
 
 
 def guestfish_quote(arg: str) -> str:
@@ -99,7 +99,7 @@ def require_image_free(image: str) -> None:
     except OSError:
         return
 
-    holders = []
+    holders: list[tuple[str | None, str]] = []
     for inst in list_instances():
         if not instance_alive(inst):
             continue
@@ -112,7 +112,7 @@ def require_image_free(image: str) -> None:
         for candidate in candidates:
             try:
                 if Path(candidate).expanduser().resolve() == target:
-                    holders.append(inst.vm_id)
+                    holders.append((inst.vm_id, inst.vm_id))
                     break
             except OSError:
                 continue
@@ -132,18 +132,20 @@ def require_image_free(image: str) -> None:
                 continue
         except OSError:
             continue
-        name = serial_to_vm.get(orphan.get("serial_log") or "", "?")
-        holders.append(f"{name} (orphaned, pid {orphan['pid']})")
+        name = serial_to_vm.get(orphan.get("serial_log") or "")
+        holders.append((name, f"{name or '?'} (orphaned, pid {orphan['pid']})"))
 
     if holders:
-        listed = ", ".join(holders)
+        listed = ", ".join(label for _, label in holders)
         fix = "; ".join(
-            f"qmu kill --vm {vm.split(' ')[0]}" for vm in holders
+            f"qmu kill {vm_selector(vm)}" if vm is not None else "qmu list"
+            for vm, _ in holders
         )
         raise QMUError(
             f"Cannot write to {image}: it is still held by: {listed}. "
             f"Stop them first:  {fix}",
             hint=fix,
+            vm_id=holders[0][0] if len(holders) == 1 else None,
         )
 
 

@@ -181,9 +181,10 @@ plus the list.
 `--vm`, `--format`, and `--out` are accepted **both before and after** the
 subcommand — `qmu --vm <id> exec "..."` and `qmu exec --vm <id> "..."` are
 equivalent. On `launch`/`run`, `--vm` is an alias for `--name` (it names the
-new VM; if both are given `--name` wins). The global `--vm` help string
-"auto-selects if only one" does not apply there, nor to `doctor`/`config`/
-`rootfs`, which accept and ignore it.
+new VM; different values are refused). On `list`, `--vm` is an exact filter,
+not auto-selection. Quote names with spaces, e.g. `qmu list --vm 'daily check'`.
+Recovery commands already quote the name; use the original `vm_id`, without
+shell quotes, in structured tool calls.
 
 ## Output spilling
 

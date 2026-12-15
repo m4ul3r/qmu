@@ -19,7 +19,12 @@ before the kill is gone). Rewind (`load` + first `exec`, ≈1.6 s) versus
 relaunch (`kill` + `launch` + first `exec`, ≈7 s) is the comparison that
 matters; both discard disk state, only the rewind keeps the checkpoint.
 
-`snapshot list` JSON is `snapshots: [{id, tag, vm_size, date, time,
+Once a VM is selected, `snapshot`, `qmp` and `monitor` include its `vm_id`
+in JSON and NDJSON results, including failures and `--out` pointers. Use it
+to distinguish identical tags on different guests. Raw QEMU replies stay
+under `result` (`qmp`) or `output` (`monitor`).
+
+`snapshot list` returns `snapshots: [{id, tag, vm_size, date, time,
 vm_clock}]` straight from HMP `info snapshots`; `vm_size` is QEMU's
 human-readable RAM-image size (for example `820 MiB` or `1.36 GiB`), not
 an integer byte count. Fractional sizes remain visible to `list` and usable
@@ -185,7 +190,7 @@ keys the VM `vm_id`, as the raw routes' errors do, #240). What qmu does next dep
 
 HMP error replies on `save`/`load`/`delete` are failures (same envelope), and
 `save` confirms the tag in `info snapshots` before reporting success. The
-success envelope of `load` is `{ok, message, name, resumed}` — `resumed` is
+success envelope of `load` is `{ok, vm_id, message, name, resumed}` — `resumed` is
 true only for the recovery case above (a raw `loadvm` that succeeds carries
 the same `resumed` next to `output`/`result`); a guest the operator or a debugger
 paused (`paused`/`debug`) stays paused after a successful load, as before. It

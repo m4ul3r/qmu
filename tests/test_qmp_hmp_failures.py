@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import contextlib
 import json
+import shlex
 
 import pytest
 
-from qmu import cli
+from qmu import cli, instance
 from qmu.commands import qmp_cmds
 from qmu.qmp import hmp_failed
 from qmu import snapshot as snapshot_mod
@@ -110,6 +111,7 @@ def test_monitor_unknown_command_exits_1(monkeypatch, capsys, output_format):
     if output_format == "json":
         payload = json.loads(captured.out)
         assert payload["ok"] is False
+        assert payload["vm_id"] == "dev"
         assert payload["error_type"] == "QMUError"
         assert "unknown command: 'nonsense-cmd'" in payload["error"]
     else:
@@ -121,7 +123,8 @@ def test_monitor_benign_output_passes_through(monkeypatch, capsys):
     _install(monkeypatch, "VM status: running\r\n")
     assert cli.main(["--format", "json", "monitor", "info", "status"]) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload == {"ok": True, "output": "VM status: running\r\n"}
+    assert payload["ok"] is True and payload["vm_id"] == "dev"
+    assert payload["output"] == "VM status: running\r\n"
 
 
 def test_monitor_loadvm_partial_failure_does_not_offer_cont(monkeypatch, capsys):
@@ -346,6 +349,31 @@ def test_snapshot_missing_tag_hint_points_at_snapshot_list(monkeypatch, capsys, 
     assert "qmu snapshot list --vm dev" in hint_line
 
 
+@pytest.mark.parametrize("vm_id", ["daily check", "-Sam's check"])
+def test_missing_tag_hint_lists_the_selected_vm(monkeypatch, capsys, tmp_path, vm_id):
+    """Copy the offered command, with a second guest available to select."""
+    target = _Inst()
+    target.vm_id = vm_id
+    monkeypatch.setattr(instance, "list_instances", lambda: [_Inst(), target])
+    monkeypatch.setattr(
+        qmp_cmds, "_qmp_ctx",
+        lambda inst: contextlib.nullcontext(_HmpQMP(ERROR_TAG_TABLE if inst is target else "")),
+    )
+    assert cli.main(["--format", "ndjson", "snapshot", "load", "nope", f"--vm={vm_id}"]) == 1
+    refusal = json.loads(capsys.readouterr().out)
+    assert refusal["vm_id"] == vm_id and refusal["restore_state"] == "none"
+    assert f"VM '{vm_id}'" in refusal["hint"]
+    command = shlex.split(refusal["hint"].split("List what exists: ")[1])
+    assert command[:3] == ["qmu", "snapshot", "list"]
+
+    out = tmp_path / "snapshots.json"
+    assert cli.main(["--format", "json", "--out", str(out), *command[1:]]) == 0
+    pointer = json.loads(capsys.readouterr().out)
+    stored = json.loads(out.read_text())
+    assert pointer["vm_id"] == stored["vm_id"] == vm_id
+    assert [s["tag"] for s in stored["snapshots"]] == ["Error:checkpoint", "large"]
+
+
 def test_snapshot_save_bad_name_hint_names_the_one_token_rule(monkeypatch, capsys):
     err = "savevm: extraneous characters at the end of line"
     _snapshot_seams(monkeypatch, "save", SnapshotResult(False, err, reason="bad_name"))
@@ -396,9 +424,15 @@ def test_snapshot_save_refused_by_a_writable_raw_drive_names_it_and_the_fix(
     assert not any("rootfs" in w for w in payload.get("warnings", []))
 
 
-def test_snapshot_success_envelope_is_unchanged(monkeypatch, capsys):
-    _snapshot_seams(monkeypatch, "delete", SnapshotResult(True, "Snapshot 'x' deleted."))
-    rc = cli.main(["--format", "json", "snapshot", "delete", "x", "--vm", "dev"])
+@pytest.mark.parametrize("op", ["save", "load", "delete"])
+def test_snapshot_success_identifies_the_guest(monkeypatch, capsys, op):
+    message = f"Snapshot 'x' {op} succeeded."
+    _snapshot_seams(monkeypatch, op, SnapshotResult(True, message))
+    if op == "load":
+        monkeypatch.setattr(qmp_cmds, "save_guest_epoch_serial_offset", lambda inst, off: inst)
+    assert cli.main(["--format", "json", "snapshot", op, "x", "--vm", "dev"]) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert rc == 0
-    assert payload == {"ok": True, "name": "x", "message": "Snapshot 'x' deleted."}
+    assert payload["ok"] is True and payload["vm_id"] == "dev"
+    assert payload["name"] == "x" and payload["message"] == message
+    if op == "load":
+        assert payload["resumed"] is False

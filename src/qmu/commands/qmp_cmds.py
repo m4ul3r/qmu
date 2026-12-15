@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -27,6 +28,7 @@ from ..instance import (
     save_guest_epoch_serial_offset,
     save_instance,
     save_ssh_severed,
+    vm_selector,
 )
 from ..snapshot import (
     SAVEVM_BASE_SECONDS,
@@ -388,16 +390,17 @@ def _snapshot_save_timeout(
     a budget that will outlast the save.
     """
     follow_up = max(2 * timeout, 300.0)
+    selector = vm_selector(inst.vm_id)
     error = (
         f"snapshot save '{args.name}' on VM '{inst.vm_id}' did not finish within "
         f"{timeout:g}s; QEMU is probably still writing it, so the result is "
         "unknown and every QMP command queues behind it until it completes"
     )
     hint = (
-        f"qmu snapshot list --vm {inst.vm_id} --timeout {follow_up:g} waits for "
+        f"qmu snapshot list {selector} --timeout {follow_up:g} waits for "
         f"QEMU to answer and shows whether '{args.name}' landed. Do not retry the "
-        f"save until it does; next time pass qmu snapshot save {args.name} --vm "
-        f"{inst.vm_id} --timeout {follow_up:g}."
+        f"save until it does; next time pass qmu snapshot save {selector} "
+        f"--timeout {follow_up:g} -- {shlex.quote(args.name)}"
     )
     data = {
         "ok": False,
@@ -434,7 +437,7 @@ def _snapshot_failure_hint(name: str, vm_id: str, result: SnapshotResult) -> str
     if reason == "missing":
         return (
             f"Snapshot '{name}' is not in the image of VM '{vm_id}'. "
-            f"List what exists: qmu snapshot list --vm {vm_id}"
+            f"List what exists: qmu snapshot list {vm_selector(vm_id)}"
         )
     if reason == "bad_name":
         return (
@@ -444,11 +447,11 @@ def _snapshot_failure_hint(name: str, vm_id: str, result: SnapshotResult) -> str
     if reason == "usage":
         # HMP's parser refused the line before the command ran (#239).
         command = missing_argument_command(result.message) or "loadvm"
+        selector = vm_selector(vm_id)
         return (
             f"HMP `{command}` needs a snapshot name; QEMU refused the line before "
             f"running it, so nothing was touched. Name the tag: qmu monitor "
-            f"'{command} <tag>' --vm {vm_id}; list the tags: qmu snapshot list "
-            f"--vm {vm_id}"
+            f"'{command} <tag>' {selector}; list the tags: qmu snapshot list {selector}"
         )
     if reason == "drive":
         # QEMU names the drive it refused; the snapshot table is empty by
@@ -462,11 +465,11 @@ def _snapshot_failure_hint(name: str, vm_id: str, result: SnapshotResult) -> str
             "session) or readonly=on added to that drive's -drive spec "
             "(--drive or [machine] extra_args), or convert the image to qcow2 "
             f"(qemu-img convert -O qcow2) for durable snapshots. qmu monitor "
-            f"'info block' --vm {vm_id} maps '{device}' to its file."
+            f"'info block' {vm_selector(vm_id)} maps '{device}' to its file."
         )
     return (
         f"Inspect the image's snapshot table with: qmu monitor "
-        f"'info snapshots' --vm {vm_id}"
+        f"'info snapshots' {vm_selector(vm_id)}"
     )
 
 
@@ -488,12 +491,13 @@ def _inconsistent_restore_hint(vm_id: str, result: SnapshotResult) -> str:
         if result.guest_paused
         else "the guest is not paused, but its state is still suspect"
     )
+    selector = vm_selector(vm_id)
     return (
         f"loadvm failed {how_far}: the machine may be inconsistent (disks "
         f"rewound, device state not), so {state}. Recover with a known-good "
-        f"snapshot: qmu snapshot load <tag> --vm {vm_id}, or relaunch: "
-        f"qmu kill --vm {vm_id} and qmu launch. Do not resume it blindly "
-        f"with qmu cont --vm {vm_id}."
+        f"snapshot: qmu snapshot load <tag> {selector}, or relaunch: "
+        f"qmu kill {selector} and qmu launch. Do not resume it blindly "
+        f"with qmu cont {selector}."
     )
 
 
@@ -513,9 +517,8 @@ def _loadvm_failure_hint(name: str, vm_id: str, result: SnapshotResult) -> str:
         # The stuck pause is the more urgent fix; it leads the hint.
         return (
             "loadvm left the guest paused and qmu could not resume it. Nothing "
-            "was restored, so resuming is safe: qmu cont --vm "
-            f"{vm_id} --force (QEMU reports restore-vm, which plain qmu cont "
-            f"refuses). Then: {hint}"
+            f"was restored, so resuming is safe: qmu cont {vm_selector(vm_id)} "
+            f"--force (QEMU reports restore-vm, which plain qmu cont refuses). Then: {hint}"
         )
     return hint
 
@@ -533,7 +536,9 @@ def _snapshot_result(
     executes prose."""
     stem = f"snapshot-{op}"
     if result.ok:
-        data: dict[str, object] = {"ok": True, "name": args.name, "message": result.message}
+        data: dict[str, object] = {
+            "ok": True, "vm_id": inst.vm_id, "name": args.name, "message": result.message,
+        }
         text = result.message
         if op == "load":
             # A load that recovered a guest left stopped by a previous failed
@@ -543,7 +548,6 @@ def _snapshot_result(
                 text = f"{text} Guest resumed (it was stopped by a previous failed load)."
         return Result(data=data, text=text, stem=stem)
     error = f"snapshot {op} failed: {result.message}"
-    hint = _snapshot_failure_hint(args.name, inst.vm_id, result)
     notes: list[str] = []
     if op == "load":
         hint = _loadvm_failure_hint(args.name, inst.vm_id, result)
@@ -552,6 +556,8 @@ def _snapshot_result(
                 "loadvm paused the guest before failing; qmu resumed it "
                 "(resumed: true)."
             )
+    else:
+        hint = _snapshot_failure_hint(args.name, inst.vm_id, result)
     data = {
         "ok": False,
         "error": error,
@@ -736,7 +742,8 @@ def _handle_snapshot_list(args: argparse.Namespace) -> Result:
         for s in snaps:
             lines.append(f"  {s['id']}  {s['tag']}  size={s['vm_size']}  {s['date']} {s['time']}")
         text = lines
-    return Result(data={"ok": True, "snapshots": snaps}, text=text, stem="snapshot-list")
+    data = {"ok": True, "vm_id": inst.vm_id, "snapshots": snaps}
+    return Result(data=data, text=text, stem="snapshot-list")
 
 
 def _handle_snapshot_delete(args: argparse.Namespace) -> Result:
@@ -866,12 +873,14 @@ def _handle_kbase(args: argparse.Namespace) -> Result:
     if inst.arch is None:
         raise QMUError(
             f"VM '{inst.vm_id}' predates architecture metadata; relaunch it "
-            "before using qmu kbase"
+            "before using qmu kbase",
+            vm_id=inst.vm_id,
         )
     if inst.arch not in _KBASE_ARCHES:
         raise QMUError(
             f"qmu kbase does not support guest architecture {inst.arch!r}; "
-            f"supported: {', '.join(sorted(_KBASE_ARCHES))}"
+            f"supported: {', '.join(sorted(_KBASE_ARCHES))}",
+            vm_id=inst.vm_id,
         )
 
     symbols_path, link_base = _read_link_text(args.symbols)
@@ -900,9 +909,11 @@ def _handle_kbase(args: argparse.Namespace) -> Result:
         return Result(data=data, text=text, stem="kbase", exit_code=exit_code, refusal=True)
     if rc != 0:
         diagnostic = (stderr or stdout or "no diagnostic").strip()
+        selector = vm_selector(inst.vm_id)
         raise QMUError(
             f"failed to read guest /proc/kallsyms (exit {rc}): {diagnostic}",
-            hint=f"qmu status --vm {inst.vm_id}; qmu log --vm {inst.vm_id} --tail 50",
+            hint=f"qmu status {selector}; qmu log {selector} --tail 50",
+            vm_id=inst.vm_id,
         )
 
     runtime_base = _parse_kallsyms_text(stdout)
@@ -966,7 +977,11 @@ def _handle_gdb(args: argparse.Namespace) -> Result:
     if inst.gdb_port is None:
         raise QMUError(
             "VM was launched without --gdb. Relaunch with: qmu launch --gdb --kernel ...",
-            hint=f"qmu kill --vm {inst.vm_id}; qmu launch --gdb --name {inst.vm_id} --no-replace",
+            hint=(
+                f"qmu kill {vm_selector(inst.vm_id)}; qmu launch --gdb "
+                f"{vm_selector(inst.vm_id, '--name')} --no-replace"
+            ),
+            vm_id=inst.vm_id,
         )
 
     pry = shutil.which("pry")
@@ -974,6 +989,7 @@ def _handle_gdb(args: argparse.Namespace) -> Result:
         raise QMUError(
             "pry not found in PATH. Install pry and ensure it is on PATH.",
             hint="which pry; install pry or add it to PATH, then re-run qmu gdb",
+            vm_id=inst.vm_id,
         )
 
     # #40 / debug audit D4: the QEMU gdbstub serves ONE client. A second
@@ -989,7 +1005,8 @@ def _handle_gdb(args: argparse.Namespace) -> Result:
                 f"A debugger client is already attached to port {inst.gdb_port}"
                 f" (pry bridge pid {inst.gdb_bridge_pid}). Reuse it, or detach "
                 f"with: {detach}",
-                hint=f"pry --instance {bridge_instance_id(inst.vm_id)} (reuse) or {detach}",
+                hint=f"pry --instance {shlex.quote(bridge_instance_id(inst.vm_id))} (reuse) or {detach}",
+                vm_id=inst.vm_id,
             )
         # #186: the client is not the bridge qmu spawned (whose process would
         # own the client end of the connection), so `qmu-<vm>` does not reach
@@ -1014,6 +1031,7 @@ def _handle_gdb(args: argparse.Namespace) -> Result:
             "client under its own pry name, or detach with: pry kill --instance "
             "<pid> (list pids with: pry doctor)",
             hint=f"{find}; reuse it with pry --instance <pid>, or detach it with pry kill --instance <pid>",
+            vm_id=inst.vm_id,
         )
     # A recorded bridge that is alive while NO client is attached is the #40
     # stranded case (its stub died under it, or it dropped the connection).
@@ -1060,14 +1078,14 @@ def _handle_gdb(args: argparse.Namespace) -> Result:
             "(QEMU serves one); check `pry doctor` and `ss -tnp` for an "
             f"ESTABLISHED socket on port {inst.gdb_port}.",
             hint=f"pry doctor; ss -tnp | grep :{inst.gdb_port}",
+            vm_id=inst.vm_id,
         ) from None
     if result.returncode != 0:
+        selector = vm_selector(inst.vm_id)
         raise QMUError(
             f"pry launch failed: {_pry_launch_error(result)}",
-            hint=(
-                f"pry doctor; qmu log --vm {inst.vm_id} --tail 50; then re-run "
-                f"qmu gdb --vm {inst.vm_id}"
-            ),
+            hint=f"pry doctor; qmu log {selector} --tail 50; then re-run qmu gdb {selector}",
+            vm_id=inst.vm_id,
         )
 
     bridge_pid = _pry_launch_pid(result)
@@ -1086,10 +1104,11 @@ def _handle_gdb(args: argparse.Namespace) -> Result:
     # the bridge's: `qmu cont` resumes QEMU behind GDB's back, which still
     # believes the target stopped and halts it again on its next command
     # (#225).
+    bridge_arg = shlex.quote(instance_id)
     warning = (
         "WARNING: the vCPU is now HALTED by the debugger. SSH commands (exec/"
         "push/pull/compile) fail fast with exit 1 until you resume it. Resume "
-        f"through the debugger: `pry --instance {instance_id} continue "
+        f"through the debugger: `pry --instance {bridge_arg} continue "
         "--background` (GDB inserts its breakpoints when it resumes). Not `qmu "
         "cont`: it resumes QEMU behind GDB's back, and GDB, still believing the "
         "target stopped, halts it again on its next command (`pry status` "
@@ -1106,7 +1125,7 @@ def _handle_gdb(args: argparse.Namespace) -> Result:
     }
     bridge_line = (
         f"pry bridge pid {bridge_pid} (select it with `pry --instance "
-        f"{bridge_pid}` or `pry --instance {instance_id}`; `qmu kill` reaps it)"
+        f"{bridge_pid}` or `pry --instance {bridge_arg}`; `qmu kill` reaps it)"
         if bridge_pid is not None
         else "pry did not report a bridge pid; `qmu kill` cannot reap it"
     )
@@ -1115,15 +1134,16 @@ def _handle_gdb(args: argparse.Namespace) -> Result:
         f"{inst.gdb_port}\n{bridge_line}\n{warning}"
     )
     if symbols_path is not None:
+        symbols_arg = shlex.quote(str(symbols_path))
         symbol_warning = (
             f"WARNING: symbols from '{symbols_path}' were loaded at ELF link-time "
             "addresses; qmu gdb did not apply runtime rebasing. Rebase with no SSH "
-            f"once the kernel has booted: `pry --instance {instance_id} kbase` "
+            f"once the kernel has booted: `pry --instance {bridge_arg} kbase` "
             "validates the running kernel's base against this vmlinux and rebases "
             "it (it exits 1 rather than guess). Or obtain the runtime base with "
-            f"`qmu kbase --vm {inst.vm_id} --symbols {symbols_path}` (SSH: resume "
-            f"with `pry --instance {instance_id} continue --background` first), "
-            f"then reload with `pry --instance {instance_id} load {symbols_path} "
+            f"`qmu kbase {vm_selector(inst.vm_id)} --symbols {symbols_arg}` (SSH: resume "
+            f"with `pry --instance {bridge_arg} continue --background` first), "
+            f"then reload with `pry --instance {bridge_arg} load {symbols_arg} "
             "--base <KBASE>`."
         )
         data.update({
@@ -1190,8 +1210,9 @@ def _handle_cont(args: argparse.Namespace) -> Result:
         # known-good load or a relaunch — the same hint `exec` gives.
         if before_state == "restore-vm" and not args.force:
             data, text = _stopped_guest_payload(inst, "restore-vm")
-            data["hint"] += " To resume anyway: qmu cont --vm " + inst.vm_id + " --force."
-            text.append(f"Override: qmu cont --vm {inst.vm_id} --force")
+            override = f"qmu cont {vm_selector(inst.vm_id)} --force"
+            data["hint"] += f" To resume anyway: {override}."
+            text.append(f"Override: {override}")
             return _refusal(data=data, text=text, stem="cont")
         # Resume the guest. QMP "cont" returns {} on success; if the VM is
         # already running QEMU raises an error, which surfaces as QMPError.
@@ -1400,7 +1421,7 @@ _QMP_ARG_SHAPE_RE = re.compile(
 )
 
 
-def _qmp_caller_error(method: str, exc: QMPCommandError) -> QMUError:
+def _qmp_caller_error(method: str, exc: QMPCommandError, *, vm_id: str) -> QMUError:
     """Re-class a QEMU error *reply* as the exit-1 operational class.
 
     Exit 4 means "QMP/SSH transport or internal qmu failure", so an agent
@@ -1417,15 +1438,19 @@ def _qmp_caller_error(method: str, exc: QMPCommandError) -> QMUError:
     if exc.qmp_class == "CommandNotFound":
         return QMUError(
             f"Unknown QMP command {method!r}: {exc.desc}. "
-            "List the commands this QEMU accepts with `qmu qmp query-commands`"
+            "List the commands this QEMU accepts with `qmu qmp query-commands`",
+            vm_id=vm_id,
         )
     if exc.qmp_class == "GenericError" and _QMP_ARG_SHAPE_RE.match(exc.desc):
         return QMUError(
             f"Invalid arguments for QMP command {method!r}: {exc.desc}. "
             "Arguments must be a JSON object matching the command's QAPI "
-            "schema (`qmu qmp query-qmp-schema --out <file>` dumps it)"
+            "schema (`qmu qmp query-qmp-schema --out <file>` dumps it)",
+            vm_id=vm_id,
         )
-    return QMUError(f"QMP command {method!r} failed ({exc.qmp_class}): {exc.desc}")
+    return QMUError(
+        f"QMP command {method!r} failed ({exc.qmp_class}): {exc.desc}", vm_id=vm_id
+    )
 
 
 def _hmp_verb(command_line: str) -> str:
@@ -1439,7 +1464,7 @@ def _hmp_verb(command_line: str) -> str:
 
 
 def _hmp_error(
-    command_line: str, output: str, *, vm_id: str | None = None,
+    command_line: str, output: str, *, vm_id: str,
     loadvm: SnapshotResult | None = None,
 ) -> QMUError:
     """The exit-1 error for HMP result text that is itself a failure report.
@@ -1477,7 +1502,7 @@ def _hmp_error(
     return QMUError(
         message,
         hint=_loadvm_failure_hint(
-            tokens[1] if len(tokens) > 1 else "<tag>", vm_id or "<vm_id>", loadvm
+            tokens[1] if len(tokens) > 1 else "<tag>", vm_id, loadvm
         ),
         vm_id=vm_id,
         fields={
@@ -1634,8 +1659,7 @@ def _finish_mutation(
             f"The guest mutation was applied; only VM '{inst.vm_id}'s instance "
             "record was not updated (its guest epoch is stale, so `qmu wait "
             "--pattern` may match the previous boot). Make the instances "
-            "directory writable and re-check with: qmu status --vm "
-            f"{inst.vm_id}"
+            f"directory writable and re-check with: qmu status {vm_selector(inst.vm_id)}"
         )
         res = Result(
             data={
@@ -1744,7 +1768,7 @@ def _handle_qmp(args: argparse.Namespace) -> Result:
     except QMPCommandError as exc:
         # A QEMU error REPLY, not a transport fault: the wire worked, so this
         # is the exit-1 class whichever error class QEMU chose.
-        raise _qmp_caller_error(method, exc) from exc
+        raise _qmp_caller_error(method, exc, vm_id=inst.vm_id) from exc
     result = call.result
     if hmp_line is not None and isinstance(result, str) and hmp_failed(result):
         if call.save_stop is not None:
@@ -1758,7 +1782,8 @@ def _handle_qmp(args: argparse.Namespace) -> Result:
     # universal {"ok": ...} contract holds, with the payload under "result".
     return _finish_mutation(
         inst, verb, result if isinstance(result, str) else "", epoch,
-        data={"ok": True, "result": result}, text=result, stem="qmp", call=call,
+        data={"ok": True, "vm_id": inst.vm_id, "result": result},
+        text=result, stem="qmp", call=call,
     )
 
 
@@ -1804,7 +1829,7 @@ def _handle_monitor(args: argparse.Namespace) -> Result:
         raise _hmp_error(command, result, vm_id=inst.vm_id, loadvm=call.loadvm)
     return _finish_mutation(
         inst, verb, result, epoch,
-        data={"ok": True, "output": result},
+        data={"ok": True, "vm_id": inst.vm_id, "output": result},
         text=result if result.strip() else "(no output)",
         stem="monitor", call=call,
     )

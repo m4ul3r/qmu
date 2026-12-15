@@ -15,7 +15,7 @@ import json
 import anyio
 from mcp import Client
 
-from qmu import daemon_client, mcp_server
+from qmu import daemon_client, mcp_server, paths
 from qmu._cliutil import Result
 from qmu.cli import build_parser
 from qmu.commands import lifecycle
@@ -203,6 +203,17 @@ def test_argv_bad_flag_is_a_usage_error_result():
     assert "unrecognized arguments: --bogus" in env["error"]
     assert env["hint"] == "qmu status --help"
     assert env["usage"].startswith("usage: qmu")
+    overridden = _call("qmu_argv", {
+        "argv": ["--format=text", "status", "--bogus"],
+    }).structured_content
+    assert overridden == env
+
+
+def test_missing_command_keeps_a_managed_usage_error():
+    env = _call("qmu_argv", {"argv": ["--format", "text"]}).structured_content
+    assert env["qmu_exit"] == 2 and env["error_type"] == "UsageError"
+    assert env["error"] == "a subcommand is required"
+    assert env["usage"].startswith("usage: qmu")
 
 
 def test_argv_managed_options_are_forced_after_parsing(tmp_path):
@@ -275,7 +286,34 @@ def test_unknown_tool_is_a_usage_error_result():
 
 
 def test_version_via_argv_matches_the_tool():
-    assert _call("qmu_argv", {"argv": ["version"]}).structured_content == _call("qmu_version").structured_content
+    """#255: --version exits in argparse, but still uses the managed format."""
+    expected = _call("qmu_version").structured_content
+    for argv in (
+        ["version"],
+        ["--version"],
+        ["--format", "text", "--version"],
+        ["--format=text", "--version"],
+        ["--for=text", "--version"],
+        ["--format=text", "version"],
+    ):
+        assert _call("qmu_argv", {"argv": argv}).structured_content == expected, argv
+
+
+def _retain_logs(*vm_ids):
+    paths.instances_dir().mkdir(exist_ok=True)
+    for vm_id in vm_ids:
+        paths.serial_log_path(vm_id).write_text(f"boot: {vm_id}\n")
+
+
+def test_list_tool_filters_retained_vms_by_exact_id():
+    _retain_logs("daily", "daily check")
+    all_vms = _call("qmu_list").structured_content
+    assert sorted(row["vm_id"] for row in all_vms["vms"]) == ["daily", "daily check"]
+    selected = _call("qmu_list", {"vm": "daily"}).structured_content
+    assert selected["ok"] is True and selected["qmu_exit"] == 0
+    assert [row["vm_id"] for row in selected["vms"]] == ["daily"]
+    missing = _call("qmu_list", {"vm": "absent"}).structured_content
+    assert missing == {"ok": True, "vms": [], "qmu_exit": 0}
 
 
 # --- resources --------------------------------------------------------------
@@ -288,10 +326,40 @@ def test_vms_resource_is_the_list_envelope():
     assert result.contents[0].mime_type == "application/json"
 
 
+def _log_resource(component):
+    result = run(lambda c: c.read_resource(f"qmu://vm/{component}/log"))
+    return json.loads(result.contents[0].text)
+
+
+def test_vm_log_resource_decodes_one_component_once():
+    """#254: escaped characters and literal percent sequences name distinct guests."""
+    names = {
+        "ordinary": "ordinary",
+        "daily%20check": "daily check",
+        "daily%2520check": "daily%20check",
+        "back%5Cslash": r"back\slash",
+        "back%255Cslash": "back%5Cslash",
+        "literal%252Fslash": "literal%2Fslash",
+        "-caf%C3%A9+test": "-café+test",
+    }
+    _retain_logs(*names.values())
+    for component, vm_id in names.items():
+        env = _log_resource(component)
+        assert env == _call("qmu_log", {"vm": vm_id, "tail": 200}).structured_content
+        assert env["ok"] is True and env["qmu_exit"] == 0
+        assert env["vm_id"] == vm_id and env["log"] == f"boot: {vm_id}\n"
+
+
+def test_vm_log_resource_rejects_invalid_components():
+    for component in ("a/b", "a%2Fb", "a%00b", "a%FFb", "a%ZZ"):
+        env = _log_resource(component)
+        assert env["ok"] is False and env["error_type"] == "UsageError" and env["qmu_exit"] == 2
+
+
 def test_vm_log_resource_routes_through_the_log_handler():
-    env = json.loads(run(lambda c: c.read_resource("qmu://vm/nope/log")).contents[0].text)
+    env = _log_resource("missing%20guest")
     assert env["ok"] is False and env["error_type"] == "QMUError" and env["qmu_exit"] == 1
-    assert "'nope' not found" in env["error"]
+    assert "'missing guest' not found" in env["error"]
 
 
 def test_resource_listing():

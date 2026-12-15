@@ -53,6 +53,7 @@ from .instance import (
     load_instance,
     proc_pid_start,
     save_instance,
+    vm_selector,
 )
 from .serial import (
     count_boot_banners,
@@ -347,7 +348,7 @@ def qmu_bridge_attached(inst: Any) -> bool:
 
 
 def _bridge_ref(inst: Any) -> tuple[str, str]:
-    """How a recovery addresses this VM's debugger: `(instance, gloss)`.
+    """How a recovery addresses this VM's debugger: `(shell argument, gloss)`.
 
     Only the bridge qmu recorded, and only while it is the attached client,
     answers to `qmu-<vm>`; naming it for a hand-started client sends the
@@ -356,12 +357,12 @@ def _bridge_ref(inst: Any) -> tuple[str, str]:
     to find it.
     """
     if qmu_bridge_attached(inst):
-        return bridge_instance_id(inst.vm_id), ""
+        return shlex.quote(bridge_instance_id(inst.vm_id)), ""
     return "<id>", " (<id>: your bridge's pid or --instance-id, from `pry doctor`)"
 
 
 def debugger_holding(inst: Any, qemu_status: str | None) -> tuple[str, str] | None:
-    """`(instance, gloss)` of the debugger holding a halted guest's stop, the
+    """`(shell argument, gloss)` of the debugger holding a halted guest's stop, the
     way a `pry --instance` recovery addresses it; None when no debugger can be
     holding it.
 
@@ -372,7 +373,7 @@ def debugger_holding(inst: Any, qemu_status: str | None) -> tuple[str, str] | No
     if qemu_status == "debug" and debug_session_present(inst):
         return _bridge_ref(inst)
     if qemu_status == "paused" and qmu_bridge_attached(inst):
-        return bridge_instance_id(inst.vm_id), ""
+        return shlex.quote(bridge_instance_id(inst.vm_id)), ""
     return None
 
 
@@ -429,7 +430,7 @@ def held_by_qmu(inst: Any) -> dict[str, Any] | None:
 def _release_resume(inst: Any, hold: dict[str, Any]) -> tuple[str, str]:
     """`(command, gloss)` resuming a stop qmu kept with its hold: only `pry
     continue --release` ends it, and the gloss says what has to come first."""
-    ident = bridge_instance_id(inst.vm_id)
+    ident = shlex.quote(bridge_instance_id(inst.vm_id))
     event = hold.get("event", "a snapshot operation")
     if hold.get("why") == "rebase":
         first = (
@@ -442,7 +443,7 @@ def _release_resume(inst: Any, hold: dict[str, Any]) -> tuple[str, str]:
         )
     else:
         first = (
-            f" once `qmu snapshot list --vm {inst.vm_id}` shows the tag (qmu holds "
+            f" once `qmu snapshot list {vm_selector(inst.vm_id)}` shows the tag (qmu holds "
             f"this stop because {event} outran its budget: QEMU may still be writing "
             "the image, and resuming puts the breakpoints back into that RAM. A plain "
             "`pry continue` is refused until the release)"
@@ -505,9 +506,9 @@ ORPHANED_STOP = (
 def orphaned_stop_recovery(inst: Any) -> str:
     """What clears an orphaned breakpoint stop (`orphaned_breakpoint_stop`)."""
     return (
-        f"attach a debugger to clear it: qmu gdb --vm {inst.vm_id} --symbols "
+        f"attach a debugger to clear it: qmu gdb {vm_selector(inst.vm_id)} --symbols "
         "<vmlinux> (QEMU drops a gone debugger's breakpoints when a new one "
-        f"connects), then pry --instance {bridge_instance_id(inst.vm_id)} "
+        f"connects), then pry --instance {shlex.quote(bridge_instance_id(inst.vm_id))} "
         "continue --background"
     )
 
@@ -830,6 +831,7 @@ def _raw_moved_warning(
     breakpoint there: pry's `rebased_address` when it confirmed the slide
     the address was set at (pry #112), else old − previous slide + slide."""
     ident = bridge_instance_id(inst.vm_id)
+    argument = shlex.quote(ident)
     previous, slide = slides
     items = []
     for entry, bp in moved:
@@ -853,8 +855,8 @@ def _raw_moved_warning(
         lead = "" if confirmed else f"if it was set while the symbols sat at slide {previous:#x}, "
         items.append(
             f"#{number} `{bp.get('location')}` ({where}): {lead}the same instruction "
-            f"is now at {new:#x}: `pry --instance {ident} break delete {number}`, then "
-            f"`pry --instance {ident} break set '*{new:#x}'{flags}`"
+            f"is now at {new:#x}: `pry --instance {argument} break delete {number}`, then "
+            f"`pry --instance {argument} break set '*{new:#x}'{flags}`"
         )
     return (
         f"[qmu] WARNING: VM '{inst.vm_id}': `pry kbase` moved the pry bridge {ident}'s "
@@ -1077,7 +1079,7 @@ def _end_stop(stop: BridgeStop) -> str | None:
 
 def _resume_steps(stop: BridgeStop) -> str:
     """The command(s) that resume a target qmu left at `stop` (taken)."""
-    ident = bridge_instance_id(stop.inst.vm_id)
+    ident = shlex.quote(bridge_instance_id(stop.inst.vm_id))
     background = f"`pry --instance {ident} continue --background`"
     if not stop.held:
         return background
@@ -1093,7 +1095,7 @@ def _release_failed_warning(stop: BridgeStop, event: str, error: str) -> str:
     return (
         f"[qmu] WARNING: VM '{stop.inst.vm_id}': qmu could not release its hold "
         f"on the pry bridge {ident} after {event} ({error}); until it is released "
-        f"the bridge refuses to resume the target: `pry --instance {ident} "
+        f"the bridge refuses to resume the target: `pry --instance {shlex.quote(ident)} "
         "continue --release` ends it (the target stays at its stop).\n"
     )
 
@@ -1227,7 +1229,7 @@ def _resynced(
             f"[qmu] WARNING: VM '{inst.vm_id}': qmu stopped the pry bridge {ident} "
             f"to re-sync it after {event} and could not resume it ({resume_error}); "
             "the guest is halted in the debugger: `pry --instance "
-            f"{ident} continue --background`.\n"
+            f"{shlex.quote(ident)} continue --background`.\n"
         )
     elif state == "stopped" and stop is not None and stop.before == "running":
         # QEMU ran the guest when qmu went to stop it and was at a gdbstub
@@ -1237,12 +1239,12 @@ def _resynced(
             f"[qmu] WARNING: VM '{inst.vm_id}': the target stopped by itself "
             f"({_stop_reason(stop.report)}) right after {event}, as qmu went to "
             f"re-sync the pry bridge {ident}; it is left at that stop, halted: "
-            f"`pry --instance {ident} continue --background` resumes it.\n"
+            f"`pry --instance {shlex.quote(ident)} continue --background` resumes it.\n"
         )
     elif state == "stopped":
         notes.append(
             f"[qmu] The target is stopped in the debugger: resume it with "
-            f"`pry --instance {ident} continue --background`."
+            f"`pry --instance {shlex.quote(ident)} continue --background`."
         )
     if resumed and stop.stale:
         notes.append(_stale_note(stop, event))
@@ -1292,7 +1294,7 @@ def _resynced(
             f"after {event}, but its breakpoints are not all live. "
             f"{len(not_armed)} location(s) are not armed and will not fire: "
             + "; ".join(_entry_line(e) for e in not_armed)
-            + f". Re-run `pry --instance {ident} resync` once that code is mapped.\n"
+            + f". Re-run `pry --instance {shlex.quote(ident)} resync` once that code is mapped.\n"
         )
     data: dict[str, Any] = {"action": "resynced", "event": event, **_owned_ref(inst), **extra}
     if stop is not None:
@@ -1357,11 +1359,11 @@ def _torn_down(
     warning = (
         f"[qmu] WARNING: VM '{inst.vm_id}' was {happened} under the pry bridge "
         f"`qmu gdb` spawned ({ident}, pid {ref['bridge_pid']}); {fate} because "
-        f"{reason}. {lost} {first}Reattach once the guest is up: `qmu gdb --vm "
-        f"{inst.vm_id} --symbols <vmlinux>` (it leaves the guest halted), on a "
-        f"KASLR guest `pry --instance {ident} kbase` (rebases the loaded vmlinux "
+        f"{reason}. {lost} {first}Reattach once the guest is up: `qmu gdb "
+        f"{vm_selector(inst.vm_id)} --symbols <vmlinux>` (it leaves the guest halted), on a "
+        f"KASLR guest `pry --instance {shlex.quote(ident)} kbase` (rebases the loaded vmlinux "
         "to the running kernel, no SSH needed), set the breakpoints again, then "
-        f"`pry --instance {ident} continue --background` (GDB arms breakpoints "
+        f"`pry --instance {shlex.quote(ident)} continue --background` (GDB arms breakpoints "
         "only when it resumes) and prove one with a canary hit.\n"
     )
     data = {
@@ -1392,12 +1394,13 @@ def _qemu_exited(inst: Any, event: str, failed: str) -> BridgeDrive:
         )
     reason = f"QEMU exited during the re-sync after {event}; the VM is stopped ({failed})"
     vm = inst.vm_id
+    selector = vm_selector(vm)
     warning = (
         f"[qmu] WARNING: VM '{vm}': QEMU exited while qmu was re-syncing the pry "
         f"bridge `qmu gdb` spawned ({ident}, pid {ref['bridge_pid']}) after {event}, "
         f"so the VM is stopped ({failed}); {fate}. {lost} "
         f"There is no guest to reattach to: see what happened with `qmu status "
-        f"--vm {vm}`, `qmu crash --vm {vm}` and `qmu log --vm {vm} --tail 50`.\n"
+        f"{selector}`, `qmu crash {selector}` and `qmu log {selector} --tail 50`.\n"
     )
     data = {
         "action": "torn_down", "event": event, **ref, "reason": reason,
@@ -1437,12 +1440,12 @@ def _resync_timed_out(
         target = (
             f"qmu could not resume the target it had stopped for the re-sync "
             f"({resume_error}): the guest is halted in the debugger, `pry "
-            f"--instance {ident} continue --background` resumes it"
+            f"--instance {shlex.quote(ident)} continue --background` resumes it"
         )
     elif released:
         target = (
             "the target is left at the debugger stop it was at: `pry --instance "
-            f"{ident} continue --background` resumes it"
+            f"{shlex.quote(ident)} continue --background` resumes it"
         )
     else:
         target = "the target is left at the debugger stop it was at"
@@ -1464,7 +1467,7 @@ def _resync_timed_out(
         "for stray traps, which takes longer for a large image on a loaded host). "
         f"Nothing is wrong with the bridge, so qmu left it as it is{rebased}; "
         f"{target}. None of its breakpoints is verified, and any stray trap is "
-        f"still in place: `pry --instance {ident} resync --timeout 600` re-arms and "
+        f"still in place: `pry --instance {shlex.quote(ident)} resync --timeout 600` re-arms and "
         "checks every one (`summary.not_armed`) and repairs stray traps (it stops "
         "a running target and resumes it).\n"
     )
@@ -1542,6 +1545,8 @@ def _left_stopped_unrebased(
     """
     ref = _owned_ref(inst)
     ident = ref["bridge_instance_id"]
+    argument = shlex.quote(ident)
+    selector = vm_selector(inst.vm_id)
     left = (
         "left at the stop qmu took for the rebase"
         if stop.taken
@@ -1551,7 +1556,7 @@ def _left_stopped_unrebased(
     if stop.held and not stop.interrupted:
         _, release_error = _pry_release(inst)
     if release_error is None and stop.held and not stop.interrupted:
-        resume = f"`pry --instance {ident} continue --background`"
+        resume = f"`pry --instance {argument} continue --background`"
     else:
         resume = _resume_steps(stop)
     if stop.held and stop.interrupted:
@@ -1565,11 +1570,11 @@ def _left_stopped_unrebased(
         "guest RAM, rather than resume it: resuming re-inserts every breakpoint "
         "at the address the bridge has now, "
         + at_stake.format(resume=resume)
-        + f" `pry --instance {ident} load <vmlinux>` if `pry kbase` found no "
-        f"kernel symbol file, then `pry --instance {ident} kbase` and `pry "
-        f"--instance {ident} resync`; or, over SSH, `qmu cont --vm {inst.vm_id}` "
-        "(the guest runs with no breakpoint in RAM), `eval \"$(qmu kbase --vm "
-        f"{inst.vm_id} --symbols <vmlinux>)\"`, then `pry --instance {ident} "
+        + f" `pry --instance {argument} load <vmlinux>` if `pry kbase` found no "
+        f"kernel symbol file, then `pry --instance {argument} kbase` and `pry "
+        f"--instance {argument} resync`; or, over SSH, `qmu cont {selector}` "
+        "(the guest runs with no breakpoint in RAM), `eval \"$(qmu kbase "
+        f"{selector} --symbols <vmlinux>)\"`, then `pry --instance {argument} "
         "resync --base $KBASE --symbols <vmlinux>` (it stops the guest again). "
         f"Then {resume}. A breakpoint set "
         "at a raw address (`*0x…`) does not follow a rebase: delete it and set "
@@ -1718,9 +1723,8 @@ def drive_bridge_after_reset(
             "kernel address is readable, so no breakpoint can be re-armed and "
             "GDB cannot resume it past breakpoints it cannot insert",
             first=(
-                "A clean detach lets QEMU boot it; if `qmu status --vm "
-                f"{inst.vm_id}` still says `paused`, boot it with `qmu cont --vm "
-                f"{inst.vm_id}` first. "
+                f"A clean detach lets QEMU boot it; if `qmu status {vm_selector(inst.vm_id)}` "
+                f"still says `paused`, boot it with `qmu cont {vm_selector(inst.vm_id)}` first. "
             ),
         )
     recovery = reset_dropped_breakpoints_warning(inst, qemu_status=qemu_status) + "\n"
@@ -1847,7 +1851,7 @@ def resume_bridge_after_save(stop: BridgeStop, event: str) -> BridgeDrive:
             f"({_stop_reason(stop.report)}; QEMU '{stop.after}') as qmu went to "
             f"stop the pry bridge {ident} for {event}; the image was saved at that "
             "stop, and the guest is left halted there: `pry --instance "
-            f"{ident} continue --background` resumes it.\n",
+            f"{shlex.quote(ident)} continue --background` resumes it.\n",
         ]
         if error is not None:
             data["release_error"] = error
@@ -1871,7 +1875,7 @@ def resume_bridge_after_save(stop: BridgeStop, event: str) -> BridgeDrive:
     return BridgeDrive(data=data, notes=ended, warnings=(
         f"[qmu] WARNING: VM '{inst.vm_id}': qmu stopped the pry bridge {ident} "
         f"for {event} and could not resume it ({error}); the guest is halted in "
-        f"the debugger: `pry --instance {ident} continue --background`.\n",
+        f"the debugger: `pry --instance {shlex.quote(ident)} continue --background`.\n",
     ))
 
 
@@ -1901,7 +1905,7 @@ def keep_bridge_stopped_after_save(stop: BridgeStop, event: str) -> str | None:
             f"{lead}the target stopped by itself as qmu went to stop the pry "
             f"bridge {ident} for {event}, and qmu's hold on that stop is still in "
             "place because the save had not returned. Once `qmu snapshot list` "
-            f"shows the tag, `pry --instance {ident} continue --release` ends the "
+            f"shows the tag, `pry --instance {shlex.quote(ident)} continue --release` ends the "
             "hold and leaves the target at its stop.\n"
         )
     return None
@@ -2095,7 +2099,7 @@ def _rebase_recovery(vm_id: str, ref: str, gloss: str) -> str:
         "SSH, validates it against the loaded vmlinux and rebases that file; it "
         f"exits 1 rather than guess), then `pry --instance {ref} resync` "
         f"(re-arms every breakpoint and reports `summary.not_armed`){gloss}; or "
-        f"`eval \"$(qmu kbase --vm {vm_id} --symbols <vmlinux>)\"` once SSH "
+        f"`eval \"$(qmu kbase {vm_selector(vm_id)} --symbols <vmlinux>)\"` once SSH "
         f"serves, then `pry --instance {ref} resync --base $KBASE`. Both work "
         "on a running target, and breakpoints set by symbol or file:line "
         "re-resolve to the new base (no re-set needed). One set at a raw address "
@@ -2177,7 +2181,7 @@ def loadvm_failed_restore_warning(inst: Any) -> str:
         "stale. Do NOT re-sync, continue or detach (`pry kill`) it now: each "
         "can resume the half-restored machine. Load a known-good snapshot "
         "first (qmu then re-syncs the bridge `qmu gdb` spawned and warns about "
-        f"any other client), or `qmu kill --vm {inst.vm_id}`, which reaps qmu's "
+        f"any other client), or `qmu kill {vm_selector(inst.vm_id)}`, which reaps qmu's "
         "bridge."
     )
 
@@ -2234,7 +2238,7 @@ def savevm_breakpoint_warning(
         "debugger has the target running, so this image may carry some: "
         + trap
         + " For a clean image, save at a stop: "
-        f"`pry --instance {ref} interrupt`, `qmu snapshot save --vm {inst.vm_id} "
+        f"`pry --instance {ref} interrupt`, `qmu snapshot save {vm_selector(inst.vm_id)} "
         f"<tag>`, then `pry --instance {ref} continue --background`{gloss}"
         f"{foreign}."
     )
@@ -2333,11 +2337,11 @@ def reset_dropped_breakpoints_warning(
         lead += (
             f"The guest is still halted (QEMU '{qemu_status}'): the reset "
             "landed at a debugger stop, and `pry continue` does not start it "
-            f"(the vCPU stays at the reset vector). Boot it with `qmu cont --vm "
-            f"{vm_id}` first. "
+            f"(the vCPU stays at the reset vector). Boot it with `qmu cont "
+            f"{vm_selector(vm_id)}` first. "
         )
     booted = (
-        f"Once the new kernel has booted (`qmu wait --vm {vm_id} --pattern "
+        f"Once the new kernel has booted (`qmu wait {vm_selector(vm_id)} --pattern "
         "'login:'`, or the end of kernel init on the console): "
     )
     if kaslr_off:
