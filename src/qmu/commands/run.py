@@ -332,7 +332,7 @@ def _handle_run(args: argparse.Namespace) -> Result:
     # fallback, the profile-vs-cmdline warnings, namesake replacement and
     # --inject. `run` registers the same flags, so it must apply them the same
     # way or a flag would parse here and be silently ignored.
-    config, name = _prepare_boot(args)
+    config, name, before_start = _prepare_boot(args)
 
     inst = launch_vm(
         config=config,
@@ -352,6 +352,7 @@ def _handle_run(args: argparse.Namespace) -> Result:
         nic_model=args.nic_model,
         net_backend=args.net_backend,
         harness=False,
+        before_start=before_start,
     )
 
     # Everything after a successful launch runs under this guard: an exception

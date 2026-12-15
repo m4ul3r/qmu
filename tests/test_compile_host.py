@@ -476,6 +476,22 @@ def test_run_text_mode_stdout_is_the_program_output_only(wired, source, capsys):
     assert captured.err == "Compiled and ran exploit.c:\nwarn\n[exit code: 3]\n"
 
 
+@pytest.mark.parametrize("guest_exit", [0, 7])
+def test_run_text_out_reports_the_program_exit(wired, source, tmp_path, capsys, guest_exit):
+    install, _state = wired
+    output = "x" * 50_000
+    install(run_results=[(0, "", ""), (guest_exit, output, "")])
+    dest = tmp_path / "out.bin"
+
+    rc = cli.main(["compile", "--host", "--run", "--out", str(dest), str(source)])
+
+    assert rc == (1 if guest_exit else 0)
+    assert dest.read_bytes() == output.encode()
+    assert capsys.readouterr().out == (
+        f"[qmu] Output written to {dest} (50000 bytes, exit {guest_exit})\n"
+    )
+
+
 def test_run_phase_streams_the_program_output_but_not_compile_diagnostics(
     wired, source, capsys
 ):

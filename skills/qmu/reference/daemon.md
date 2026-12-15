@@ -88,7 +88,9 @@ daemon's log alone (#121).
   adopt a VM they find unwatched). `[daemon] autostart = false` disables the
   spawn; `QMU_DAEMON=off` disables the whole layer for one process (no
   connect, no spawn) — use it in scripts that must leave no process behind.
-  `QMU_DAEMON=require` makes an unreachable daemon an error (exit 1).
+  `QMU_DAEMON=require` makes an unreachable daemon an error for VM operations
+  (exit 1). Explicit `daemon start` still starts a missing daemon and
+  `daemon stop` succeeds if it is already stopped.
 - One daemon per cache dir (`QMU_CACHE_DIR`), as `<cache>/daemon.sock`;
   `<cache>/daemon.json` records pid, /proc start-time, build id and socket
   path; stdio goes to `<cache>/daemon.log`.
@@ -99,7 +101,9 @@ daemon's log alone (#121).
   just edited — `touch src/qmu/__init__.py` is enough) asks it to shut down
   and respawns it, re-adopting every running VM. `qmu daemon status` flags a
   `STALE build`.
-- At startup the daemon adopts every live instance record it finds.
+- At startup the daemon adopts every live instance record it finds. A first
+  QMP command joins the watch for its own VM without waiting for other VMs
+  in that sweep. An unrelated client holding the slot can still cause `busy`.
 
 ## `qmu daemon …`
 

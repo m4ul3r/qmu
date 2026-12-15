@@ -90,15 +90,12 @@ qmu config show       # resolved values, each tagged [built-in | global | projec
 qmu doctor --config ./other.toml --format json   # --config also on launch/run/status/list/log/crash/config show
 ```
 
-Edit `[boot] kernel`, `[drive] rootfs`, `[ssh] key` (relative paths resolve
-from the config file's directory; `~` works). Boot-and-die kernels skip
-`[drive]`/`[ssh]` — `doctor` marks them `[~] not needed for --harness boots`.
-`config show --format json` reports *resolution*, so it is `ok: true` even
-when a file is missing — branch on `paths.<key>.exists` (`boot.kernel`,
-`drive.rootfs`, `ssh.key`); `doctor --format json` reports *health*: every
-row carries `status`, `blocking` and `hint` (the fix). Config layering, the
-full schema, `ConfigError`, `config show` JSON (`sources` per key, `layers`,
-`paths`): `reference/troubleshooting.md`.
+Set `[boot] kernel`, `[drive] rootfs` and `[ssh] key` to regular files (`~` works;
+relative paths start at the config directory). With an initrd and no rootfs,
+a missing key only warns: `--harness` skips SSH. Only active profiles must resolve.
+`config show --format json` reports resolution (`paths.<key>.exists`), not health.
+`doctor --format json` gives each check a `status`, `blocking` and recovery `hint`.
+Layers, schema, `ConfigError` and JSON fields: `reference/troubleshooting.md`.
 
 ## Launch and lifecycle
 
@@ -138,8 +135,8 @@ log-only remnant) is a **description**, exit 0: `status: "stopped" |
 "held_back"` with `guest: null`, or `"orphaned"` with the live `guest`
 classification of its still-running QEMU; plus `pid_alive`, `logs_retained`,
 `crash_detected`, `harness`. A stopped `status` has **no** `qmp`, `qemu_status`
-or `ssh` keys (they describe a live QEMU; bare `wait` reports `qmp: null`
-instead) — test for presence, not `null`. Text: `VM 'X' is stopped (logs
+or `ssh` keys. Bare `wait` reports `qmp: null` for `already_stopped` but keeps
+the last probe on a witnessed exit. Text: `VM 'X' is stopped (logs
 retained; crash report waiting: qmu crash --vm X)`. Only an absent name is
 exit 1. `kill --vm X` on a stopped VM is exit 0 with `already_stopped: true`
 and still reaps a recorded pry bridge (`bridge_reaped: true`)
@@ -191,12 +188,13 @@ qmu pull --vm X /root/output.txt ./results/
 qmu dmesg --vm X --tail 50                           # guest dmesg over SSH; no SSH → qmu log
 ```
 
-Text mode: stdout is the guest's stdout **only**, byte-exact (no decode, no
-added newline — `printf x` is one byte, `0xff` passes through), **streamed
+Text pipes and redirects receive only guest stdout, byte-exact (no decode
+or added newline; `0xff` passes through), **streamed
 as the guest writes it** (progress shows before exit or `--timeout`; ndjson
 gets `chunk` events, json stays buffered); guest stderr goes to stderr live,
-then `[exit code: N]` only when N ≠ 0 (`exec true` prints nothing); the
-timeout/crash/halt narrative and `compile --run`'s banner are on stderr too. JSON: `vm_id`,
+then `[exit code: N]` on failure. Diagnostics and compile banners stay on stderr.
+Terminals preview up to 40,000 streamed bytes before spilling. `--out FILE`
+saves all stdout and prints a pointer. JSON: `vm_id`,
 `exit_code` (null if unfinished), `stdout`, `stderr` (UTF-8 with U+FFFD;
 `stdout_lossy: true` / `stderr_lossy: true` present exactly when a byte was
 replaced), `timed_out`, `crash_detected`, `crash`, `run_as`. One argument is passed to

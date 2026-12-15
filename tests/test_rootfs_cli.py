@@ -570,18 +570,19 @@ def _fake_download(payload: bytes):
     return fake_run
 
 
-def test_cat_text_is_byte_exact(tmp_path, monkeypatch, capfdbinary):
+@pytest.mark.parametrize("body", [b"poweroff -f", b"\x00\xff" * 32_768], ids=["no-newline", "large"])
+def test_cat_text_is_byte_exact(tmp_path, monkeypatch, capfdbinary, body):
     """guestfish `cat` appended a newline; 74 bytes came back as 75 (harness F15)."""
     from qmu import cli
     image = tmp_path / "rootfs.img"
     image.write_text("disk")
     monkeypatch.setattr(rootfs_mod, "_require_guestfish", lambda: "guestfish")
-    monkeypatch.setattr(rootfs_mod.subprocess, "run", _fake_download(b"poweroff -f"))
+    monkeypatch.setattr(rootfs_mod.subprocess, "run", _fake_download(body))
 
     rc = cli.main(["rootfs", "cat", str(image), "/run.sh", "--partition", "0"])
 
     assert rc == 0
-    assert capfdbinary.readouterr().out == b"poweroff -f"
+    assert capfdbinary.readouterr().out == body
 
 
 def test_cat_json_reports_size_and_encoding(tmp_path, monkeypatch, capsys):

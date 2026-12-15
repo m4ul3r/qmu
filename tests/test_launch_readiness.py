@@ -28,6 +28,7 @@ def launch_env(tmp_path, monkeypatch):
     state = {"ready": False, "forbid_probe": False}
 
     def launch(**kwargs):
+        kwargs["before_start"](None)
         inst.harness = kwargs["harness"]
         if inst.harness:
             inst.ssh_port = None

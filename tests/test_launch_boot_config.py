@@ -184,6 +184,12 @@ def test_cmdline_alone_still_replaces_the_profile():
     assert resolved == "console=ttyS0"
 
 
+def test_explicit_cmdline_does_not_require_the_inactive_profile():
+    assert resolve_cmdline(
+        QMUConfig(), profile="unknown", cmdline="console=ttyS0", append="quiet"
+    ) == "console=ttyS0 quiet"
+
+
 def test_unknown_profile_lists_the_valid_ones():
     config = QMUConfig()
 
