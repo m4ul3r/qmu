@@ -68,7 +68,7 @@ def _handle_daemon_run(args: argparse.Namespace) -> Result:
 def _handle_daemon_start(args: argparse.Namespace) -> Result:
     if daemon_client.daemon_mode() == daemon_client.MODE_OFF:
         raise QMUError("QMU_DAEMON=off disables the daemon layer; unset it to start one")
-    conn = daemon_client.connect(autostart=False)
+    conn = daemon_client.connect_existing()
     if conn is not None:
         with conn:
             info = conn.request("ping")
@@ -100,7 +100,7 @@ def _handle_daemon_start(args: argparse.Namespace) -> Result:
 def _handle_daemon_stop(args: argparse.Namespace) -> Result:
     record = daemon_client.read_record()
     pid = record.get("pid") if record else None
-    conn = daemon_client.connect(autostart=False) if daemon_client.enabled() else None
+    conn = daemon_client.connect_existing()
     if conn is None:
         # No reachable daemon. A live record with a dead socket is a wedged
         # daemon: signal it rather than report "not running". Under

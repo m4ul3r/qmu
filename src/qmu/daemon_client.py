@@ -469,6 +469,24 @@ def reset() -> None:
     _unwatchable.clear()
 
 
+def connect_existing(cache_dir: Path | None = None) -> DaemonConnection | None:
+    """Discover a compatible daemon. Absence is normal for start and stop,
+    even when ordinary VM commands require a daemon."""
+    if not enabled():
+        return None
+    cache = cache_dir or cache_home()
+    conn = _connect_socket(socket_path_for(cache))
+    if conn is not None:
+        info = _ping(conn)
+        if info is not None:
+            if info.get("build_id") == build_id():
+                return conn
+            pid = info.get("pid") if isinstance(info.get("pid"), int) else None
+            _shutdown_and_wait(conn, cache, pid)
+    _remove_stale(cache)
+    return None
+
+
 def connect(
     cache_dir: Path | None = None,
     *,
@@ -477,28 +495,16 @@ def connect(
 ) -> DaemonConnection | None:
     """A pinged, build-matched connection to the cache dir's daemon, or None.
 
-    `autostart=None` consults `[daemon] autostart`; `False` never spawns
-    (`doctor`, `daemon status`, `daemon stop`). Under `QMU_DAEMON=require` an
-    unreachable daemon raises `QMUError` instead of returning None.
+    `autostart=None` consults `[daemon] autostart`; `False` never spawns.
+    Under `QMU_DAEMON=require` an unreachable daemon raises `QMUError`
+    instead of returning None.
     """
     global _spawn_failed
     mode = daemon_mode()
-    if mode == MODE_OFF:
-        return None
+    conn = connect_existing(cache_dir)
+    if conn is not None or mode == MODE_OFF:
+        return conn
     cache = cache_dir or cache_home()
-
-    conn = _connect_socket(socket_path_for(cache))
-    if conn is not None:
-        info = _ping(conn)
-        if info is not None:
-            if info.get("build_id") == build_id():
-                return conn
-            # The daemon runs older code than this CLI: retire it and respawn.
-            pid = info.get("pid") if isinstance(info.get("pid"), int) else None
-            _shutdown_and_wait(conn, cache, pid)
-        conn = None
-
-    _remove_stale(cache)
     if autostart is None:
         autostart = autostart_allowed()
     if autostart and not _spawn_failed:
@@ -533,9 +539,12 @@ def watch(vm_id: str, *, autostart: bool | None = None) -> dict[str, Any] | None
         return None
     with conn:
         try:
-            return conn.request("watch", vm_id=vm_id, budget=5.0)
+            state = conn.request("watch", vm_id=vm_id, budget=5.0)
         except (DaemonError, DaemonUnavailable):
             return None
+    # An explicit watch after a replacement belongs to the new VM.
+    _unwatchable.discard(vm_id)
+    return state
 
 
 def unwatch(vm_id: str) -> bool:
@@ -556,13 +565,15 @@ def unwatch(vm_id: str) -> bool:
             result = conn.request("unwatch", vm_id=vm_id, budget=5.0)
         except (DaemonError, DaemonUnavailable):
             return False
-    return bool(result.get("released", True))
+    released = bool(result.get("released", True))
+    if released:
+        mark_released(vm_id)
+    return released
 
 
 def mark_released(vm_id: str) -> None:
-    """Stop this process from re-adopting `vm_id` — the daemon ended a wait's
-    subscription (`released`), so the rest of that wait runs standalone and
-    must not hand the VM straight back."""
+    """Don't immediately reacquire the slot after a hand-off. A released
+    wait finishes standalone, and a replacement quits the old VM directly."""
     _unwatchable.add(vm_id)
 
 
@@ -680,7 +691,7 @@ class DaemonQMP:
     """The `QMPClient` surface handlers use, routed through the daemon.
 
     Constructed by `_cliutil._qmp_ctx`. `connect()` decides the backend: the
-    daemon when it is reachable and already watches the VM, else a direct
+    daemon when it can watch the VM, else a direct
     `QMPClient` on the VM's socket (the exact object `_qmp_ctx` returned
     before the daemon existed — `greeting_timeout` set before connecting is
     honoured on that path). Attribute access that is not `execute`/
@@ -720,7 +731,10 @@ class DaemonQMP:
         conn = None if self._inst.vm_id in _unwatchable else connect()
         if conn is not None:
             try:
-                state = conn.request("vm_state", vm_id=self._inst.vm_id)
+                # Join the startup sweep's per-VM adoption lock. A passive
+                # vm_state read can say "unwatched" while the daemon already
+                # owns the socket but has not published the watch (#263).
+                state = conn.request("watch", vm_id=self._inst.vm_id, budget=5.0)
             except (DaemonError, DaemonUnavailable):
                 state = {}
             # A watch whose connection QEMU closed under a live process

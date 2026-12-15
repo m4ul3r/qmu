@@ -233,6 +233,9 @@ def test_stopped_pattern_wait_without_match_is_not_a_timeout(
     assert payload["reason"] == "process_exited"
     assert payload["crash"] is None
     assert serial.read_text() == content
+    assert f"qmu log --vm {VM} --tail 100" in payload["hint"]
+    assert cli.main(["log", "--vm", VM, "--tail", "100", "--format", "json"]) == 0
+    assert json.loads(capsys.readouterr().out)["log"] == content
 
 
 @pytest.mark.parametrize("terminal", [False, True])
@@ -4078,6 +4081,8 @@ def test_bare_and_pattern_wait_agree_that_a_killed_vm_exited(
         assert pattern_payload["matched"] is False
         assert pattern_payload["reason"] == "process_exited"
         assert "qmu log --vm" in pattern_payload["hint"]
+        assert "If logs were kept" in pattern_payload["hint"]
+        assert "kill --no-clean" in pattern_payload["hint"]
         released = [
             w for p in (bare_payload, pattern_payload)
             for w in p.get("warnings", []) if "released VM" in w

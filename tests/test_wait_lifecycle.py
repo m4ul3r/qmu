@@ -522,6 +522,7 @@ def test_wait_connected_then_busy_reports_no_current_qemu_status(
     assert payload["qmp"] == "busy"
     assert payload["qemu_status"] == "unknown"
     assert payload["last_event"] is None
+    assert "qmu cont" not in payload["hint"]
     assert qmp.connects >= 2
 
 

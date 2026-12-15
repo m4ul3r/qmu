@@ -66,13 +66,12 @@ line/scope rules that decide whether `--pattern` can ever match.
   so a marker printed meanwhile still matches. Any other halt (`paused`: an
   attach, an interrupt, a QMP `stop`, qmu's own stop around a save or a
   re-sync) can be over in a moment, so the wait goes on; a timeout that ends
-  with the guest still halted carries `guest_state`/`qemu_status` and the
-  resume `hint` instead of "raise --timeout". Both the daemon-backed and the
-  standalone path do this: the daemon from its cached run state (QEMU's own
-  `query-status` word after a `STOP` event), the standalone loop from one
-  short-lived `query-status` a second, read off-thread so a held QMP slot
-  never delays the serial scan. Only `--gdb` VMs are asked (no other VM can
-  stop in `debug`).
+  with the guest still halted carries `guest_state`/`qemu_status` and a
+  recovery `hint` instead of "raise --timeout". This includes ordinary VMs
+  paused by `qmp stop`, even without `--gdb`. The daemon uses its cached
+  run state. Standalone, only `--gdb` VMs are probed during the scan (once
+  a second, off-thread); others get one bounded probe at timeout. A busy
+  slot is not a pause, and `restore-vm` needs a known-good load or relaunch.
 
 ## Harness mode
 
@@ -105,9 +104,9 @@ removed by `qmu prune --vm X`.
 ## `qmu wait` without `--pattern`
 
 When the daemon watches the VM (the default — `reference/daemon.md`), bare
-`wait` and `--pattern` both block on the daemon's socket: the daemon's event
-stream ends a bare wait on the real `SHUTDOWN`/EOF/panic (`qmp: "daemon"`,
-`last_event` is the QMP event name, `event_data.source: "qmp"`) and its
+`wait` and `--pattern` both block on the daemon's socket. A bare wait
+observes QMP events (`qmp: "daemon"`, `event_data.source: "qmp"`); `SHUTDOWN`
+alone does not prove exit. The daemon's
 100 ms serial tick wakes a `--pattern` wait — the client never polls, and a
 marker is matched ~0.1 s after it lands instead of ~0.25 s. Standalone
 (`QMU_DAEMON=off`, or no daemon reachable), bare `wait` holds no QMP
@@ -116,7 +115,7 @@ PID-liveness check, so it never occupies QEMU's single QMP slot. Every
 result carries `vm_id`, `reason`, `stopped`,
 `crash`, `console_tail` (the last 20 lines of the scanned scope, on every
 outcome), `guest`, `guest_detail`, `qmp` (`daemon` · `connected` · `busy` ·
-`unreachable` · null once stopped), `qemu_status`, `last_event`,
+`unreachable` · null if not observed), `qemu_status`, `last_event`,
 `event_data`, `elapsed`, `cleaned`. `guest` is `serving` while a running
 harness guest has console output in this boot and `null` once QEMU has
 exited (never `"unknown"` for an exited VM). Text mode prints the tail under
@@ -131,7 +130,11 @@ from a `--pattern` wait, is the receipt for a successful harness run.
 | `124` | `timeout` | `--timeout` elapsed with the process alive; `ok: false`, `stopped: false` |
 | `4` | — | `QMPError`: QMP unreachable for more than 1 s with the pid alive (EOF alone is never success; a persistent failure never cleans the live VM) |
 
-- QMP events are not observed. `last_event` reports status **transitions**
+- Use `stopped` and `reason` for liveness, **not `qmp`**. On `process_exited`
+  the wait keeps the last QMP observation, e.g. `connected` standalone or
+  `daemon` under supervision. A new wait on that retained VM reports
+  `already_stopped` and `qmp: null` in either mode: it never probed QMP.
+- Standalone, QMP events are not observed. `last_event` reports status **transitions**
   under the event name QEMU would have sent (`SHUTDOWN`, `STOP`,
   `GUEST_PANICKED`, `RUNNING`) with `event_data: {"source": "query-status",
   "from", "to"}`. A guest-initiated reboot is observed via the serial boot
@@ -157,8 +160,10 @@ from a `--pattern` wait, is the receipt for a successful harness run.
 - **A VM killed while it is being waited on is a process exit, whoever owns
   the wait** (#118): bare `wait` returns **0 / `process_exited`** and
   `--pattern` **1 / `process_exited`** promptly after the `kill` — with or
-  without `--no-clean`, with `--force`, and with no `--timeout`. `kill` quits
-  *through* the daemon so the daemon's watch sees the exit; a daemon that
+  without `--no-clean`, with `--force`, and with no `--timeout`. An in-flight
+  pattern wait can still read the last bytes after cleanup. A log missing
+  before the first read or lost while the VM lives remains inconclusive (4).
+  `kill` quits *through* the daemon so the daemon's watch sees the exit; a daemon that
   gives a VM up while it lives (explicit `unwatch`, `daemon stop`, build-id
   respawn) answers every subscribed wait `released` and the wait finishes
   standalone on PID liveness for the rest of its deadline — same verdicts,
@@ -174,12 +179,13 @@ from a `--pattern` wait, is the receipt for a successful harness run.
   instead, #184). Re-arm per `reference/debugging.md` before trusting a
   breakpoint again.
 - Every failed verdict carries `hint`: `timeout` → raise `--timeout` or check
-  `qmu status --vm X; qmu log --vm X --tail 50` (on a `--gdb` guest still
-  halted at the end, the halt and its resume instead); `terminal_panic` → `qmu
+  `qmu status --vm X; qmu log --vm X --tail 50` (when QEMU confirms a
+  halt, inspect the halt and its recovery instead); `terminal_panic` → `qmu
   crash --vm X` then `qmu kill --vm X`; a `--pattern` crash → `qmu crash
   --vm X` then `qmu kill --vm X` while QEMU runs, `qmu prune --vm X` once it
-  has stopped; a `--pattern` `process_exited` → `qmu log --vm X --tail 100`
-  then `qmu prune --vm X`; a `--pattern` `debugger_stop` → `pry wait` and
+  has stopped; after a `--pattern` `process_exited`, use `qmu log --vm X --tail 100`
+  then `qmu prune --vm X` **only if logs were kept**. Use `qmu kill --vm X --no-clean`
+  to keep them for later. A `--pattern` `debugger_stop` → `pry wait` and
   the debugger's resume, then the wait again.
 - No command prints the profile-sourced unknown-parameter note; `launch`
   keeps it in JSON only. Operator-param warnings still appear on `launch`.

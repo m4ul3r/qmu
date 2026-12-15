@@ -178,7 +178,8 @@ def daemon_env(monkeypatch):
 @pytest.fixture
 def vm(tmp_path):
     """A fake running VM: record + fake QMP server + serial log with one boot."""
-    log = tmp_path / "vm.serial.log"
+    instances_dir().mkdir(parents=True, exist_ok=True)
+    log = instances_dir() / "fake-vm.serial.log"
     log.write_text(BANNER + "booting\n")
     server = FakeQMPServer(tmp_path / "vm.qmp.sock")
     inst = _write_instance("fake-vm", server.path, log)
@@ -320,6 +321,68 @@ def test_qmp_eof_marks_exited_once_the_process_is_gone(daemon_env, vm, monkeypat
 # ---------------------------------------------------------------------------
 # proxying
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("second_vm", [False, True])
+def test_first_qmp_joins_cold_adoption(request, vm, tmp_path, monkeypatch, second_vm):
+    """Pause startup after taking the slot but before publishing the watch."""
+    server = vm["server"]
+    entered, release = threading.Event(), threading.Event()
+    running = server.replies["query-status"]
+
+    def initial_status(req):
+        entered.set()
+        if not release.wait(5):
+            return RuntimeError("startup was never released")
+        return running
+
+    server.replies["query-status"] = initial_status
+    other = None
+    try:
+        if second_vm:
+            other = FakeQMPServer(tmp_path / "other.sock")
+            log = tmp_path / "other.log"
+            log.write_text(BANNER)
+            other_inst = _write_instance("second", other.path, log)
+        # Both records must exist before the supervisor begins its sweep.
+        daemon = request.getfixturevalue("daemon_env")
+        assert entered.wait(3)
+        if other is not None:
+            # This guest must not queue behind the first guest's handshake.
+            with lifecycle._qmp_ctx(other_inst) as qmp:
+                assert qmp.execute("query-status") == running
+
+        # Let startup finish exactly when the first client joins adoption.
+        lock_for = daemon._adopt_lock
+
+        def join(vm_id):
+            if vm_id == "fake-vm":
+                release.set()
+            return lock_for(vm_id)
+
+        monkeypatch.setattr(daemon, "_adopt_lock", join)
+        with lifecycle._qmp_ctx(vm["inst"]) as qmp:
+            assert qmp.execute("stop") == {}
+        assert [r["execute"] for r in server.requests].count("stop") == 1
+        assert [r["execute"] for r in server.requests].count("qmp_capabilities") == 1
+    finally:
+        release.set()
+        if other is not None:
+            other.close()
+
+
+def test_cold_adoption_does_not_mask_an_external_qmp_owner(request, vm, monkeypatch):
+    from qmu import daemon as daemon_mod
+    from qmu.qmp import QMPBusyError, QMPClient
+
+    monkeypatch.setattr(daemon_mod, "ADOPT_GREETING_TIMEOUT", 0.1)
+    with QMPClient(vm["server"].path) as owner:
+        request.getfixturevalue("daemon_env")
+        client = lifecycle._qmp_ctx(vm["inst"])
+        client.greeting_timeout = 0.1
+        with pytest.raises(QMPBusyError):
+            client.connect()
+        assert owner.execute("query-status")["running"]
 
 
 def test_eight_concurrent_qmp_ops_never_see_busy_and_all_correlate(daemon_env, vm):
@@ -618,6 +681,8 @@ def test_kill_ends_in_flight_bare_and_pattern_waits_promptly(flags, daemon_env, 
     assert bare_res.data["stopped"] is True and bare_res.data["qmp"] == "daemon"
     assert pattern_res.exit_code == 1 and pattern_res.data["reason"] == "process_exited", pattern_res.data
     assert pattern_res.data["matched"] is False
+    assert "kill --no-clean" in pattern_res.data["hint"]
+    assert vm["log"].exists() == ("--no-clean" in flags)
     assert bare.elapsed < 3.0 and pattern.elapsed < 3.0, (bare.elapsed, pattern.elapsed)
     # The watch outlived the kill and saw the exit by PID identity.
     state = daemon_env.vm_state("fake-vm")
@@ -808,6 +873,39 @@ def test_cli_pattern_wait_goes_through_the_daemon(daemon_env, vm, monkeypatch, c
     assert via_daemon == ["yes"]
 
 
+@pytest.mark.parametrize("marker", ["DONE", "DONE\n"])
+def test_daemon_reads_final_marker_even_after_log_cleanup(
+    marker, daemon_env, vm, monkeypatch
+):
+    from qmu import daemon as daemon_mod
+
+    daemon_client.watch("fake-vm")
+    alive = _liveness(monkeypatch, vm)
+    scan = daemon_mod.scan_for_pattern
+    first_scan = threading.Event()
+    resume = threading.Event()
+
+    def pause_after_read(*args, **kwargs):
+        result = scan(*args, **kwargs)
+        first_scan.set()
+        assert resume.wait(5)
+        return result
+
+    monkeypatch.setattr(daemon_mod, "scan_for_pattern", pause_after_read)
+    waiter = _Waiter(["wait", "--vm", "fake-vm", "--pattern", "DONE$", "--timeout", "5"])
+    try:
+        assert first_scan.wait(3)
+        with vm["log"].open("a") as log:
+            log.write(marker)
+        alive["v"] = False
+        vm["server"].drop_client()
+        vm["log"].unlink()
+    finally:
+        resume.set()
+    result = waiter.finish()
+    assert result.exit_code == 0 and result.data["matched_line"] == "DONE"
+
+
 @pytest.mark.parametrize("mode", ["daemon", "standalone"])
 def test_pattern_wait_on_a_running_vm_whose_log_is_gone_is_inconclusive(
     mode, daemon_env, vm, monkeypatch, capsys
@@ -924,6 +1022,43 @@ def test_pattern_wait_timing_out_on_a_halted_guest_names_the_halt(
     assert payload["guest_state"] == "paused" and payload["qemu_status"] == "paused"
     assert "raise --timeout" not in payload["hint"]
     assert "Resume with" in payload["hint"]
+
+
+@pytest.mark.parametrize("mode", ["daemon", "standalone"])
+@pytest.mark.parametrize("status", ["running", "paused", "restore-vm", "postmigrate"])
+def test_wait_timeout_reports_only_observed_halts_without_a_debugger(
+    mode, status, daemon_env, vm, monkeypatch, capsys
+):
+    server = vm["server"]
+    server.replies["query-status"] = {"status": status, "running": status == "running"}
+    if mode == "standalone":
+        monkeypatch.setenv("QMU_DAEMON", "off")
+        daemon_env.unwatch("fake-vm")
+    else:
+        daemon_client.watch("fake-vm")
+        if status != "running":
+            server.emit("STOP")
+            _wait_until(lambda: daemon_env.vm_state("fake-vm")["qemu_status"] == status)
+
+    for extra in ([], ["--pattern", "MISSING"]):
+        args = ["wait", "--vm", "fake-vm", "--timeout", "0", *extra]
+        assert cli.main(["--format", "json", *args]) == 124
+        result = json.loads(capsys.readouterr().out)
+        assert result["reason"] == "timeout"
+        if status == "running":
+            assert "raise --timeout" in result["hint"]
+            assert "qmu cont" not in result["hint"]
+            continue
+        assert result["guest_state" if extra else "guest"] == "paused"
+        assert result["qemu_status"] == status
+        assert "raise --timeout" not in result["hint"]
+        assert ("qmu cont --vm fake-vm" in result["hint"]) == (status == "paused")
+        if status == "restore-vm":
+            assert "snapshot load" in result["hint"]
+        assert cli.main(args) == 124
+        text = capsys.readouterr().out
+        assert status in text
+        assert ("Resume with: qmu cont" in text) == (status == "paused")
 
 
 def test_bare_wait_ends_on_observed_exit(daemon_env, vm, monkeypatch, capsys):
@@ -1064,6 +1199,15 @@ def test_require_mode_errors_when_no_daemon_can_be_reached(monkeypatch):
         daemon_client.connect(spawn_wait=0.1)
 
 
+def test_require_stays_strict_when_autostart_disabled(monkeypatch):
+    from qmu.instance import QMUError
+
+    monkeypatch.setenv("QMU_DAEMON", "require")
+    monkeypatch.setattr(daemon_client, "autostart_allowed", lambda: False)
+    with pytest.raises(QMUError, match="QMU_DAEMON=require"):
+        daemon_client.connect()
+
+
 def test_off_mode_never_touches_the_socket_or_spawns(monkeypatch, capsys):
     """The autouse fixture's `QMU_DAEMON=off` keeps the suite daemon-free."""
     assert os.environ["QMU_DAEMON"] == "off"
@@ -1073,6 +1217,9 @@ def test_off_mode_never_touches_the_socket_or_spawns(monkeypatch, capsys):
     assert not (cache_home() / "daemon.sock").exists()
     assert not (cache_home() / "daemon.json").exists()
     assert daemon_client.connect() is None
+    capsys.readouterr()
+    assert cli.main(["--format", "json", "daemon", "start"]) == 1
+    assert "QMU_DAEMON=off" in json.loads(capsys.readouterr().out)["error"]
 
 
 def test_daemon_status_command_without_a_daemon(monkeypatch, capsys):
@@ -1101,10 +1248,11 @@ def test_daemon_status_command_with_a_daemon(daemon_env, vm, capsys):
     assert "Daemon: running" in text and "fake-vm" in text
 
 
-def test_daemon_start_and_stop_spawn_and_reap_a_real_process(monkeypatch, capsys):
-    """The one end-to-end spawn: a real `python -m qmu daemon run` on the
+@pytest.mark.parametrize("mode", ["auto", "require"])
+def test_daemon_start_and_stop_spawn_and_reap_a_real_process(mode, monkeypatch, capsys):
+    """Explicit lifecycle operations on a real `python -m qmu daemon run` on the
     isolated cache dir, stopped before the test ends."""
-    monkeypatch.setenv("QMU_DAEMON", "auto")
+    monkeypatch.setenv("QMU_DAEMON", mode)
     daemon_client.reset()
     rc = cli.main(["--format", "json", "daemon", "start"])
     started = json.loads(capsys.readouterr().out)
@@ -1124,6 +1272,9 @@ def test_daemon_start_and_stop_spawn_and_reap_a_real_process(monkeypatch, capsys
     assert not daemon_client.socket_path_for(None).exists()
     log = daemon_client.log_path().read_text()
     assert "serving" in log and "stopped" in log
+    assert cli.main(["--format", "json", "daemon", "stop"]) == 0
+    again = json.loads(capsys.readouterr().out)
+    assert not again["running"] and not again["stopped"]
 
 
 @pytest.mark.parametrize("mode", ["daemon", "standalone"])

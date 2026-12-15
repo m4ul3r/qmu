@@ -564,6 +564,10 @@ class Daemon:
         is free for whoever asked. A VM that already exited is simply
         forgotten — its waiters got `exited` first.
         """
+        with self._adopt_lock(vm_id):
+            return self._unwatch(vm_id)
+
+    def _unwatch(self, vm_id: str) -> bool:
         with self.cond:
             watch = self.watches.pop(vm_id, None)
             if watch is not None and not watch.exited:
@@ -978,10 +982,17 @@ class Daemon:
 
         if pattern is None:
             return self._wait_bare(session, watch, start, deadline, pending_event, stream, progress)
-        return self._wait_pattern(
-            session, watch, start, deadline, pending_event, stream, progress,
-            pattern=pattern, start_offset=start_offset, ignore_crash=ignore_crash,
-        )
+        scan_from = watch.boot_offset if start_offset is None else start_offset
+        tail = SerialTail(watch.inst.serial_log, offset=scan_from)
+        try:
+            with tail.follow(lambda: not watch.exited and instance_alive(watch.inst)):
+                return self._wait_pattern(
+                    session, watch, start, deadline, pending_event, stream, progress,
+                    pattern=pattern, tail=tail, ignore_crash=ignore_crash,
+                )
+        except OSError as exc:
+            # The client words this exactly like its standalone read error.
+            raise _OpError(str(exc), type(exc).__name__, inconclusive=True) from exc
 
     def _wait_bare(
         self, session, watch: VMWatch, start, deadline, pending_event, stream, progress
@@ -1040,14 +1051,13 @@ class Daemon:
 
     def _wait_pattern(
         self, session, watch: VMWatch, start, deadline, pending_event, stream, progress, *,
-        pattern: str, start_offset: int | None, ignore_crash: bool,
+        pattern: str, tail: SerialTail, ignore_crash: bool,
     ) -> dict[str, Any]:
         try:
             matcher = re.compile(pattern)
         except re.error as exc:
             raise _OpError(f"Invalid --pattern regex {pattern!r}: {exc}", "InvalidPattern") from exc
-        scan_from = watch.boot_offset if start_offset is None else start_offset
-        tail = SerialTail(watch.inst.serial_log, offset=scan_from)
+        scan_from = tail.offset
         reason = "timeout"
         matched: str | None = None
         terminal_panic_seen = False
@@ -1060,12 +1070,7 @@ class Daemon:
                     raise _ClientGone()
             stream(event)
             progress(tail.offset)
-            try:
-                scan = scan_for_pattern(tail, matcher, final=final, stop_at_panic=not ignore_crash)
-            except OSError as exc:
-                # The cause alone: the client words the inconclusive verdict
-                # exactly as its standalone loop does, error_type included.
-                raise _OpError(str(exc), type(exc).__name__, inconclusive=True) from exc
+            scan = scan_for_pattern(tail, matcher, final=final, stop_at_panic=not ignore_crash)
             if scan.terminal_panic:
                 terminal_panic_seen = True
             if scan.matched_line is not None:
@@ -1086,12 +1091,9 @@ class Daemon:
                 # marker reaches the console until the debugger resumes it.
                 # A halted guest writes nothing more, so its withheld
                 # trailing fragment is final: release it before deciding.
-                try:
-                    scan = scan_for_pattern(
-                        tail, matcher, final=True, stop_at_panic=not ignore_crash
-                    )
-                except OSError as exc:
-                    raise _OpError(str(exc), type(exc).__name__, inconclusive=True) from exc
+                scan = scan_for_pattern(
+                    tail, matcher, final=True, stop_at_panic=not ignore_crash
+                )
                 if scan.matched_line is not None:
                     matched = scan.matched_line
                     reason = "pattern_matched"
@@ -1131,6 +1133,7 @@ class Daemon:
             "running": snapshot["running"],
             "qemu_status": snapshot["qemu_status"],
             "qmp_busy": snapshot["qmp_busy"],
+            "qmp_lost": snapshot["qmp_lost"],
         }
 
 

@@ -2729,6 +2729,15 @@ def _wait_already_stopped(args: argparse.Namespace, inst: Any) -> Result:
     )
 
 
+def _wait_halt_recovery(inst: Any, status: str) -> tuple[str, list[str]]:
+    """Only offer a resume for a known pause, not migration or shutdown."""
+    if status in ("paused", "debug", "restore-vm"):
+        stop, text = _stopped_guest_payload(inst, status)
+        return stop["hint"], text[1:]
+    inspect = f"Check the VM state: qmu status --vm {shlex.quote(inst.vm_id)}"
+    return f"QEMU reports '{status}'. {inspect}", [inspect]
+
+
 def _finish_wait(
     args: argparse.Namespace,
     inst: Any,
@@ -2835,6 +2844,11 @@ def _finish_wait(
     elif reason == _WAIT_REASON_TERMINAL_PANIC:
         exit_code = 3
         result["hint"] = f"Guest PANICKED: qmu crash --vm {inst.vm_id}; then qmu kill --vm {inst.vm_id}"
+    elif guest == GUEST_PAUSED and qemu_status not in ("unknown", "running"):
+        exit_code = 124
+        hint, recovery = _wait_halt_recovery(inst, qemu_status)
+        result["hint"] = hint
+        lines.extend(recovery)
     else:
         exit_code = 124
         result["hint"] = (
@@ -2850,7 +2864,7 @@ _CRASH_SETTLE_INTERVAL = 0.2
 _CRASH_SETTLE_MAX = 3.0
 
 
-def _settled_crash(inst: Any, start_offset: int) -> str | None:
+def _settled_crash(inst: Any, start_offset: int, *, tail: SerialTail | None = None) -> str | None:
     """Re-extract a crash once the serial log stops growing.
 
     Bounded: a guest that keeps printing forever must not stall the wait.
@@ -2863,6 +2877,8 @@ def _settled_crash(inst: Any, start_offset: int) -> str | None:
         if current == previous:
             break
         previous = current
+    if tail is not None:
+        return tail.crash(start_offset)
     return extract_crash(inst.serial_log, start_offset=start_offset)
 
 
@@ -2910,15 +2926,18 @@ def _wait_for_pattern(args: argparse.Namespace) -> Result:
     start_offset = max(epoch_offset, banner_offset)
     scan_scope = "boot-banner" if banner_offset > epoch_offset else "epoch"
 
-    if daemon is not None:
-        return _pattern_wait_via_daemon(
-            args, inst, matcher, start=start, deadline=deadline,
-            start_offset=start_offset, scan_scope=scan_scope,
-        )
-    return _pattern_wait_standalone(
-        args, inst, matcher, start=start, deadline=deadline,
-        start_offset=start_offset, scan_scope=scan_scope,
-    )
+    wait = _pattern_wait_via_daemon if daemon is not None else _pattern_wait_standalone
+    # Pin the original log even if a daemon later hands the wait back to
+    # us. A concurrent clean kill may unlink it before our final scan.
+    tail = SerialTail(inst.serial_log, offset=start_offset)
+    try:
+        with tail.follow(lambda: instance_alive(inst)):
+            return wait(
+                args, inst, matcher, tail=tail, start=start, deadline=deadline,
+                start_offset=start_offset, scan_scope=scan_scope,
+            )
+    except OSError as exc:
+        return _pattern_inconclusive(args, inst, str(exc), type(exc).__name__)
 
 
 def _pattern_wait_standalone(
@@ -2926,6 +2945,7 @@ def _pattern_wait_standalone(
     inst: Any,
     matcher: re.Pattern[str],
     *,
+    tail: SerialTail,
     start: float,
     deadline: float | None,
     start_offset: int,
@@ -2946,7 +2966,6 @@ def _pattern_wait_standalone(
     wait used to burn its whole `--timeout` on it and hint "raise --timeout"
     (#235).
     """
-    tail = SerialTail(inst.serial_log, offset=start_offset)
     matched_line: str | None = None
     reason = "timeout"
     crash: str | None = None
@@ -2956,12 +2975,9 @@ def _pattern_wait_standalone(
     halt: str | None = None
 
     while True:
-        try:
-            scan = scan_for_pattern(
-                tail, matcher, final=saw_dead, stop_at_panic=not args.ignore_crash
-            )
-        except OSError as exc:
-            return _pattern_inconclusive(args, inst, str(exc), type(exc).__name__)
+        scan = scan_for_pattern(
+            tail, matcher, final=saw_dead, stop_at_panic=not args.ignore_crash
+        )
         if scan.terminal_panic:
             terminal_panic_seen = True
         if scan.matched_line is not None:
@@ -2982,9 +2998,7 @@ def _pattern_wait_standalone(
             # visible several hundred ms before the panic epilogue that follows
             # it, so extracting immediately returns whichever half had landed.
             # Let the log settle first, or `crash` is a flake.
-            crash = _settled_crash(inst, start_offset) or extract_crash(
-                inst.serial_log, start_offset=start_offset
-            )
+            crash = _settled_crash(inst, start_offset, tail=tail)
             reason = "crash"
             break
 
@@ -3003,12 +3017,9 @@ def _pattern_wait_standalone(
             # A halted guest writes nothing more, so the withheld trailing
             # fragment is all it wrote: release it before deciding, or a
             # newline-less marker already on the console is a false no-match.
-            try:
-                scan = scan_for_pattern(
-                    tail, matcher, final=True, stop_at_panic=not args.ignore_crash
-                )
-            except OSError as exc:
-                return _pattern_inconclusive(args, inst, str(exc), type(exc).__name__)
+            scan = scan_for_pattern(
+                tail, matcher, final=True, stop_at_panic=not args.ignore_crash
+            )
             if scan.matched_line is not None:
                 matched_line, reason = scan.matched_line, "pattern_matched"
             else:
@@ -3017,16 +3028,18 @@ def _pattern_wait_standalone(
 
         if deadline is not None and time.monotonic() >= deadline:
             reason = "timeout"
-            if run_state is not None:
-                # The wait is over: this read may take its time (a loaded
-                # host answers slower than the in-loop budget).
+            # Ordinary VMs only need a single bounded probe at timeout.
+            # Never make serial scanning depend on a free QMP slot.
+            if run_state is None:
+                halt = _RunStateWatch(inst).poll()
+            else:
                 halt = run_state.poll(fresh=True, budget=_WAIT_QMP_FINAL_BUDGET)
             break
 
         time.sleep(_PATTERN_POLL_INTERVAL)
 
     if reason == "process_exited" and crash is None:
-        crash = extract_crash(inst.serial_log, start_offset=start_offset)
+        crash = tail.crash(start_offset)
 
     return _finish_pattern_wait(
         args, inst,
@@ -3038,14 +3051,13 @@ def _pattern_wait_standalone(
 
 
 class _RunStateWatch:
-    """QEMU's run state for a `--pattern` wait on a `--gdb` VM (#235).
+    """Bounded QEMU run-state reads for a pattern wait (#235, #262).
 
     One `query-status` per `interval`, run on a daemon thread that is joined
     for at most `_WAIT_QMP_BUDGET`: a QMP slot another client holds costs a
     2 s greeting timeout, and waiting it out inline stalled the serial scan
     and the deadline (the rule `guest._GuestWatcher` follows for SSH
-    commands). One query is in flight at a time; a poll that finds it still
-    blocked reads the last answer.
+    commands). A fresh read that is still blocked supplies no evidence.
     """
 
     def __init__(self, inst: Any, interval: float = 1.0) -> None:
@@ -3057,8 +3069,7 @@ class _RunStateWatch:
 
     def _query(self) -> None:
         probe = _query_qmp(self._inst)
-        connected = probe.state in (QMP_CONNECTED, QMP_DAEMON)
-        self._halted = probe.status if connected and probe.running is False else None
+        self._halted = _observed_halt(probe)
 
     def poll(self, *, fresh: bool = False, budget: float | None = None) -> str | None:
         """QEMU's status word while it says the vCPUs are halted, else None;
@@ -3075,7 +3086,16 @@ class _RunStateWatch:
                 self._thread.join(_WAIT_QMP_BUDGET if budget is None else budget)
             elif budget is not None:
                 self._thread.join(budget)
+            if fresh and self._thread.is_alive():
+                return None
         return self._halted
+
+
+def _observed_halt(probe: _QMPProbe) -> str | None:
+    if (probe.state in (QMP_CONNECTED, QMP_DAEMON) and probe.running is False
+            and probe.status not in ("unknown", "running")):
+        return probe.status
+    return None
 
 
 # How long one `_RunStateWatch` poll waits for QEMU's answer.
@@ -3120,6 +3140,7 @@ def _pattern_wait_via_daemon(
     inst: Any,
     matcher: re.Pattern[str],
     *,
+    tail: SerialTail,
     start: float,
     deadline: float | None,
     start_offset: int,
@@ -3134,12 +3155,19 @@ def _pattern_wait_via_daemon(
         reply = _daemon_wait_request(args, inst, pattern=args.pattern, start_offset=start_offset)
     except daemon_client.DaemonError as exc:
         if exc.fields.get("inconclusive"):
+            # Cleanup can fall between the client's open and the daemon's.
+            # The client can still do the final scan of the original file.
+            if exc.error_type == "FileNotFoundError" and not instance_alive(inst):
+                return _pattern_wait_standalone(
+                    args, inst, matcher, tail=tail, start=start, deadline=deadline,
+                    start_offset=start_offset, scan_scope=scan_scope,
+                )
             return _pattern_inconclusive(args, inst, str(exc), exc.error_type)
         raise QMPError(str(exc)) from exc
     except _WaitReleased as released:
         daemon_client.mark_released(inst.vm_id)
         return _pattern_wait_standalone(
-            args, inst, matcher, start=start, deadline=deadline,
+            args, inst, matcher, tail=tail, start=start, deadline=deadline,
             start_offset=start_offset, scan_scope=scan_scope, warnings=(released.note,),
         )
     matched_line = reply.get("matched_line")
@@ -3148,23 +3176,17 @@ def _pattern_wait_via_daemon(
     terminal_panic_seen = bool(reply.get("terminal_panic_seen"))
     crash: str | None = None
     if reason == "crash":
-        crash = _settled_crash(inst, start_offset) or extract_crash(
-            inst.serial_log, start_offset=start_offset
-        )
+        crash = _settled_crash(inst, start_offset, tail=tail)
     elif reason == "process_exited":
-        crash = extract_crash(inst.serial_log, start_offset=start_offset)
-    # #235: the daemon ends the wait at a gdbstub stop (`debugger_stop`) and
-    # reports the run state it ended in; a timeout on a halted `--gdb` guest
-    # names the halt, as the standalone loop does.
+        crash = tail.crash(start_offset)
+    # A timeout can end paused even without a debugger. A busy or lost
+    # connection cannot establish a current halt.
     halt: str | None = None
     qemu_status = reply.get("qemu_status")
     if reason == "debugger_stop":
         halt = qemu_status if isinstance(qemu_status, str) else "debug"
-    elif (
-        reason == "timeout" and inst.gdb_port is not None
-        and reply.get("running") is False and isinstance(qemu_status, str)
-    ):
-        halt = qemu_status
+    elif reason == "timeout" and not reply.get("qmp_lost"):
+        halt = _observed_halt(_probe_from_daemon(reply))
     return _finish_pattern_wait(
         args, inst,
         matched_line=matched_line, reason=reason, crash=crash,
@@ -3269,17 +3291,19 @@ def _finish_pattern_wait(
         )
     elif reason == "process_exited":
         exit_code = 1
+        selector = shlex.quote(vm)
         result["hint"] = (
-            f"QEMU exited before /{p}/ matched; read the retained log: "
-            f"qmu log --vm {vm} --tail 100; then qmu prune --vm {vm}"
+            f"QEMU exited before /{p}/ matched. If logs were kept, inspect them "
+            f"with qmu log --vm {selector} --tail 100; then qmu prune --vm {selector}. "
+            f"For later inspection, use qmu kill --no-clean --vm {selector} next time."
         )
     elif halt is not None:
         # A guest halted at the end of the wait (#235): its marker cannot
         # come until something resumes it, so name the stop and its resume
         # instead of a longer --timeout, which cannot help.
         exit_code = 1 if reason == "debugger_stop" else 124
-        stop, stop_text = _stopped_guest_payload(inst, halt)
-        result["guest_state"] = stop["guest_state"]
+        recovery, stop_text = _wait_halt_recovery(inst, halt)
+        result["guest_state"] = GUEST_PAUSED
         result["qemu_status"] = halt
         lead = (
             f"VM '{vm}' halted at a debugger stop before /{p}/ matched"
@@ -3295,14 +3319,12 @@ def _finish_pattern_wait(
             if held is not None else ""
         )
         result["hint"] = (
-            f"{lead}: no marker reaches the console until the guest is resumed, "
-            f"so a longer --timeout cannot help.{inspect} {stop['hint']} Then rerun "
-            f"this wait: it rescans from byte {start_offset}, so a marker printed "
-            "meanwhile still matches."
+            f"{lead}: no marker reaches the console while halted.{inspect} "
+            f"{recovery} Then rerun this wait."
         )
         if held is not None:
             lines_out.append(f"Read the stop: pry --instance {held[0]} wait{held[1]}")
-        lines_out.extend(stop_text[1:])
+        lines_out.extend(stop_text)
     else:
         exit_code = 124
         result["hint"] = (
