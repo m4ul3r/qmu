@@ -211,10 +211,11 @@ def test_explicit_stopped_pattern_wait_agrees_with_retained_log(
     assert (instance_mod.load_instance(VM) is not None) == with_metadata
 
 
+@pytest.mark.parametrize("vm_id", [VM, "daily check", "-Sam's guest"])
 def test_stopped_pattern_wait_without_match_is_not_a_timeout(
-    cache, monkeypatch, capsys
+    cache, monkeypatch, capsys, vm_id
 ):
-    serial = _write_remnant(cache)
+    serial = _write_remnant(cache, vm_id)
     content = (
         "[    0.044413] kasan: KernelAddressSanitizer initialized\n"
         "probe did not complete\n"
@@ -224,7 +225,7 @@ def test_stopped_pattern_wait_without_match_is_not_a_timeout(
     monkeypatch.setattr(instance_mod, "find_orphan_qemus", lambda: [])
     _decoy_running(monkeypatch)
 
-    rc = cli.main(["wait", "--vm", VM, "--pattern", "QMU-BOOT-DONE",
+    rc = cli.main(["wait", f"--vm={vm_id}", "--pattern", "QMU-BOOT-DONE",
                    "--timeout", "0", "--format", "json"])
     payload = json.loads(capsys.readouterr().out)
 
@@ -234,9 +235,13 @@ def test_stopped_pattern_wait_without_match_is_not_a_timeout(
     assert payload["reason"] == "process_exited"
     assert payload["crash"] is None
     assert serial.read_text() == content
-    assert f"qmu log --vm {VM} --tail 100" in payload["hint"]
-    assert cli.main(["log", "--vm", VM, "--tail", "100", "--format", "json"]) == 0
-    assert json.loads(capsys.readouterr().out)["log"] == content
+    hint = payload["hint"]
+    assert "If logs were kept" in hint and "kill --no-clean" in hint
+    command = shlex.split(hint[hint.index("qmu log"):].split(";", 1)[0])
+    assert command[:2] == ["qmu", "log"]
+    assert cli.main(["--format", "json", *command[1:]]) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["vm_id"] == vm_id and receipt["log"] == content
 
 
 @pytest.mark.parametrize("terminal", [False, True])

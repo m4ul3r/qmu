@@ -2690,7 +2690,7 @@ def _wait_halt_recovery(inst: Any, status: str) -> tuple[str, list[str]]:
     if status in ("paused", "debug", "restore-vm"):
         stop, text = _stopped_guest_payload(inst, status)
         return stop["hint"], text[1:]
-    inspect = f"Check the VM state: qmu status --vm {shlex.quote(inst.vm_id)}"
+    inspect = f"Check the VM state: qmu status {vm_selector(inst.vm_id)}"
     return f"QEMU reports '{status}'. {inspect}", [inspect]
 
 
@@ -2803,7 +2803,8 @@ def _finish_wait(
         exit_code = 0
     elif reason == _WAIT_REASON_TERMINAL_PANIC:
         exit_code = 3
-        result["hint"] = f"Guest PANICKED: qmu crash --vm {inst.vm_id}; then qmu kill --vm {inst.vm_id}"
+        selector = vm_selector(inst.vm_id)
+        result["hint"] = f"Guest PANICKED: qmu crash {selector}; then qmu kill {selector}"
     elif guest == GUEST_PAUSED and qemu_status not in ("unknown", "running"):
         exit_code = 124
         hint, recovery = _wait_halt_recovery(inst, qemu_status)
@@ -3251,11 +3252,11 @@ def _finish_pattern_wait(
         )
     elif reason == "process_exited":
         exit_code = 1
-        selector = shlex.quote(vm)
+        selector = vm_selector(vm)
         result["hint"] = (
             f"QEMU exited before /{p}/ matched. If logs were kept, inspect them "
-            f"with qmu log --vm {selector} --tail 100; then qmu prune --vm {selector}. "
-            f"For later inspection, use qmu kill --no-clean --vm {selector} next time."
+            f"with qmu log {selector} --tail 100; then qmu prune {selector}. "
+            f"For later inspection, use qmu kill --no-clean {selector} next time."
         )
     elif halt is not None:
         # A guest halted at the end of the wait (#235): its marker cannot
