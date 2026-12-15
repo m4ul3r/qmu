@@ -135,8 +135,8 @@ log-only remnant) is a **description**, exit 0: `status: "stopped" |
 "held_back"` with `guest: null`, or `"orphaned"` with the live `guest`
 classification of its still-running QEMU; plus `pid_alive`, `logs_retained`,
 `crash_detected`, `harness`. A stopped `status` has **no** `qmp`, `qemu_status`
-or `ssh` keys (they describe a live QEMU; bare `wait` reports `qmp: null`
-instead) — test for presence, not `null`. Text: `VM 'X' is stopped (logs
+or `ssh` keys. Bare `wait` reports `qmp: null` for `already_stopped` but keeps
+the last probe on a witnessed exit. Text: `VM 'X' is stopped (logs
 retained; crash report waiting: qmu crash --vm X)`. Only an absent name is
 exit 1. `kill --vm X` on a stopped VM is exit 0 with `already_stopped: true`
 and still reaps a recorded pry bridge (`bridge_reaped: true`)

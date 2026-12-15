@@ -247,6 +247,42 @@ def test_final_line_written_just_before_exit_still_matches(
     assert payload["matched"] is True
 
 
+@pytest.mark.parametrize("last,expected", [
+    ("", 1), ("DONE\n", 0), ("DONE", 0), (TERMINAL_PANIC_LOG, 3),
+])
+def test_clean_kill_preserves_the_final_scan(wait_env, monkeypatch, capsys, last, expected):
+    wait_env.write_text("booting\n")
+    alive = True
+
+    def finish(_seconds):
+        nonlocal alive
+        with wait_env.open("a") as log:
+            log.write(last)
+        alive = False
+        wait_env.unlink()
+
+    monkeypatch.setattr(lifecycle, "instance_alive", lambda inst: alive)
+    monkeypatch.setattr(lifecycle.time, "sleep", finish)
+    monkeypatch.setattr(lifecycle, "_CRASH_SETTLE_MAX", 0)
+    rc, payload = _run_json(capsys, "--pattern", "DONE$", "--timeout", "5")
+    assert rc == expected
+    if expected == 0:
+        assert payload["matched_line"] == "DONE"
+    elif expected == 3:
+        assert "Kernel panic" in payload["crash"]
+    else:
+        assert payload["reason"] == "process_exited"
+        assert "kill --no-clean" in payload["hint"]
+        assert "read the retained log" not in payload["hint"]
+
+
+def test_unlink_during_live_wait_is_inconclusive(wait_env, monkeypatch, capsys):
+    monkeypatch.setattr(lifecycle.time, "sleep", lambda _: wait_env.unlink())
+    rc, payload = _run_json(capsys, "--pattern", "DONE", "--timeout", "1")
+    assert rc == 4 and payload["inconclusive"] is True
+    assert payload["error_type"] == "FileNotFoundError"
+
+
 def test_unterminated_final_line_matches_after_the_vm_dies(
     wait_env, monkeypatch, capsys
 ):

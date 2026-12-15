@@ -229,18 +229,18 @@ means sshd answered and refused `ssh_user` (the guest is `serving`;
 Both crash reads are scoped to the latest kernel boot banner, so a previous
 boot's panic never labels a healthy rebooted guest as gone.
 
-**QMP** (`qmp`): `connected` · `busy` (another client holds QEMU's single QMP
+**QMP** (`qmp`): `connected` · `daemon` · `busy` (another client holds QEMU's single QMP
 slot — a debugger bridge, a wedged `savevm`; bare `wait` never holds it) ·
 `unreachable` · `"skipped"` (`list` did not consult QMP, e.g. a stopped VM) ·
-null (stopped, in bare `wait` only). A stopped `status` **omits** `qmp`,
+null (bare `wait` with no observation, e.g. `already_stopped`). A stopped `status` **omits** `qmp`,
 `qemu_status` and `ssh` altogether — they describe a live QEMU — so check for
-the key, not for `null`. When not `connected`, `qemu_status` is `unknown` and
-nothing QMP-derived is claimed. `kill` under a held socket skips the graceful
+the key, not for `null`. A witnessed exit keeps the last observation in
+`wait`; read `stopped` and `reason` for liveness. `kill` under a held socket skips the graceful
 `quit` after 1 s and signals (≈1 s, not 14 s). `status --vm X` and `list`
 classify a held slot identically (`qmp: "busy"`, `qemu_status: "unknown"`,
 each spending its ~2 s QMP budget). `list` row schema: a running row carries `qmp` and
 `qemu_status` (the same values `status` reports; `unknown` whenever `qmp`
-is not `connected`); a stopped/orphaned/held-back row has `qmp: "skipped"`
+is `busy` or `unreachable`); a stopped/orphaned/held-back row has `qmp: "skipped"`
 and **no** `qemu_status` (nor `qmp_socket`) key — never `qemu_status:
 null` — so test for key presence. With a
 gdb client attached, `status`/
