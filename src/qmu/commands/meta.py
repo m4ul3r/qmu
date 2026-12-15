@@ -366,7 +366,9 @@ def _handle_config_show(args: argparse.Namespace) -> Result:
             "initrd": config.initrd,
             "cmdline": config.cmdline,
             "profile": config.profile,
-            "resolved_cmdline": config.cmdline or config.profiles.get(config.profile),
+            "resolved_cmdline": (
+                config.cmdline if config.cmdline is not None else config.profiles.get(config.profile)
+            ),
         },
         "machine": {
             "arch": config.arch,
@@ -417,7 +419,7 @@ def _handle_config_show(args: argparse.Namespace) -> Result:
     if config.initrd:
         lines.append(path_row("Initrd:", "initrd", "boot.initrd", "(not set)"))
     lines.append(row("Profile:", config.profile, "boot.profile"))
-    if config.cmdline:
+    if config.cmdline is not None:
         lines.append(row("Cmdline:", config.cmdline, "boot.cmdline"))
     else:
         lines.append(row(

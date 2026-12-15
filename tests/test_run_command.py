@@ -363,17 +363,18 @@ def test_keep_leaves_the_vm_running(harness, capsys):
     assert "run-vm" in captured.err and "running" in captured.err
 
 
-def test_text_stdout_is_the_guest_bytes_with_no_added_newline(harness, capsysbinary):
+@pytest.mark.parametrize("body", [b"x", b"\x00\xff" * 32_768], ids=["one-byte", "large-binary"])
+def test_text_stdout_is_the_guest_bytes_with_no_added_newline(harness, capsysbinary, body):
     """`qmu run -- 'printf x' | od -An -tx1` measured `78 0a` (#80): the
     text renderer line-terminated the guest's stdout. `run` shares exec's
     emitter, so it is byte-exact too, with the follow-up notes on stderr."""
     install, state = harness
-    install(run_result=(0, GuestText(b"x"), GuestText(b"")))
+    install(run_result=(0, GuestText(body), GuestText(b"")))
 
     rc = cli.main(_argv("printf x"))
 
     assert rc == 0
-    assert capsysbinary.readouterr().out == b"x"
+    assert capsysbinary.readouterr().out == body
 
 
 def test_unexpected_error_after_launch_still_stops_the_vm(monkeypatch, harness):

@@ -24,7 +24,7 @@ from .qmp import QMPBusyError, QMPClient, QMPError
 
 
 def _resolve_boot_file(value: str, label: str, source: str = "") -> Path:
-    """Resolve a kernel/initrd path, naming the absolute path on failure.
+    """Resolve a boot input to a regular file, naming its absolute path on failure.
 
     `source` is the config provenance suffix (see
     `QMUConfig.describe_path_source`) so a value that came from a qmu.toml in
@@ -52,7 +52,7 @@ def _resolve_boot_file(value: str, label: str, source: str = "") -> Path:
     if not stat.S_ISREG(mode):
         raise QMUError(
             f"{label} is not a regular file: {path}{source}",
-            hint=f"ls -l {path}; point at the image file itself",
+            hint=f"ls -l {path}; specify a regular file for the {label.lower()}",
         )
     return path
 
@@ -732,17 +732,17 @@ def resolve_cmdline(
     forced through `--cmdline` — restating the whole line is how `root=` gets
     dropped by accident.
     """
-    if profile not in config.profiles:
-        valid = ", ".join(config.profiles.keys())
-        raise QMUError(
-            f"Unknown profile '{profile}'. Valid: {valid}",
-            hint=f"pass one of --profile {valid}, or define [profiles] in qmu.toml",
-        )
-
-    resolved = config.profiles[profile] if cmdline is None else cmdline
+    if cmdline is None:
+        cmdline = config.profiles.get(profile)
+        if cmdline is None:
+            valid = ", ".join(config.profiles)
+            raise QMUError(
+                f"Unknown profile '{profile}'. Valid: {valid}",
+                hint=f"pass one of --profile {valid}, or define [profiles] in qmu.toml",
+            )
     if append:
-        resolved = f"{resolved} {append}".strip()
-    return resolved
+        cmdline = f"{cmdline} {append}".strip()
+    return cmdline
 
 
 def launch_vm(
@@ -788,10 +788,8 @@ def launch_vm(
     # a harness launch WITHOUT --drive attaches the configured rootfs if it
     # exists (the caller may rely on it for `root=`), so it stays recorded.
     rootfs_path: Path | None = None
-    if drives:
-        pass
-    elif not harness:
-        if config.rootfs is None:
+    if not drives:
+        if config.rootfs is None and not harness:
             raise QMUError(
                 "No rootfs configured. Set [drive] rootfs in qmu.toml or pass --rootfs. "
                 "For a boot-and-die kernel (initramfs-only, kernelCTF, syzkaller repro) "
@@ -800,17 +798,10 @@ def launch_vm(
                 hint="pass --rootfs <image> (or --harness for initramfs-only kernels); "
                      "tools/mkrootfs.sh builds one",
             )
-        rootfs_path = Path(config.rootfs).expanduser().resolve()
-        if not rootfs_path.exists():
-            raise QMUError(
-                f"Rootfs image not found: {rootfs_path}"
-                f"{config.describe_path_source('rootfs')}",
-                hint=f"ls -l {rootfs_path}; qmu config show names the file that set it",
+        if config.rootfs is not None and (not harness or Path(config.rootfs).expanduser().exists()):
+            rootfs_path = _resolve_boot_file(
+                config.rootfs, "Rootfs image", config.describe_path_source("rootfs")
             )
-    elif config.rootfs is not None:
-        candidate = Path(config.rootfs).expanduser().resolve()
-        if candidate.exists():
-            rootfs_path = candidate
 
     key_path: Path | None = None
     if not harness:
@@ -819,12 +810,9 @@ def launch_vm(
                 "No SSH key configured. Set [ssh] key in qmu.toml or pass --ssh-key",
                 hint="qmu config init (writes a starter [ssh] key); or pass --ssh-key <key>",
             )
-        key_path = Path(config.ssh_key).expanduser().resolve()
-        if not key_path.exists():
-            raise QMUError(
-                f"SSH key not found: {key_path}{config.describe_path_source('ssh_key')}",
-                hint=f"ls -l {key_path}; qmu config show names the file that set it",
-            )
+        key_path = _resolve_boot_file(
+            config.ssh_key, "SSH key", config.describe_path_source("ssh_key")
+        )
 
     initrd_path: Path | None = None
     if initrd is not None:

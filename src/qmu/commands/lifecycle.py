@@ -91,7 +91,7 @@ from ..serial import (
     serial_log_offset,
 )
 from ..ssh import probe_refused_auth
-from ..vm import launch_vm, suspect_dotted_params
+from ..vm import launch_vm, resolve_cmdline, suspect_dotted_params
 from .._cliutil import (
     Result,
     _add_common_opts,
@@ -275,7 +275,7 @@ def _warn_suspect_dotted_params(
     """
     full = " ".join(
         part for part in (
-            config.cmdline or config.profiles.get(config.profile, ""),
+            config.cmdline if config.cmdline is not None else config.profiles.get(config.profile, ""),
             append or "",
         ) if part
     )
@@ -312,7 +312,7 @@ def _warn_arch_cmdline_mismatch(
     arch = config.arch
     resolved = " ".join(
         part for part in (
-            config.cmdline or config.profiles.get(config.profile, ""),
+            config.cmdline if config.cmdline is not None else config.profiles.get(config.profile, ""),
             args.append or "",
         ) if part
     )
@@ -4142,14 +4142,19 @@ _STARTER_PLACEHOLDERS = {
 }
 
 
-def _missing_path_detail(config: Any, field_name: str) -> str:
-    """`<as written> (…not found) — resolves to <abs> [<layer>]` for a
-    configured path that does not exist."""
+def _invalid_path_detail(config: Any, field_name: str) -> str:
+    """Name the written value, the problem, and the layer that set it."""
     written = config.written_path(field_name)
-    value = getattr(config, field_name)
+    path = Path(getattr(config, field_name)).expanduser()
+    if written == "":
+        written, problem = '""', "empty path"
+    elif path.exists():
+        problem = "not a regular file"
+    else:
+        problem = "not found"
     note = "CHANGE ME placeholder; " if written == _STARTER_PLACEHOLDERS.get(field_name) else ""
-    text = f"{written} ({note}not found)"
-    resolved = str(Path(value).expanduser())
+    text = f"{written} ({note}{problem})"
+    resolved = str(path)
     if resolved != written:
         text += f" — resolves to {resolved}"
     return f"{text} [{config.source_layer(field_name)}]"
@@ -4262,7 +4267,7 @@ def _handle_doctor(args: argparse.Namespace) -> Result:
         else:
             checks.append(_doctor_row(
                 "kernel", "fail",
-                _missing_path_detail(config, "kernel")
+                _invalid_path_detail(config, "kernel")
                 + "; set [boot] kernel in qmu.toml or pass --kernel — launch "
                   "will fail with `Kernel not found`.",
                 hint=_path_hint("[boot] kernel", "--kernel"),
@@ -4284,7 +4289,7 @@ def _handle_doctor(args: argparse.Namespace) -> Result:
         else:
             checks.append(_doctor_row(
                 "initrd", "fail",
-                _missing_path_detail(config, "initrd")
+                _invalid_path_detail(config, "initrd")
                 + "; set [boot] initrd in qmu.toml or pass --initrd — launch "
                   "will fail with `Initrd not found`.",
                 hint=_path_hint("[boot] initrd", "--initrd"),
@@ -4293,6 +4298,16 @@ def _handle_doctor(args: argparse.Namespace) -> Result:
         checks.append(_doctor_row(
             "initrd", "info", "not configured (optional; set [boot] initrd or pass --initrd)",
         ))
+
+    try:
+        resolve_cmdline(config, profile=config.profile, cmdline=config.cmdline)
+    except QMUError as exc:
+        checks.append(_doctor_row("boot profile", "fail", str(exc), hint=exc.hint))
+    else:
+        if config.cmdline is None:
+            checks.append(_doctor_row("boot profile", "ok", config.profile))
+        else:
+            checks.append(_doctor_row("boot profile", "info", "overridden by [boot] cmdline"))
 
     # Rootfs and SSH key. "Not configured" gates only when a flagless
     # `qmu launch` would actually fail on it: [boot] kernel is set and the
@@ -4304,14 +4319,16 @@ def _handle_doctor(args: argparse.Namespace) -> Result:
     harness_shaped = config.initrd is not None and config.rootfs is None
     unconfigured = "fail" if kernel_configured and not harness_shaped else "warn"
     rootfs_hint = _path_hint("[drive] rootfs", "--rootfs")
-    if config.rootfs:
-        if Path(config.rootfs).expanduser().exists():
+    rootfs_path = Path(config.rootfs).expanduser() if config.rootfs is not None else None
+    if rootfs_path is not None:
+        if rootfs_path.is_file():
             checks.append(_doctor_row("rootfs image", "ok", config.rootfs))
         else:
             checks.append(_doctor_row(
-                "rootfs image", "fail", _missing_path_detail(config, "rootfs"),
+                "rootfs image", "fail", _invalid_path_detail(config, "rootfs"),
                 hint=rootfs_hint,
             ))
+            rootfs_path = None
     else:
         checks.append(_doctor_row(
             "rootfs image", unconfigured,
@@ -4320,15 +4337,19 @@ def _handle_doctor(args: argparse.Namespace) -> Result:
         ))
 
     key_hint = _path_hint("[ssh] key", "--ssh-key")
-    if config.ssh_key:
+    if config.ssh_key is not None:
         key_path = Path(config.ssh_key).expanduser()
-        if key_path.exists():
+        if key_path.is_file():
             checks.append(_doctor_row("SSH key", "ok", config.ssh_key))
-            checks.append(_ssh_key_permissions_row(config.ssh_key, key_path))
+            if not harness_shaped:
+                checks.append(_ssh_key_permissions_row(config.ssh_key, key_path))
         else:
+            detail = _invalid_path_detail(config, "ssh_key")
+            if harness_shaped:
+                detail += "; not needed for --harness boots"
             checks.append(_doctor_row(
-                "SSH key", "fail", _missing_path_detail(config, "ssh_key"),
-                hint=key_hint,
+                "SSH key", "warn" if harness_shaped else "fail", detail,
+                hint="omit [ssh] key for --harness boots" if harness_shaped else key_hint,
             ))
     else:
         checks.append(_doctor_row(
@@ -4376,12 +4397,9 @@ def _handle_doctor(args: argparse.Namespace) -> Result:
     libguestfs_row, appliance_runs = _check_libguestfs()
     checks.append(libguestfs_row)
 
-    # Rootfs sshd policy (#75): only an image that exists can be opened, and
-    # a missing one already has its `[!] rootfs image` row above.
-    if config.rootfs and Path(config.rootfs).expanduser().exists():
-        checks.append(_check_rootfs_sshd_policy(
-            str(Path(config.rootfs).expanduser()), appliance_runs,
-        ))
+    # Only probe a usable image; the file check above diagnosed invalid paths.
+    if rootfs_path is not None:
+        checks.append(_check_rootfs_sshd_policy(str(rootfs_path), appliance_runs))
 
     # pry (optional — only needed for `qmu gdb`)
     pry = shutil.which("pry")

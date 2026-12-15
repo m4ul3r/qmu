@@ -300,11 +300,18 @@ def _output(
         sys.stderr.write(f"[qmu] Output spilled to {result.artifact['artifact_path']}\n")
 
 
+def _stdout_is_terminal() -> bool:
+    try:
+        return sys.stdout.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
 def _write_bytes(args: argparse.Namespace, result: Result) -> None:
     """Text-mode delivery of `result.raw` on stdout, verbatim.
 
-    Inline output goes to `sys.stdout.buffer` untouched; a payload over the
-    spill budget, or `--out`, is written to the file exactly and described by
+    Pipes and redirects always get the full byte stream. Large terminal
+    output, or `--out`, is written to the file exactly and described by
     the usual pointer/envelope, so the artifact is checksum-comparable with
     what the guest wrote. The envelope's `ok` is the outcome of the operation
     that produced the bytes (`data["ok"]`), never "the file got written" —
@@ -315,22 +322,23 @@ def _write_bytes(args: argparse.Namespace, result: Result) -> None:
     data = result.data if isinstance(result.data, dict) else {}
     exit_code = data.get("exit_code")
     out = getattr(args, "out", None)
-    written = write_bytes_result(
-        raw,
-        out_path=Path(out) if out else None,
-        stem=result.stem,
-        suffix=result.suffix,
-        source_ok=bool(data.get("ok", False)),
-        exit_code=exit_code if isinstance(exit_code, int) else None,
-    )
-    if written.artifact is None:
-        sys.stdout.flush()
-        sys.stdout.buffer.write(raw)
-        sys.stdout.buffer.flush()
-        return
-    sys.stdout.write(written.rendered)
-    if written.spilled:
-        sys.stderr.write(f"[qmu] Output spilled to {written.artifact['artifact_path']}\n")
+    if out or _stdout_is_terminal():
+        written = write_bytes_result(
+            raw,
+            out_path=Path(out) if out else None,
+            stem=result.stem,
+            suffix=result.suffix,
+            source_ok=bool(data.get("ok", False)),
+            exit_code=exit_code if isinstance(exit_code, int) else None,
+        )
+        if written.artifact is not None:
+            sys.stdout.write(written.rendered)
+            if written.spilled:
+                sys.stderr.write(f"[qmu] Output spilled to {written.artifact['artifact_path']}\n")
+            return
+    sys.stdout.flush()
+    sys.stdout.buffer.write(raw)
+    sys.stdout.buffer.flush()
 
 
 def _write_notes(notes: tuple[str | bytes, ...]) -> None:

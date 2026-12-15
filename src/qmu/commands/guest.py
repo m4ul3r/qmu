@@ -78,6 +78,7 @@ from .._cliutil import (
     _preflight_ssh_guest,
     _qmp_stopped_status,
     _require_ssh,
+    _stdout_is_terminal,
     _stopped_guest_payload,
 )
 
@@ -474,7 +475,9 @@ def _add_exec(sub: argparse._SubParsersAction) -> None:
             "stdout on stdout, byte for byte, and the guest's stderr on stderr "
             "followed by `[exit code: N]` when N is non-zero, so "
             "`qmu exec ... > out.txt` and `qmu exec ... | grep` see guest "
-            "stdout only. A kernel panic while the command runs is reported "
+            "stdout only. On a terminal, large output spills after a live "
+            "preview; --out FILE saves all guest stdout directly. A kernel "
+            "panic while the command runs is reported "
             "(exit 3) as soon as the serial log shows it, without waiting for "
             "the SSH keepalive to notice."
         ),
@@ -1123,7 +1126,7 @@ def _with_guest_output(
     return status, data, stdout, text, notes
 
 
-# Bytes of guest stdout a streamed text-mode command may put on stdout before
+# Bytes of guest stdout a streamed text-mode command may show on a terminal before
 # the rest is diverted to a spill file: the same budget `write_bytes_result`
 # applies to a buffered payload, measured in bytes because the stream cannot
 # be decoded before it is written.
@@ -1148,24 +1151,13 @@ def _relay(stream: Any, data: bytes | str) -> None:
 
 
 class _TextStreamSink:
-    """Relay guest output to the terminal as it arrives (text mode).
+    """Relay guest bytes live. Only a terminal needs a bounded preview.
 
-    stdout chunks go to `sys.stdout.buffer` and stderr chunks to
-    `sys.stderr.buffer`, flushed after every write, so a long-running
-    exploit's progress is visible before it exits or `--timeout` fires. The
-    bytes are copied verbatim — `qmu exec ... | sha256sum` matches the
-    buffered rendering byte for byte.
-
-    The spill/`--out` contract of `Result.raw` is kept, with the one
-    difference a live stream forces: `--out FILE` streams into the file and
-    the pointer envelope follows at the end; without `--out`, output within
-    the budget (:data:`STREAM_SPILL_BYTES`) stays on stdout, and the first
-    chunk crossing it diverts the remainder into a spill file that then holds
-    the *whole* output (the prefix already shown included), announced by the
-    usual pointer + preview trailer once the command ends. The file (like
-    stdout) holds guest stdout only: the outcome text (a crash report, the
-    timeout or debugger-stop notice) is a stderr note, rendered after the
-    stream (#172).
+    Pipes and redirects get the complete stream, never a spill pointer.
+    On a terminal, keep the prefix until we know whether the stream spills:
+    the artifact must include the bytes already shown. `--out` writes the
+    whole stream directly to the requested file. In either file case the
+    pointer follows the command; diagnostics always go to stderr.
 
     `finish` writes whatever the final output holds beyond what was
     relayed: nothing for the real client, everything for a test double that
@@ -1176,12 +1168,10 @@ class _TextStreamSink:
 
     def __init__(self, *, out_path: Path | None, stem: str) -> None:
         self._stem = stem
-        self._explicit_out = out_path
         self._file = None
         self._path: Path | None = None
         self._spilled = False
-        self._shown = 0  # bytes on stdout
-        self._prefix = bytearray()  # stdout bytes shown, kept until diverted
+        self._prefix = bytearray() if out_path is None and _stdout_is_terminal() else None
         self._out_received = 0
         self._err_received = 0
         self.err_at_line_start = True
@@ -1214,26 +1204,24 @@ class _TextStreamSink:
         if not data:
             return
         if self._file is None:
-            room = STREAM_SPILL_BYTES - self._shown
-            if len(data) <= room:
-                self._emit(data)
-                self._prefix += data
+            if self._prefix is None:
+                _relay(sys.stdout, data)
                 return
-            # Budget crossed: show what still fits, then divert everything
-            # (the shown prefix included) to a spill file.
-            self._emit(data[:room])
-            self._prefix += data[:room]
+            room = STREAM_SPILL_BYTES - len(self._prefix)
+            if len(data) <= room:
+                _relay(sys.stdout, data)
+                self._prefix.extend(data)
+                return
+            if room:
+                _relay(sys.stdout, data[:room])
+            # The crossing chunk is written in full below, including any
+            # part of it just shown on the terminal.
             self._spilled = True
             self._open(_spill_path(self._stem, ".txt"))
-            self._file.write(bytes(self._prefix))
-            self._prefix = bytearray()
-            data = data[room:]
+            self._file.write(self._prefix)
+            self._prefix = None
         self._file.write(data)
         self._file.flush()
-
-    def _emit(self, data: bytes) -> None:
-        _relay(sys.stdout, data)
-        self._shown += len(data)
 
     def finish(
         self,
@@ -1269,8 +1257,8 @@ class _TextStreamSink:
             rendered = (
                 f"[qmu] Output spilled to {self._path} "
                 f"(~{artifact['token_estimate']} tokens)\n"
-                f"[qmu] Preview: first {self._shown} of {len(full)} bytes "
-                f"({len(full) - self._shown} omitted) streamed above\n"
+                f"[qmu] Preview: first {STREAM_SPILL_BYTES} of {len(full)} bytes "
+                f"({len(full) - STREAM_SPILL_BYTES} omitted) streamed above\n"
             )
         else:
             rendered = text_out_pointer(artifact)
@@ -1503,13 +1491,6 @@ def _guest_exit_hint(inst: VMInstance, rc: int, kernel_report: bool) -> str:
         f"The guest command exited {rc} — see stderr; if a kernel message is "
         f"expected: qmu exec --vm {inst.vm_id} 'dmesg | tail -n 30'"
     )
-
-
-def _stdout_is_terminal() -> bool:
-    try:
-        return sys.stdout.isatty()
-    except (AttributeError, ValueError):
-        return False
 
 
 def _guest_result(

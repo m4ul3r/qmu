@@ -235,6 +235,21 @@ def test_launch_probes_once_and_reuses_resolved_qemu_across_port_retry(
     assert [cmd[0] for cmd in commands] == [resolved, resolved]
 
 
+@pytest.mark.parametrize("field,label", [("rootfs", "Rootfs image"), ("ssh_key", "SSH key")])
+@pytest.mark.parametrize("empty", [False, True])
+def test_disk_and_key_must_be_files_before_launch(
+    tmp_path, monkeypatch, field, label, empty
+):
+    cfg, kernel = _launch_fixture(tmp_path, backend="user")
+    setattr(cfg, field, "" if empty else str(tmp_path))
+    port_allocator, popen = _watch_launch_side_effects(monkeypatch)
+
+    with pytest.raises(QMUError, match=f"{label} is not a regular file"):
+        vm.launch_vm(config=cfg, kernel=str(kernel))
+
+    _assert_no_launch_side_effects(port_allocator, popen)
+
+
 @pytest.mark.parametrize(
     "invalid", ["kernel-directory", "empty-initrd", "fifo-initrd", "kernel-symlink-loop"]
 )
