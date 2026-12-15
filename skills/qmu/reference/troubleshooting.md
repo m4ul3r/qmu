@@ -141,12 +141,20 @@ project <path>`), then one row per setting ending with its layer tag
 rows show `<as written> -> <resolved>` and `(not found)`; `Accel:`, `NIC
 model:`, `Net backend:`, `Forwards:`, `Extra args:` are always present; profiles one per
 line with their layer. JSON: `boot`, `machine` (`arch`, `memory`, `cpus`,
-`cpu`, `nic_model`, `net_backend`, `accel`, `forwards`, `extra_args`), `drive`, `ssh`,
+`cpu_model`, `nic_model`, `net_backend`, `accel`, `no_reboot`, `forwards`,
+`qemu_binary`, `kvm`, `extra_args`), `drive`, `ssh`,
 `gdb`, `profiles`, `sources` (`{dotted key: layer}`), `layers` (ordered list),
 `paths` (`boot.kernel`, `boot.initrd`, `drive.rootfs`, `ssh.key` → `{written,
 resolved, exists}` or null when unset). `config show` reports *resolution*,
 not health: it is `ok: true` with a missing kernel — branch on
 `paths.<key>.exists`, or run `doctor`, whose rows are the health verdict.
+
+Set `cpu` under `[machine]` in TOML. In JSON, `machine.cpu_model` holds the
+resolved value and `sources["machine.cpu"]` names the layer that set it:
+
+```bash
+qmu config show --format json | jq '{cpu_model: .machine.cpu_model, source: .sources["machine.cpu"]}'
+```
 
 ## Auto-selection, precisely
 

@@ -18,20 +18,23 @@ Re-running is a no-op on links that already point at this checkout: they are lef
 ```bash
 qmu config init                            # Drop a starter qmu.toml here, then edit the three `# CHANGE ME` lines
 qmu doctor                                 # Verify kernel / rootfs / SSH key / QEMU all resolve
-qmu launch --kernel /path/to/bzImage
-qmu exec "uname -a"
-qmu compile exploit.c --run
-qmu crash
-qmu kill
+if qmu launch --name demo --no-replace; then
+    qmu exec --vm demo "uname -a"
+    qmu kill --vm demo
+fi
 ```
 
 Run `qmu --help` for full usage.
 
-`launch` waits for SSH unless `--no-wait-ssh` or `--harness` is used. A requested
-SSH-readiness timeout exits **4** with `ok:false` / `error_type: "SSHError"`,
-while retaining the VM and serial evidence for `qmu log --vm ID` / `status`.
-Do not equate skipped readiness or infrastructure health with application
-readiness; exercise the intended benign operation after connecting.
+`launch` normally waits for SSH. If `--ssh-timeout` expires, qmu exits
+**124** and keeps the VM and its serial log. With `--format json`, look for
+`ok: false`, `error_type: "TimeoutError"`, `timed_out: true`, `ssh_error: true`
+and `ssh_status: "timeout"`. Run `qmu status --vm demo` to recheck SSH or
+`qmu log --vm demo --tail 50` to inspect the boot.
+
+An SSH login refusal (`auth-failed`) or a silent console (`no-console-output`)
+is a different failure: exit **4**. `--no-wait-ssh` and `--harness` skip
+the readiness check. Even when SSH answers, check the application separately.
 
 ## MCP server
 
@@ -54,24 +57,25 @@ limits (no byte streaming, spilled results come back as pointers):
 
 ## One-shot runs
 
-`qmu run` collapses `launch` → `exec` → `kill` into one command whose exit code
-is the *guest command's*:
+`qmu run` boots a VM, runs a guest command, then stops the VM unless you pass
+`--keep`. When the command finishes, qmu exits **0** for guest exit 0 and
+**1** for any nonzero guest exit. Read the original status from `exit_code`
+with `--format json`.
 
 ```bash
-qmu run --kernel ./bzImage -- './exploit'
-qmu run --kernel ./bzImage --keep -- 'id'     # leave the VM up afterwards
+qmu run --name check --no-replace -- 'uname -r'
+qmu run --name example --no-replace --format json -- 'exit 7'  # qmu exits 1; exit_code is 7
 ```
 
-`0` guest command succeeded · `1` guest command failed (or the VM died before
-SSH came up) · `3` kernel crash · `124` guest never became reachable, or the
-command exceeded `--timeout` while the guest was still healthy.
+If the command did not finish, check qmu's exit code and the JSON `hint`:
+**1** can also mean the VM exited before SSH was ready, **3** indicates a
+kernel crash confirmed by a fresh serial report, **4** a transport or
+infrastructure failure, and **124** an expired `--ssh-timeout` or `--timeout`.
 
-On a clean run the VM is reaped and stdout matches what `qmu exec` would have
-printed. Whenever anything is left to inspect — a crash, a survived kernel
-report, a guest that never answered, a VM that died on boot — the VM is stopped
-but its `.serial.log` and metadata are **preserved**, and the output names the
-follow-up (`qmu crash --vm ID`, `qmu prune --vm ID`). Exit `3` requires a
-terminal panic; a boot that only logged a WARNING is still `124`.
+By default, `run` removes the VM after an ordinary command exit, including a
+nonzero one. If the kernel printed a crash report (even one the guest survived),
+the command timed out, or the guest failed to boot, `run` stops the VM but keeps
+the metadata and serial log for `qmu log --vm ID` or `qmu crash --vm ID`.
 
 `run` takes launch's boot flags, minus `--harness`/`--no-wait-ssh` (it needs
 SSH), and carries QEMU passthrough as a repeatable `--qemu-arg` because the

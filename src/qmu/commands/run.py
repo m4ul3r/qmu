@@ -2,16 +2,14 @@
 
 The three-command sequence ``launch`` → ``exec`` → ``kill`` is the most common
 thing an agent does with qmu, and spending three turns (and three envelopes) on
-it is pure overhead when the VM is disposable. ``run`` collapses it into one
-call whose exit code is the *guest command's* outcome, mapped onto the existing
-contract with no new codes:
+it is pure overhead when the VM is disposable. ``run`` reports the guest's
+original exit status in JSON ``exit_code`` and maps it to qmu's exit codes:
 
     0    guest command exited 0
     1    guest command exited non-zero, or the VM died before SSH came up
-    3    kernel crash / SSH transport loss (same discrimination as ``exec``)
-    4    QMP/SSH infrastructure failure (raised, mapped by ``cli.main``)
-    124  the guest never became reachable within ``--ssh-timeout``, or the
-         command outlived ``--timeout`` on a guest that still answers
+    3    kernel crash corroborated by a fresh serial report
+    4    QMP/SSH infrastructure failure
+    124  SSH readiness or guest command deadline expired
 
 **Dependency direction.** This module is a leaf: ``cli`` imports it, and nothing
 imports it. It is the one place that imports sibling command modules, and it does
@@ -90,15 +88,18 @@ class _NoHarnessAction(argparse.Action):
 def _add_run(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser(
         "run",
-        help="Boot a VM, run one command in the guest, then reap the VM",
+        help="Boot a VM, run one command in the guest, then stop the VM",
         description=(
             "Boot a throwaway VM, run COMMAND in the guest, and stop the VM. "
-            "The exit code is the guest command's (0/1), or 3 on a kernel "
-            "crash, or 124 if the guest never became reachable (or COMMAND "
-            "outlived --timeout). State is preserved (not reaped) whenever "
-            "there is something left to inspect. qmu flags may appear before "
-            "or after COMMAND; quote the guest command, or put -- before it, "
-            "when it has its own dash-words (`qmu run --name x -- uname -a`). "
+            "For a completed command, qmu exits 0 for guest exit 0 and 1 for "
+            "any nonzero guest exit. Use --format json to read the original "
+            "status in exit_code. A kernel crash is exit 3, a transport "
+            "failure is 4, and an expired --ssh-timeout or --timeout is 124. "
+            "By default, boot failures, timeouts and crash reports leave "
+            "the VM stopped with metadata and serial log preserved. "
+            "qmu flags may appear before or after COMMAND; quote the guest "
+            "command, or put -- before it, when it has its own dash-words "
+            "(`qmu run --name x --no-replace -- uname -a`). "
             "Text-mode stdout is the guest's stdout only, exactly as "
             "`qmu exec` prints it. Boot-and-die kernels have no SSH: use "
             "launch --harness + wait + crash instead."
