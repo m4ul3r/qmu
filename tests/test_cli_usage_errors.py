@@ -184,3 +184,6 @@ def test_launch_help_documents_no_reboot_and_ssh_timeout_expiry(capsys):
     text = capsys.readouterr().out
     assert "--no-reboot" in text
     assert "exits 124" in text
+    description = " ".join(text.split())
+    assert "exits 0 for guest exit 0 and 1 for any nonzero guest exit" in description
+    assert "--format json" in description and "exit_code" in description
