@@ -134,7 +134,7 @@ def test_overridden_profile_is_not_credited_for_unknown_params(monkeypatch):
 
 def test_no_replace_fails_instead_of_orphaning(monkeypatch, tmp_path, capsys):
     """Launching anyway overwrote the metadata and stranded the running QEMU."""
-    existing = _instance(pid=1111)
+    existing = _instance(pid=1111, vm_id="orph")
     monkeypatch.setattr(lifecycle, "load_instance", lambda name: existing)
     monkeypatch.setattr(lifecycle, "instance_alive", lambda i: True)
     launched: list = []
@@ -151,7 +151,8 @@ def test_no_replace_fails_instead_of_orphaning(monkeypatch, tmp_path, capsys):
     assert launched == []
     err = capsys.readouterr().err
     assert "already running" in err
-    assert "qmu kill --vm orph" in err
+    assert "different --name" in err and "--no-replace" in err
+    assert "qmu status --vm orph" in err and "qmu kill" not in err
 
 
 def test_no_replace_is_fine_when_nothing_is_running(monkeypatch, tmp_path):

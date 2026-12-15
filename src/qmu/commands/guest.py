@@ -37,6 +37,7 @@ from ..instance import (
     find_instance,
     instance_alive,
     load_instance,
+    vm_selector,
 )
 from ..serial import (
     current_boot_offset,
@@ -129,7 +130,7 @@ def _scp_file_hint(
     push destination, how to create it.
     """
     reason = f"{exc.stderr} {exc}"
-    vm = inst.vm_id
+    selector = vm_selector(inst.vm_id)
     if remote.endswith("/"):
         remote_dir = remote.rstrip("/") or "/"
     else:
@@ -137,27 +138,27 @@ def _scp_file_hint(
     if operation == "push":
         if "No such file or directory" in reason:
             return (
-                f"The guest directory must exist: qmu exec --vm {vm} "
+                f"The guest directory must exist: qmu exec {selector} "
                 f"'ls -ld {remote_dir}'; create it first with qmu exec "
-                f"--vm {vm} 'mkdir -p {remote_dir}'"
+                f"{selector} 'mkdir -p {remote_dir}'"
             )
         if "Permission denied" in reason:
             return (
-                f"Check ownership/mode on the guest path: qmu exec --vm {vm} "
+                f"Check ownership/mode on the guest path: qmu exec {selector} "
                 f"'ls -ld {remote_dir}'"
             )
-        return f"Inspect the guest destination: qmu exec --vm {vm} 'ls -ld {remote_dir}'"
+        return f"Inspect the guest destination: qmu exec {selector} 'ls -ld {remote_dir}'"
     if "No such file or directory" in reason:
         return (
-            f"Check the guest file exists: qmu exec --vm {vm} 'ls -l {remote}'; "
+            f"Check the guest file exists: qmu exec {selector} 'ls -l {remote}'; "
             f"and that the local destination directory exists"
         )
     if "Permission denied" in reason:
         return (
-            f"Check ownership/mode on the guest path: qmu exec --vm {vm} "
+            f"Check ownership/mode on the guest path: qmu exec {selector} "
             f"'ls -l {remote}'; and that the local destination is writable"
         )
-    return f"Inspect the guest file: qmu exec --vm {vm} 'ls -l {remote}'"
+    return f"Inspect the guest file: qmu exec {selector} 'ls -l {remote}'"
 
 
 def _rethrow_scp_file_error(
@@ -199,20 +200,20 @@ def _transfer_transport_lost(
     contract's transport-loss (3) and SSH-failure (4) buckets.
     """
     crash = extract_crash(inst.serial_log, start_offset=start_offset)
-    vm = inst.vm_id
+    selector = vm_selector(inst.vm_id)
     if crash is not None:
         hint = (
             "SCP transport lost. Kernel may have crashed. "
-            f"See crash field or run: qmu crash --vm {vm}"
+            f"See crash field or run: qmu crash {selector}"
         )
         detail = f"Crash from serial log:\n{crash}"
         status = 3
     else:
         hint = (
             "SCP transport lost; VM may be unreachable. "
-            f"No fresh crash report in serial log. Check: qmu log --vm {vm} --tail 100"
+            f"No fresh crash report in serial log. Check: qmu log {selector} --tail 100"
         )
-        detail = f"No fresh crash detected. Check: qmu log --vm {vm} --tail 100"
+        detail = f"No fresh crash detected. Check: qmu log {selector} --tail 100"
         status = 4
     direction = (
         f"{local} -> guest:{remote}"
@@ -535,7 +536,7 @@ def _never_started(ssh: SSHClient, inst: VMInstance) -> bool:
     return never_connected(255, log)
 
 
-def _ssh_lost_hint(crash: str | None, vm: str, *, connected: bool = True) -> str:
+def _ssh_lost_hint(crash: str | None, selector: str, *, connected: bool = True) -> str:
     """The SSH-lost hint text, in one place.
 
     `exec`/`dmesg`/`compile --run` (via :func:`_ssh_lost_payload`) and the
@@ -548,17 +549,17 @@ def _ssh_lost_hint(crash: str | None, vm: str, *, connected: bool = True) -> str
     if crash is not None:
         return (
             "SSH connection lost. Kernel may have crashed. "
-            f"See crash field or run: qmu crash --vm {vm}"
+            f"See crash field or run: qmu crash {selector}"
         )
     if not connected:
         return (
             "SSH could not connect, so the command never started (safe to "
             "re-run once the guest answers). No fresh crash report in serial "
-            f"log. Check: qmu status --vm {vm}; qmu log --vm {vm} --tail 100"
+            f"log. Check: qmu status {selector}; qmu log {selector} --tail 100"
         )
     return (
         "SSH connection lost; VM may be unreachable. "
-        f"No fresh crash report in serial log. Check: qmu log --vm {vm} --tail 100"
+        f"No fresh crash report in serial log. Check: qmu log {selector} --tail 100"
     )
 
 
@@ -597,15 +598,15 @@ def _ssh_lost_payload(
     having exited 255.
     """
     crash = extract_crash(inst.serial_log, start_offset=start_offset)
-    vm = inst.vm_id
+    selector = vm_selector(inst.vm_id)
     # CORR-5: only assert a kernel crash when a crash report was actually
     # extracted; otherwise the connection merely dropped (VM unreachable) and we
     # must not send the agent chasing a phantom panic.
-    hint = _ssh_lost_hint(crash, vm, connected=connected)
+    hint = _ssh_lost_hint(crash, selector, connected=connected)
     if crash is not None:
         text_msg = f"\nCrash from serial log:\n{crash}"
     else:
-        text_msg = f"\nNo fresh crash detected in serial log. Check: qmu log --vm {vm} --tail 100"
+        text_msg = f"\nNo fresh crash detected in serial log. Check: qmu log {selector} --tail 100"
     headline = (
         f"SSH connection lost while running: {command}"
         if connected
@@ -646,7 +647,7 @@ _SAVE_RECOVERY = (
     "a save detached: setsid nohup CMD > /root/out.log 2>&1 < /dev/null &"
 )
 _REBOOT_RECOVERY = (
-    "Check the guest once it serves (qmu status --vm {vm}) and re-run the "
+    "Check the guest once it serves (qmu status {selector}) and re-run the "
     "command if it still needs to run."
 )
 _SEVER_SOURCES: dict[str, tuple[str, str, str]] = {
@@ -744,7 +745,6 @@ def _severed_payload(
     reboot after one keeps the crash class (3), as a dropped transport
     with a fresh report does — qmu's own teardown is never a kernel crash.
     """
-    vm = inst.vm_id
     crash = extract_crash(inst.serial_log, start_offset=start_offset)
     who, effect, recovery = _SEVER_SOURCES.get(
         cause, (cause, "the session was closed", _REBOOT_RECOVERY)
@@ -756,14 +756,14 @@ def _severed_payload(
     if crash is not None:
         hint = (
             f"{head} The kernel printed a crash report while it ran; read it "
-            f"with: qmu crash --vm {vm}"
+            f"with: qmu crash {vm_selector(inst.vm_id)}"
         )
     else:
-        hint = f"{head} {recovery.format(vm=vm)}"
+        hint = f"{head} {recovery.format(selector=vm_selector(inst.vm_id))}"
     status = 3 if crash is not None and cause == "guest reboot" else 4
     result: dict[str, Any] = {
         "ok": False,
-        "vm_id": vm,
+        "vm_id": inst.vm_id,
         "exit_code": None,
         "ssh_error": True,
         "severed_by": cause,
@@ -1021,7 +1021,7 @@ def _command_timeout_payload(
     first checking which envelope shape it received.
     """
     crash = extract_crash(inst.serial_log, start_offset=start_offset)
-    vm = inst.vm_id
+    selector = vm_selector(inst.vm_id)
     if answering:
         reach = "guest still reachable"
         hint = (
@@ -1037,7 +1037,7 @@ def _command_timeout_payload(
     if crash is not None:
         hint += (
             "The kernel printed a crash report while the command ran (crash); "
-            f"read it with: qmu crash --vm {vm}"
+            f"read it with: qmu crash {selector}"
         )
         detail = f"\nCrash from serial log (no panic):\n{crash}"
     elif answering:
@@ -1045,15 +1045,15 @@ def _command_timeout_payload(
         detail = "No crash detected. Raise --timeout if the command needs longer."
     else:
         hint += (
-            f"No fresh crash report in the serial log. Check: qmu status --vm {vm}; "
-            f"qmu log --vm {vm} --tail 100"
+            f"No fresh crash report in the serial log. Check: qmu status {selector}; "
+            f"qmu log {selector} --tail 100"
         )
-        detail = f"No fresh crash detected in serial log. Check: qmu log --vm {vm} --tail 100"
+        detail = f"No fresh crash detected in serial log. Check: qmu log {selector} --tail 100"
     return (
         124,
         {
             "ok": False,
-            "vm_id": vm,
+            "vm_id": inst.vm_id,
             "exit_code": None,
             "ssh_error": not answering,
             "crash_detected": crash is not None,
@@ -1493,15 +1493,16 @@ def _guest_exit_hint(inst: VMInstance, rc: int, kernel_report: bool) -> str:
     A kernel report captured during the command is the more likely cause and
     leads when present.
     """
+    selector = vm_selector(inst.vm_id)
     if kernel_report:
         return (
             f"The guest command exited {rc} and the kernel printed a crash "
-            f"report during it (crash); read it in full with: qmu crash --vm "
-            f"{inst.vm_id}, or qmu log --vm {inst.vm_id} --tail 100"
+            f"report during it (crash); read it in full with: qmu crash "
+            f"{selector}, or qmu log {selector} --tail 100"
         )
     return (
         f"The guest command exited {rc} — see stderr; if a kernel message is "
-        f"expected: qmu exec --vm {inst.vm_id} 'dmesg | tail -n 30'"
+        f"expected: qmu exec {selector} 'dmesg | tail -n 30'"
     )
 
 
@@ -1722,7 +1723,7 @@ def _handle_compile(args: argparse.Namespace) -> Result:
         # --host/--cflags/--cc/--timeout/--user would rebuild something else.
         retry = ["qmu", "compile", args.source]
         if args.vm:
-            retry += ["--vm", args.vm]
+            retry += [f"--vm={args.vm}"] if args.vm.startswith("-") else ["--vm", args.vm]
         if args.host_build:
             retry.append("--host")
         if args.cc is not None:
@@ -1754,7 +1755,7 @@ def _handle_compile(args: argparse.Namespace) -> Result:
     source = Path(args.source)
 
     if not source.exists():
-        raise QMUError(f"Source file not found: {source}")
+        raise QMUError(f"Source file not found: {source}", vm_id=inst.vm_id)
 
     name = source.stem
     # The SSH user's home (/root) is unreadable to another account, so a
@@ -2026,7 +2027,7 @@ def _handle_dmesg(args: argparse.Namespace) -> Result:
         data["hint"] = (
             f"dmesg exited {rc} in the guest — see stderr (a non-root SSH user "
             "needs kernel.dmesg_restrict=0); the serial console has the same "
-            f"kernel log: qmu log --vm {inst.vm_id} --tail 100"
+            f"kernel log: qmu log {vm_selector(inst.vm_id)} --tail 100"
         )
     if guest_lossy(stdout):
         data["text_lossy"] = True
@@ -2097,13 +2098,13 @@ def _handle_crash(args: argparse.Namespace) -> Result:
             hint = (
                 f"The serial log {inst.serial_log} is gone although VM "
                 f"'{inst.vm_id}' is still running (removed outside qmu); qmu "
-                f"status --vm {inst.vm_id} shows what qmu still knows."
+                f"status {vm_selector(inst.vm_id)} shows what qmu still knows."
             )
         else:
             hint = (
                 f"The serial log {inst.serial_log} is gone (pruned, or the cache "
-                f"dir changed); qmu status --vm {inst.vm_id} shows what qmu still "
-                "knows. Next time keep it with: qmu kill --no-clean"
+                f"dir changed); qmu status {vm_selector(inst.vm_id)} shows what qmu still "
+                f"knows. Next time keep it with: qmu kill --no-clean {vm_selector(inst.vm_id)}"
             )
     else:
         reason = f"no crash markers found in {scope_reason}"
@@ -2111,13 +2112,13 @@ def _handle_crash(args: argparse.Namespace) -> Result:
         if history:
             hint = (
                 "No Oops/BUG/panic anywhere in the retained log; see what the "
-                f"guest did print: qmu log --vm {inst.vm_id} --tail 200"
+                f"guest did print: qmu log {vm_selector(inst.vm_id)} --tail 200"
             )
         else:
             hint = (
                 "No report since the current boot. Read the console: qmu log "
-                f"--vm {inst.vm_id} --tail 200; a report from an earlier boot "
-                f"is still retrievable with: qmu crash --vm {inst.vm_id} "
+                f"{vm_selector(inst.vm_id)} --tail 200; a report from an earlier boot "
+                f"is still retrievable with: qmu crash {vm_selector(inst.vm_id)} "
                 "--full-history"
             )
 

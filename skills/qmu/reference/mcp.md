@@ -63,7 +63,9 @@ by spelling: the argv goes through the real parser (argparse
 abbreviations such as `--for=text` or `--ou PATH` are accepted exactly as
 on the CLI), then `format` is forced to `json` and `out` to none before
 dispatch, so no spelling switches the renderer or writes a file — the
-managed envelope comes back regardless.
+managed envelope comes back regardless. Both `version` and `--version`
+return `version` even after `--format text`; `--help` returns plain text
+in `stdout`.
 
 ## Result: the envelope plus `qmu_exit`
 
@@ -115,7 +117,13 @@ the command ends, and `ndjson` chunk events do not exist here.
 
 Both are JSON text and go through the same handlers as the tools, so an
 unknown `vm_id` is the `log` handler's `QMUError` envelope, not a protocol
-error.
+error. `qmu_list` accepts `vm: "X"` to select one exact ID (`ok: true`,
+`vms: []` if absent); omit `vm` to list all VMs as `qmu://vms` does.
+
+Percent-encode the VM ID as one UTF-8 path component. For `daily check`,
+read `qmu://vm/daily%20check/log`; for the literal name `daily%20check`,
+read `qmu://vm/daily%2520check/log`. A `+` is a plus sign, not a space.
+Pass the original, unencoded ID to `qmu_log` and other tools.
 
 ## Progress
 

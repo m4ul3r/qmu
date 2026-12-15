@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import shlex
 import stat
 import sys
 import tempfile
@@ -16,6 +17,13 @@ from .paths import instance_json_path, instances_dir, qemu_log_path, serial_log_
 from .runtime import probe_unix_socket
 
 _KNOWN_INSTANCE_SUFFIXES = (".serial.log", ".qemu.log", ".qmp.sock", ".json")
+
+
+def vm_selector(vm_id: str, flag: str = "--vm") -> str:
+    """Render one copyable selector, never the ID stored in data or passed as argv."""
+    # Shell quotes preserve spaces, but argparse still sees a leading dash.
+    separator = "=" if vm_id.startswith("-") else " "
+    return f"{flag}{separator}{shlex.quote(vm_id)}"
 
 
 class QMUError(RuntimeError):
@@ -579,22 +587,25 @@ def remove_instance(vm_id: str, *, keep_logs: bool = False) -> None:
         qemu_log_path(vm_id).unlink(missing_ok=True)
 
 
-# The auto-selection a running command made, consumed by the output layer so
-# the JSON envelope can carry `autoselected: true` without every handler
-# plumbing it. Per-dispatch state: `cli.main` resets it through
-# `reset_autoselection()` before each command. A ContextVar, not a module
-# global, so concurrent in-process dispatches (the MCP façade runs each tool
-# call in its own context) cannot attribute one call's pick to another.
-_autoselected_vm: ContextVar[str | None] = ContextVar("qmu_autoselected_vm", default=None)
+# Keep the resolved ID for errors raised below the handler (e.g. QMP/SSH)
+# without mistaking an unverified --vm argument for an actual selection.
+# Independent per MCP call, reset by the CLI before each dispatch.
+_selection: ContextVar[tuple[str, bool] | None] = ContextVar("qmu_vm_selection", default=None)
 
 
 def reset_autoselection() -> None:
-    _autoselected_vm.set(None)
+    _selection.set(None)
+
+
+def selected_vm_id() -> str | None:
+    selection = _selection.get()
+    return selection[0] if selection else None
 
 
 def autoselected_vm() -> str | None:
     """The vm_id this dispatch auto-selected, or None when `--vm` named one."""
-    return _autoselected_vm.get()
+    selection = _selection.get()
+    return selection[0] if selection and selection[1] else None
 
 
 def _require_vm_env_set() -> bool:
@@ -609,7 +620,7 @@ def _autoselect(inst: VMInstance, *, running: bool) -> VMInstance:
     may be a peer's. The note goes to stderr so stdout stays the command's
     own payload; JSON readers get `autoselected: true` from the output layer.
     """
-    _autoselected_vm.set(inst.vm_id)
+    _selection.set((inst.vm_id, True))
     which = "only running VM" if running else "only VM (stopped)"
     sys.stderr.write(
         f"[qmu] Auto-selected the {which} '{inst.vm_id}' (pass --vm to pin it).\n"
@@ -634,6 +645,7 @@ def choose_instance(vm_id: str | None = None) -> VMInstance:
     if vm_id is not None:
         for inst in instances:
             if inst.vm_id == vm_id:
+                _selection.set((inst.vm_id, False))
                 return inst
         # The near-miss inventory must be as wide as `qmu list`. A one-character
         # typo on a STOPPED vm_id used to answer "not found. Running: <live>",
@@ -684,6 +696,7 @@ def find_instance(vm_id: str | None = None) -> VMInstance:
     if vm_id is not None:
         for inst in running + stopped:
             if inst.vm_id == vm_id:
+                _selection.set((inst.vm_id, False))
                 return inst
         raise QMUError(
             f"VM '{vm_id}' not found. "
@@ -742,7 +755,7 @@ def ambiguous_vm_message(
         lines.append(
             "Stopped VMs count as candidates so their logs stay readable. "
             "Remove a stopped VM's state with `qmu prune --vm <id>`, e.g. "
-            f"`qmu prune --vm {example}`."
+            f"`qmu prune {vm_selector(example)}`."
         )
     return "\n".join(lines)
 

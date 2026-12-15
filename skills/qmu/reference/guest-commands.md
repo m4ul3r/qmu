@@ -180,13 +180,19 @@ run executes a guest command over SSH; for boot-and-die kernels use launch
 
 | Exit | Meaning |
 |---|---|
-| `0` | guest command exited 0; VM reaped |
+| `0` | guest command exited 0 |
 | `1` | guest command non-zero, or the VM died before SSH came up |
 | `3` | terminal kernel panic (same discrimination as `exec`) |
 | `4` | sshd answered and refused the `[ssh] user`/key (`error_type: "SSHAuthError"`, `ssh_status: "auth-failed"`; within ~5 s, not after `--ssh-timeout`) |
 | `124` | guest never answered SSH within `--ssh-timeout`, or the command outran `--timeout` |
 
-A clean run prints exactly what `exec` prints. Anything left to inspect — a
+A clean run prints exactly what `exec` prints. An ordinary guest exit, even
+non-zero, leaves no VM (`vm_state: "reaped"`). Check `exit_code` and `stderr`;
+use `--keep` on a future run for live inspection. With `--keep`, check
+`vm_state` before using `exec`: `"running"` means QEMU is still up, while
+`"exited on its own"` leaves only offline diagnostics such as `qmu log --vm X`.
+
+Without `--keep`, anything left to inspect — a
 crash, a *survived* report (`crash_detected: true`, `crash`, exit unchanged),
 a guest that never answered, a boot failure, a timeout — keeps the metadata
 and `.serial.log` and prints on stderr `VM 'X' stopped (state preserved)…`,

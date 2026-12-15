@@ -47,6 +47,7 @@ import sys
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable
+from urllib.parse import unquote_to_bytes
 
 from . import daemon_client
 from .version import VERSION
@@ -316,7 +317,9 @@ def call_cli(argv: list[str], progress: ProgressFn | None = None) -> dict[str, A
     out.capture(buf)
     try:
         try:
-            args = cli._parse(["--format", "json", *argv])
+            # --version renders inside argparse, before run_parsed (#255).
+            fmt = MANAGED_VALUES["format"]
+            args = cli._parse(["--format", fmt, *argv], version_format=fmt)
             if args is None:
                 code = 2
             else:
@@ -413,6 +416,22 @@ def tool_listing(tools: list[ToolSpec]) -> list[dict[str, Any]]:
     return listing
 
 
+def _resource_argv(uri: str) -> list[str] | None:
+    if uri == "qmu://vms":
+        return ["list"]
+    match = re.fullmatch(r"qmu://vm/([^/?#]+)/log", uri)
+    if match is None or re.search(r"%(?![0-9a-fA-F]{2})", match.group(1)):
+        return None
+    # Decode one path component once, not form data: '+' is literal (#254).
+    try:
+        vm_id = unquote_to_bytes(match.group(1)).decode("utf-8")
+    except UnicodeError:
+        return None
+    if "/" in vm_id or "\\" in vm_id or "\0" in vm_id:
+        return None
+    return ["log", f"--vm={vm_id}", "--tail", str(LOG_RESOURCE_TAIL)]
+
+
 def build_server():
     """A lowlevel `mcp.server.Server` wired to the derived tools and resources."""
     import anyio
@@ -478,19 +497,13 @@ def build_server():
 
     async def on_read_resource(ctx, params: types.ReadResourceRequestParams):
         uri = params.uri
-        if uri == "qmu://vms":
-            argv = ["list"]
+        argv = _resource_argv(uri)
+        if argv is None:
+            envelope = usage_error(
+                f"unknown resource {uri!r}", "resources: qmu://vms, qmu://vm/{vm_id}/log"
+            )
         else:
-            m = re.fullmatch(r"qmu://vm/([^/]+)/log", uri)
-            if m is None:
-                envelope = usage_error(
-                    f"unknown resource {uri!r}", "resources: qmu://vms, qmu://vm/{vm_id}/log"
-                )
-                return types.ReadResourceResult(contents=[types.TextResourceContents(
-                    uri=uri, mime_type="application/json", text=json.dumps(envelope),
-                )])
-            argv = ["log", "--vm", m.group(1), "--tail", str(LOG_RESOURCE_TAIL)]
-        envelope = await anyio.to_thread.run_sync(call_cli, argv, None)
+            envelope = await anyio.to_thread.run_sync(call_cli, argv, None)
         return types.ReadResourceResult(contents=[types.TextResourceContents(
             uri=uri, mime_type="application/json", text=json.dumps(envelope),
         )])

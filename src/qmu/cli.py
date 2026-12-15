@@ -107,7 +107,9 @@ class _VersionAction(argparse.Action):
         super().__init__(option_strings, dest=dest, nargs=0, help=kwargs.get("help"))
 
     def __call__(self, parser, namespace, values, option_string=None):
-        fmt = getattr(namespace, "format", None) or "text"
+        # This action exits during parsing, before a caller can override
+        # the parsed format for ordinary commands.
+        fmt = getattr(namespace, "_version_format", namespace.format)
         if fmt == "text":
             sys.stdout.write(f"qmu {VERSION}\n")
         else:
@@ -287,7 +289,7 @@ def _emit_usage_error(exc: _UsageError, argv: list[str]) -> NoReturn:
     exc.parser.exit(2)
 
 
-def _parse(argv: list[str]) -> argparse.Namespace | None:
+def _parse(argv: list[str], *, version_format: str | None = None) -> argparse.Namespace | None:
     """Parse `argv` into a dispatchable namespace.
 
     A usage error is reported as argparse would and raises ``SystemExit(2)``
@@ -303,6 +305,8 @@ def _parse(argv: list[str]) -> argparse.Namespace | None:
     reset_coherence_warnings()
     reset_autoselection()
     parser = build_parser()
+    if version_format is not None:
+        parser.set_defaults(_version_format=version_format)
     try:
         args = parser.parse_args(argv)
     except _UsageError as exc:

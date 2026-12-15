@@ -41,15 +41,16 @@ from typing import Any
 # `serial.has_terminal_panic`, using the same serial-text discriminator as
 # `lifecycle._guest_state` and `wait --pattern`.
 
-from ..instance import VMInstance, instance_alive
+from ..instance import VMInstance, instance_alive, vm_selector
 from ..serial import extract_crash, has_terminal_panic
-from ..ssh import SSHClient, probe_refused_auth
+from ..ssh import PROBE_AUTH_FAILED, SSHAuthError, SSHClient, probe_refused_auth
 from ..vm import launch_vm
 from .._cliutil import (
     Result,
     _add_common_opts,
     _add_launch_opts,
     _auth_refused_error,
+    _auth_refused_hint,
     _kill_vm,
     _make_ssh,
 )
@@ -196,7 +197,7 @@ def _boot_failure_payload(
                 "crash_detected": True,
                 "crash": crash,
                 "hint": "Kernel crashed before the guest was reachable. "
-                        f"Full log: qmu log --vm {inst.vm_id} --tail 200",
+                        f"Full log: qmu log {vm_selector(inst.vm_id)} --tail 200",
             },
             [
                 f"VM '{inst.vm_id}' crashed before the guest became reachable.",
@@ -246,7 +247,7 @@ def _boot_failure_payload(
                 "kernel_warning_detected": warned,
                 "kernel_warning": report,
                 "hint": "QEMU exited before the guest was reachable. Check: "
-                        f"qmu log --vm {inst.vm_id} --tail 200",
+                        f"qmu log {vm_selector(inst.vm_id)} --tail 200",
             },
             [
                 f"VM '{inst.vm_id}' exited before the guest became reachable.",
@@ -274,13 +275,49 @@ def _boot_failure_payload(
             "kernel_warning": report,
             "hint": f"Guest did not answer SSH within {timeout:g}s and did not "
                     "panic. Raise --ssh-timeout, or check that the rootfs "
-                    f"starts sshd: qmu log --vm {inst.vm_id} --tail 200",
+                    f"starts sshd: qmu log {vm_selector(inst.vm_id)} --tail 200",
         },
         [
             f"VM '{inst.vm_id}' did not become reachable within {timeout:g}s.",
             f"{warning_line}; the guest may still be booting or may not start sshd.",
         ],
     )
+
+
+def _offline_recovery(
+    inst: VMInstance, data: dict[str, Any], text: list[str]
+) -> tuple[str, list[str]]:
+    """Adapt live-only advice after `run` knows what survived (#249).
+
+    The halt and severed-session narratives also give live instructions on
+    stderr. Replace those, never the guest's own output or the exit trailer.
+    """
+    if data.get("ssh_status") == PROBE_AUTH_FAILED:
+        return _auth_refused_hint(inst, running=False), text
+
+    if data.get("guest_state") == "paused":
+        reason = f"The vCPU halted ({data['qemu_status']}) during the command."
+        text = [f"vCPU halted ({data['qemu_status']}) while running: {data['command']}"]
+    elif data.get("exit_code") is not None and not data["crash_detected"]:
+        reason = f"The guest command exited {data['exit_code']} — see stderr."
+    elif data.get("severed_by") and not data["crash_detected"]:
+        reason = f"SSH session cut by {data['severed_by']}; the command's exit status is unknown."
+        text = [f"{reason} Command: {data['command']}"]
+    elif data.get("timed_out") and "timeout" in data:
+        reach = "did not answer" if data["ssh_error"] else "answered"
+        reason = (
+            f"Guest command exceeded --timeout ({data['timeout']:g}s); the guest "
+            f"{reach} the SSH probe. Raise --timeout on a future run if needed."
+        )
+    else:
+        # Boot, transport and crash diagnostics already point at retained logs.
+        return data["hint"], text
+
+    if not data["state_preserved"]:
+        return f"{reason} VM reaped. Use --keep on a future run for live inspection.", text
+    vm = vm_selector(inst.vm_id)
+    inspect = f"qmu crash {vm}" if data["crash_detected"] else f"qmu log {vm} --tail 200"
+    return f"{reason} VM stopped. Inspect: {inspect}", text
 
 
 def _handle_run(args: argparse.Namespace) -> Result:
@@ -336,8 +373,10 @@ def _handle_run(args: argparse.Namespace) -> Result:
             # than leaving a master that times out on its own.
             if not args.keep:
                 ssh.close_control_master()
-    except BaseException:
+    except BaseException as exc:
         _kill_vm(inst, clean=False)
+        if isinstance(exc, SSHAuthError):
+            exc.hint = _auth_refused_hint(inst, running=False)
         raise
 
     # Preserve whenever something is still worth reading. An ordinary non-zero
@@ -353,10 +392,11 @@ def _handle_run(args: argparse.Namespace) -> Result:
         or status not in (0, 1)
         or data.get("crash_detected") is True
     )
+    running = args.keep and instance_alive(inst)
     if args.keep:
         # --keep means "do not kill it", which is not the same as "it is up":
         # a VM that died on boot is kept in the sense that qmu did not stop it.
-        vm_state = "running" if instance_alive(inst) else "exited on its own"
+        vm_state = "running" if running else "exited on its own"
     else:
         _kill_vm(inst, clean=not preserve)
         vm_state = "stopped (state preserved)" if preserve else "reaped"
@@ -374,6 +414,8 @@ def _handle_run(args: argparse.Namespace) -> Result:
         "vm_kept": bool(args.keep),
         "state_preserved": bool(args.keep or preserve),
     }
+    if not running and not data["ok"]:
+        data["hint"], text = _offline_recovery(inst, data, text)
 
     followups: list[str] = []
     if data["state_preserved"]:
@@ -381,13 +423,13 @@ def _handle_run(args: argparse.Namespace) -> Result:
         # text-mode stdout is the guest's stdout only, exactly as `qmu exec`
         # prints it, so an agent can pipe `qmu run` the same way on every
         # path. They follow the outcome text (the cause before the cleanup).
+        vm = vm_selector(inst.vm_id)
         followups = [
             f"VM '{inst.vm_id}' {vm_state}. Serial log: {inst.serial_log}",
-            f"Inspect: qmu log --vm {inst.vm_id} --tail 200, or "
-            f"qmu crash --vm {inst.vm_id}",
+            f"Inspect: qmu log {vm} --tail 200, or qmu crash {vm}",
         ]
         if not args.keep:
-            followups.append(f"Clean up: qmu prune --vm {inst.vm_id}")
+            followups.append(f"Clean up: qmu prune {vm}")
 
     return _guest_result(
         data=data, stdout=stdout, stderr=data.get("stderr", ""), text=text,

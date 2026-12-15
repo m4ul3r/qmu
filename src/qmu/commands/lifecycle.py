@@ -54,6 +54,7 @@ from ..instance import (
     load_instance,
     remove_instance,
     save_guest_epoch_serial_offset,
+    vm_selector,
 )
 from .. import rootfs as rootfs_mod
 from ..cache import (
@@ -163,10 +164,12 @@ def _replace_existing_named_vm(name: str | None, no_replace: bool) -> Any:
         if existing is not None and instance_alive(existing):
             raise QMUError(
                 f"VM '{name}' is already running (pid={existing.pid}) and "
-                "--no-replace was given, so it was left alone and nothing was "
-                f"launched. Use a different --name, drop --no-replace to "
-                f"replace it, or stop it first: qmu kill --vm {name}",
-                hint=f"qmu kill --vm {name}; or relaunch with another --name",
+                "--no-replace was given, so it was left alone and nothing was launched.",
+                hint=(
+                    "Choose a different --name and keep --no-replace. "
+                    f"Inspect the existing VM: qmu status {vm_selector(name)}"
+                ),
+                vm_id=name,
             )
         return
     existing = load_instance(name)
@@ -705,8 +708,8 @@ def _no_console_output_error(inst: Any, arch: str | None) -> str:
         f"log is still empty ({inst.serial_log}), so the kernel never wrote to "
         f"the console qmu records. Likely causes: {console_hint}, or the "
         "machine type/CPU (-M/-cpu) does not match this kernel. VM state "
-        f"retained; inspect with `qmu status --vm {inst.vm_id}` or stop it "
-        f"with `qmu kill --vm {inst.vm_id}`."
+        f"retained; inspect with `qmu status {vm_selector(inst.vm_id)}` or stop it "
+        f"with `qmu kill {vm_selector(inst.vm_id)}`."
     )
 
 
@@ -780,7 +783,7 @@ def _handle_launch(args: argparse.Namespace) -> Result:
             error = _no_console_output_error(inst, config.arch)
             expected = _expected_console(config.arch)
             hint = (
-                f"qmu log --vm {inst.vm_id} --tail 50; then relaunch with "
+                f"qmu log {vm_selector(inst.vm_id)} --tail 50; then relaunch with "
                 + (f"console={expected} " if expected else "the console= ")
                 + "and -M/-cpu matching the kernel's arch"
             )
@@ -805,6 +808,7 @@ def _handle_launch(args: argparse.Namespace) -> Result:
             ssh_status = "timeout"
             exit_code = 124
             error_type = "TimeoutError"
+            selector = vm_selector(inst.vm_id)
             if outcome == "qemu-not-running":
                 error = (
                     f"SSH did not become ready within {args.ssh_timeout}s: QEMU "
@@ -814,8 +818,8 @@ def _handle_launch(args: argparse.Namespace) -> Result:
                     "(host load or a slow TCG start). VM state retained."
                 )
                 hint = (
-                    f"qmu status --vm {inst.vm_id} re-checks QMP and SSH; qmu "
-                    f"log --vm {inst.vm_id} --tail 50 once the console has "
+                    f"qmu status {selector} re-checks QMP and SSH; qmu "
+                    f"log {selector} --tail 50 once the console has "
                     "output; or relaunch with a longer --ssh-timeout."
                 )
             else:
@@ -824,8 +828,8 @@ def _handle_launch(args: argparse.Namespace) -> Result:
                     "may still be booting. VM state retained."
                 )
                 hint = (
-                    f"qmu log --vm {inst.vm_id} --tail 50 shows how far the boot "
-                    f"got; qmu status --vm {inst.vm_id} re-probes SSH; or relaunch "
+                    f"qmu log {selector} --tail 50 shows how far the boot "
+                    f"got; qmu status {selector} re-probes SSH; or relaunch "
                     "with a longer --ssh-timeout."
                 )
     else:
@@ -1304,12 +1308,12 @@ def _held_hint(
     if reason == HELD_QMP_BUSY:
         return (
             f"QMP socket still answers: {path} — something still serves it; "
-            f"reap with `qmu kill --vm {vm_id}` or `qmu prune --orphans`, "
+            f"reap with `qmu kill {vm_selector(vm_id)}` or `qmu prune --orphans`, "
             f"then prune"
         )
     return (
         f"younger than the --older-than cutoff ({older_than:g}s); re-run with "
-        f"`qmu prune --vm {vm_id} --older-than 0` to remove it"
+        f"`qmu prune {vm_selector(vm_id)} --older-than 0` to remove it"
     )
 
 
@@ -1379,7 +1383,7 @@ def _kill_orphan_if_named(args: argparse.Namespace) -> Result | None:
         except OSError as exc:
             raise QMUError(
                 f"VM '{vm}' is an orphaned remnant (pid {pid}) and could not "
-                f"be signalled: {exc}"
+                f"be signalled: {exc}", vm_id=vm,
             ) from exc
         time.sleep(0.5)
         if is_pid_alive(pid):
@@ -1468,8 +1472,9 @@ def _handle_kill(args: argparse.Namespace) -> Result:
                 )
                 remove_record = remove
             else:
-                remove = f"remove with: qmu prune --vm {args.vm}"
-                remove_record = f"remove its record with: qmu prune --vm {args.vm}"
+                selector = vm_selector(args.vm)
+                remove = f"remove with: qmu prune {selector}"
+                remove_record = f"remove its record with: qmu prune {selector}"
             return Result(
                 data={
                     "ok": True,
@@ -1520,10 +1525,11 @@ def _handle_kill(args: argparse.Namespace) -> Result:
     _kill_vm(inst, force=args.force, clean=clean)
     bridge_reaped = _reap_recorded_bridge(inst)
     if preserve_crash:
+        selector = vm_selector(inst.vm_id)
         msg = (
             f"VM '{inst.vm_id}' stopped. Crash report preserved: "
-            f"qmu crash --vm {inst.vm_id}; remove with: "
-            f"qmu prune --vm {inst.vm_id}"
+            f"qmu crash {selector}; remove with: "
+            f"qmu prune {selector}"
         )
     elif args.no_clean:
         msg = f"VM '{inst.vm_id}' stopped. State preserved at {inst.serial_log}"
@@ -2113,9 +2119,11 @@ def _handle_prune(args: argparse.Namespace) -> Result:
     found: bool | None = None
     if vm is not None:
         if vm in running_ids:
+            selector = vm_selector(vm)
             raise QMUError(
-                f"VM '{vm}' is running. Use 'qmu kill --vm {vm}' first.",
-                hint=f"qmu kill --vm {vm}; then qmu prune --vm {vm}",
+                f"VM '{vm}' is running. Use `qmu kill {selector}` first.",
+                hint=f"qmu kill {selector}; then qmu prune {selector}",
+                vm_id=vm,
             )
         found = True
         refused: list[dict[str, Any]] = []
@@ -2132,7 +2140,8 @@ def _handle_prune(args: argparse.Namespace) -> Result:
                     f"VM '{vm}' is an orphaned remnant whose QEMU (pid "
                     f"{info['pid']}) is still running, so its serial log was "
                     f"not removed. Reap the process first with "
-                    f"`qmu kill --vm {vm}` or `qmu prune --orphans`, then prune."
+                    f"`qmu kill {vm_selector(vm)}` or `qmu prune --orphans`, then prune.",
+                    vm_id=vm,
                 )
             if info["state"] == VM_STOPPED:
                 targets = [vm]
@@ -2214,6 +2223,8 @@ def _handle_prune(args: argparse.Namespace) -> Result:
         }
         if found is not None:
             data["found"] = found
+            if found:
+                data["vm_id"] = vm
         if absent_note:
             text: Any = [absent_note]
         elif not targets:
@@ -2255,6 +2266,8 @@ def _handle_prune(args: argparse.Namespace) -> Result:
     }
     if found is not None:
         data["found"] = found
+        if found:
+            data["vm_id"] = vm
     return Result(data=data, text=lines, stem="prune")
 
 
@@ -2794,14 +2807,14 @@ def _finish_wait(
         lines = [
             f"VM '{inst.vm_id}' guest PANICKED ({reason}, elapsed={elapsed:.2f}s); "
             f"its QEMU process is still running.",
-            f"Reap it with `qmu kill --vm {inst.vm_id}` — the crash report is "
-            f"preserved for `qmu crash --vm {inst.vm_id}`.",
+            f"Reap it with `qmu kill {vm_selector(inst.vm_id)}` — the crash report is "
+            f"preserved for `qmu crash {vm_selector(inst.vm_id)}`.",
         ]
     elif reason == _WAIT_REASON_ALREADY_STOPPED:
         lines = [
             f"VM '{inst.vm_id}' stopped ({reason}, elapsed={elapsed:.2f}s): it "
             f"had exited before this wait began; its retained log was scanned "
-            f"and kept (remove with: qmu prune --vm {inst.vm_id})."
+            f"and kept (remove with: qmu prune {vm_selector(inst.vm_id)})."
         ]
     else:
         lines = [
@@ -2834,12 +2847,14 @@ def _finish_wait(
         exit_code = 0
     elif reason == _WAIT_REASON_TERMINAL_PANIC:
         exit_code = 3
-        result["hint"] = f"Guest PANICKED: qmu crash --vm {inst.vm_id}; then qmu kill --vm {inst.vm_id}"
+        selector = vm_selector(inst.vm_id)
+        result["hint"] = f"Guest PANICKED: qmu crash {selector}; then qmu kill {selector}"
     else:
         exit_code = 124
+        selector = vm_selector(inst.vm_id)
         result["hint"] = (
             "VM still running after --timeout; raise --timeout, or check "
-            f"qmu status --vm {inst.vm_id}; qmu log --vm {inst.vm_id} --tail 50"
+            f"qmu status {selector}; qmu log {selector} --tail 50"
         )
     return Result(data=result, text=lines, stem="wait", exit_code=exit_code).warn(*warnings)
 
@@ -2891,7 +2906,7 @@ def _wait_for_pattern(args: argparse.Namespace) -> Result:
     try:
         matcher = re.compile(args.pattern)
     except re.error as exc:
-        raise QMUError(f"Invalid --pattern regex {args.pattern!r}: {exc}") from exc
+        raise QMUError(f"Invalid --pattern regex {args.pattern!r}: {exc}", vm_id=inst.vm_id) from exc
 
     start = time.monotonic()
     deadline = start + args.timeout if args.timeout is not None else None
@@ -3260,18 +3275,20 @@ def _finish_pattern_wait(
         exit_code = 3
         # A stopped VM (explicit --vm on a retained log) has nothing to kill;
         # its remnant goes with `prune`, as the `process_exited` hint says.
+        selector = vm_selector(vm)
         reap = (
-            f"then reap: qmu kill --vm {vm}" if instance_alive(inst)
-            else f"then qmu prune --vm {vm}"
+            f"then reap: qmu kill {selector}" if instance_alive(inst)
+            else f"then qmu prune {selector}"
         )
         result["hint"] = (
-            f"Guest panicked before /{p}/ matched; read it: qmu crash --vm {vm}; {reap}"
+            f"Guest panicked before /{p}/ matched; read it: qmu crash {selector}; {reap}"
         )
     elif reason == "process_exited":
         exit_code = 1
+        selector = vm_selector(vm)
         result["hint"] = (
             f"QEMU exited before /{p}/ matched; read the retained log: "
-            f"qmu log --vm {vm} --tail 100; then qmu prune --vm {vm}"
+            f"qmu log {selector} --tail 100; then qmu prune {selector}"
         )
     elif halt is not None:
         # A guest halted at the end of the wait (#235): its marker cannot
@@ -3307,7 +3324,7 @@ def _finish_pattern_wait(
         exit_code = 124
         result["hint"] = (
             f"Pattern /{p}/ did not appear within --timeout; raise --timeout, or "
-            f"check qmu log --vm {vm} --tail 50 for the marker (scan started at "
+            f"check qmu log {vm_selector(vm)} --tail 50 for the marker (scan started at "
             f"byte {start_offset})"
         )
     return Result(data=result, text=lines_out, stem="wait", exit_code=exit_code).warn(*warnings)
@@ -3320,7 +3337,7 @@ def _finish_pattern_wait(
 
 def _add_list(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser("list", help="List VMs (running and stopped)")
-    _add_common_opts(p)
+    _add_common_opts(p, vm_help="Filter by exact VM ID (no match returns an empty list)")
     p.add_argument("--config", default=None, help="Path to qmu.toml config file")
     p.set_defaults(handler=_handle_list)
 
@@ -3393,14 +3410,19 @@ def _handle_list(args: argparse.Namespace) -> Result:
     # this handler is already running under a validated project config.
     running = list_instances()
     stopped = list_stopped_instances()
+    if args.vm is not None:
+        # Filter before probing: a named inventory must never log in to a sibling.
+        running = [inst for inst in running if inst.vm_id == args.vm]
+        stopped = [inst for inst in stopped if inst.vm_id == args.vm]
     if not running and not stopped:
-        return Result(data={"ok": True, "vms": []}, text="No VMs.", stem="list")
+        text = "No VMs." if args.vm is None else f"No VM matches '{args.vm}'."
+        return Result(data={"ok": True, "vms": []}, text=text, stem="list")
 
     # Hoisted: _orphan_serial_logs() walks all of /proc, so calling it per
     # stopped VM made `list --format json` scan the process table N times.
     # Both branches must also read the SAME snapshot, or they can disagree
     # about who is orphaned.
-    orphan_logs = _orphan_serial_logs()
+    orphan_logs = _orphan_serial_logs() if stopped else {}
     probes = _probe_all_running(running)
 
     # The one handler that forks on --format itself: the per-VM probes above
@@ -3571,7 +3593,10 @@ def _require_running(vm_id: str | None, command: str) -> None:
     if explanation is not None:
         raise QMUError(
             explanation,
-            hint=f"qmu status --vm {vm_id} describes it; qmu launch --name {vm_id} --no-replace starts a fresh one",
+            hint=(
+                f"qmu status {vm_selector(vm_id)} describes it; "
+                f"qmu launch {vm_selector(vm_id, '--name')} --no-replace starts a fresh one"
+            ),
             vm_id=vm_id,
         )
 
@@ -3589,17 +3614,17 @@ def _crash_warning(
     if guest == GUEST_PANICKED:
         return (
             " Its guest has PANICKED and the crash report is still "
-            f"retrievable — run `qmu crash --vm {vm_id}` BEFORE reaping it."
+            f"retrievable — run `qmu crash {vm_selector(vm_id)}` BEFORE reaping it."
         )
     if guest == GUEST_CRASHED:
         return (
             " Its guest reported a crash but is STILL RUNNING — pull the report "
-            f"with `qmu crash --vm {vm_id}`; do not reap it."
+            f"with `qmu crash {vm_selector(vm_id)}`; do not reap it."
         )
     if crash_detected:
         return (
             " A crash report from the current boot is waiting in its log — "
-            f"pull it with `qmu crash --vm {vm_id}`."
+            f"pull it with `qmu crash {vm_selector(vm_id)}`."
         )
     return ""
 
@@ -3631,7 +3656,7 @@ def describe_non_running(
             lead += f" `qmu {command}` needs a tracked VM, so it cannot act on it."
         lead += _crash_warning(info.get("guest"), vm_id)
         return (
-            f"{lead} Reap it with `qmu kill --vm {vm_id}` or "
+            f"{lead} Reap it with `qmu kill {vm_selector(vm_id)}` or "
             f"`qmu prune --orphans`. Serial log: {info['serial_log']}"
         )
     if state in (VM_STOPPED, VM_HELD_BACK):
@@ -3641,18 +3666,19 @@ def describe_non_running(
             else "there is no live state to report"
         )
         retained = _retained_logs(info["instance"])
+        selector = vm_selector(vm_id)
         if state == VM_HELD_BACK:
             remove = "Not prunable as-is: " + _held_hint(
                 vm_id, info["held_reason"], info["held_path"],
                 older_than=older_than,
             ) + "."
         else:
-            remove = f"Remove them with `qmu prune --vm {vm_id}`."
+            remove = f"Remove them with `qmu prune {selector}`."
         if retained["logs_retained"]:
             return (
                 f"VM '{vm_id}' is stopped; only its logs remain, so {verb}. "
-                f"Read them with `qmu log --vm {vm_id}` or "
-                f"`qmu crash --vm {vm_id}`. {remove} "
+                f"Read them with `qmu log {selector}` or "
+                f"`qmu crash {selector}`. {remove} "
                 f"Serial log: {retained['serial_log']}"
             )
         # A `.qemu.log`/`.qmp.sock`-only remnant (#104): no console to read,
@@ -3678,6 +3704,7 @@ def _status_non_running(args: argparse.Namespace, info: dict[str, Any]) -> Resul
     still showed the VM and `crash` could still read its report.
     """
     vm_id = args.vm
+    selector = vm_selector(vm_id)
     state = info["state"]
     inst = info["instance"]
     retained = _retained_logs(inst)
@@ -3716,7 +3743,7 @@ def _status_non_running(args: argparse.Namespace, info: dict[str, Any]) -> Resul
             f"{retained['qemu_log']}; "
             + (
                 f"not prunable as-is: {held_hint})" if held_hint
-                else f"remove with: qmu prune --vm {vm_id})"
+                else f"remove with: qmu prune {selector})"
             )
             if retained["qemu_log"]
             else f"VM '{vm_id}' is stopped (no logs retained)"
@@ -3724,14 +3751,14 @@ def _status_non_running(args: argparse.Namespace, info: dict[str, Any]) -> Resul
     elif retained["crash_detected"]:
         text = (
             f"VM '{vm_id}' is stopped (logs retained; crash report waiting: "
-            f"qmu crash --vm {vm_id})"
+            f"qmu crash {selector})"
         )
     else:
         text = (
-            f"VM '{vm_id}' is stopped (logs retained: qmu log --vm {vm_id}; "
+            f"VM '{vm_id}' is stopped (logs retained: qmu log {selector}; "
             + (
                 f"not prunable as-is: {held_hint})" if held_hint
-                else f"remove with: qmu prune --vm {vm_id})"
+                else f"remove with: qmu prune {selector})"
             )
         )
     return Result(data=data, text=text, stem="status")

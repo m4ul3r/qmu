@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import time
 from pathlib import Path
 
@@ -746,6 +747,71 @@ def test_every_envelope_about_a_vm_keys_it_vm_id(argv, cache, monkeypatch, capsy
 
     assert payload["vm_id"] == VM
     assert "vm" not in payload
+
+
+@pytest.mark.parametrize("before", [True, False])
+@pytest.mark.parametrize("fmt", ["text", "json", "ndjson"])
+@pytest.mark.parametrize("selected", ["live", "saved", "absent"])
+def test_list_filters_before_probing_other_guests(
+    before, fmt, selected, cache, monkeypatch, capsys
+):
+    monkeypatch.setenv("QMU_REQUIRE_VM", "1")
+    live = _vm_with_log(cache, "live", "ready\n")
+    decoy = _vm_with_log(cache, "decoy", "other\n")
+    saved = _vm_with_log(cache, "saved", "done\n")
+    monkeypatch.setattr(lifecycle, "list_instances", lambda: [decoy, live])
+    monkeypatch.setattr(lifecycle, "list_stopped_instances", lambda: [saved])
+    monkeypatch.setattr(lifecycle, "find_orphan_qemus", lambda: [])
+    observed = []
+
+    def observe(inst):
+        observed.append(inst.vm_id)
+        return lifecycle._QMPProbe("connected", "running", True)
+
+    monkeypatch.setattr(lifecycle, "_query_qmp", observe)
+    argv = ["--vm", selected, "list"] if before else ["list", "--vm", selected]
+    assert cli.main(["--format", fmt, *argv]) == 0
+    captured = capsys.readouterr()
+    assert observed == (["live"] if selected == "live" else [])
+    assert not captured.err
+    if fmt == "text":
+        assert "decoy" not in captured.out
+        if selected == "absent":
+            assert "No VM matches" in captured.out
+        else:
+            assert f"  {selected}  " in captured.out
+            assert ("[stopped" in captured.out) == (selected == "saved")
+    else:
+        payload = json.loads(captured.out)
+        assert [row["vm_id"] for row in payload["vms"]] == (
+            [] if selected == "absent" else [selected]
+        )
+        assert payload["ok"] and "autoselected" not in payload
+
+
+def test_collision_preserves_existing_vm_and_suggests_a_read_only_check(cache, monkeypatch, capsys):
+    name = "nightly build"
+    inst = _vm_with_log(cache, name, "first boot\n")
+    inst.pid = os.getpid()
+    save_instance(inst)
+    decoy = _decoy_running(monkeypatch)
+    for mod in (lifecycle, instance_mod):
+        monkeypatch.setattr(mod, "list_instances", lambda: [inst, decoy])
+    _qmp(monkeypatch, True)
+    monkeypatch.setattr(lifecycle, "_kill_vm", lambda *a, **k: pytest.fail("killed a namesake"))
+    monkeypatch.setattr(lifecycle, "launch_vm", lambda **k: pytest.fail("launched over a namesake"))
+    assert cli.main(["--format", "json", "launch", "--name", name, "--no-replace",
+                     "--kernel", "bzImage", "--harness"]) == 1
+    collision = json.loads(capsys.readouterr().out)
+    assert collision["vm_id"] == name
+    assert collision["hint"].startswith("Choose a different --name and keep --no-replace")
+    assert "qmu kill" not in collision["hint"] + collision["error"]
+    followup = shlex.split(collision["hint"].split("Inspect the existing VM: ")[1])
+    assert followup[:2] == ["qmu", "status"]
+    assert cli.main(["--format", "json", *followup[1:]]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["vm_id"] == name and status["pid"] == inst.pid
+    assert Path(inst.serial_log).read_text() == "first boot\n"
 
 
 # ---------------------------------------------------------------------------
@@ -3004,6 +3070,7 @@ def test_every_ssh_command_and_status_agree_a_no_net_vm_has_no_endpoint(
             payload = json.loads(captured.out)
             assert payload["ok"] is False, f"`qmu {command}`"
             assert payload["error_type"] == "QMUError", f"`qmu {command}`"
+            assert payload["vm_id"] == VM
             message = payload["error"]
         else:
             assert captured.out == "", f"`qmu {command}` wrote a refusal to stdout"
@@ -3125,6 +3192,31 @@ class _MutatingQMP:
             )
         self._grow()
         return ""
+
+
+@pytest.mark.parametrize("fmt", ["json", "ndjson"])
+@pytest.mark.parametrize("argv", [
+    ["snapshot", "save", "clean"], ["snapshot", "list"], ["snapshot", "load", "clean"],
+    ["qmp", "query-status"], ["monitor", "info snapshots"],
+])
+def test_qmp_receipts_and_pointers_name_the_selected_vm(
+    argv, fmt, cache, monkeypatch, capsys, tmp_path
+):
+    import contextlib
+
+    inst = _vm_with_log(cache, "daily check", "booted\n")
+    save_instance(inst)
+    decoy = _decoy_running(monkeypatch)
+    monkeypatch.setattr(instance_mod, "list_instances", lambda: [decoy, inst])
+    monkeypatch.setattr(qmp_cmds, "_drop_ssh_master", lambda inst: None)
+    monkeypatch.setattr(qmp_cmds, "_qmp_ctx", lambda i: contextlib.nullcontext(_MutatingQMP(i.serial_log)))
+    path = tmp_path / "receipt"
+    assert cli.main(["--format", fmt, "--out", str(path), *argv, "--vm", inst.vm_id]) == 0
+    pointer = json.loads(capsys.readouterr().out)
+    result = json.loads(path.read_text())
+    assert pointer["vm_id"] == result["vm_id"] == inst.vm_id
+    if argv[0] == "qmp":
+        assert result["result"] == {"running": True, "status": "running"}
 
 
 _RESET_ARGV = {
@@ -4548,7 +4640,7 @@ def test_every_failed_result_carries_a_specific_hint(case, fmt, cache, monkeypat
         build(cache, monkeypatch, tmp_path) if case == "compile-failure"
         else build(cache, monkeypatch)
     )
-    generic = _cliutil._BACKSTOP_HINT.format(vm=VM)
+    generic = _cliutil._BACKSTOP_HINT.format(selector=f"--vm {VM}")
 
     assert cli.main(["--format", fmt, *argv]) == rc
     out = capsys.readouterr().out

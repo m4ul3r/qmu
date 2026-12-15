@@ -240,6 +240,7 @@ def test_gdb_failed_pry_is_an_operational_error(
     assert json_rc == 1
     assert payload == {
         "ok": False,
+        "vm_id": gdb_vm.vm_id,
         "error": "pry launch failed: bridge startup failed",
         "error_type": "QMUError",
         "hint": (

@@ -149,8 +149,9 @@ never modified. Precedence of `--append`/`--cmdline`/config/profile:
 ## Auto-replace
 
 A `--name` (or the default) matching a running VM **replaces** it, and
-`replaced` names the old VM. `--no-replace` makes that exit 1 naming the
-running pid — it never launches alongside, which would strand the first QEMU.
+`replaced` names the old VM. With `--no-replace` a collision exits 1, reports
+the conflicting `vm_id` and leaves the original VM untouched. Pick a different
+`--name` and keep `--no-replace`; inspect the existing guest with `qmu status --vm X`.
 
 ## Multiple VMs and auto-selection
 
@@ -254,6 +255,10 @@ KASAN-detected bugs are terminal under every profile (`kasan.fault=panic`);
 (`oops=panic`) makes every Oops terminal.
 
 ## `list`, `kill`, `prune`
+
+`list --vm X` filters by exact ID before probing any guest. An absent ID
+returns an empty list (`ok: true`, `vms: []`), not other guests. Bare `list`
+still shows the full inventory, even under `QMU_REQUIRE_VM=1`.
 
 ```bash
 qmu list                                 # existence + guest state; probes SSH (ControlMaster=no), a few seconds on a busy host

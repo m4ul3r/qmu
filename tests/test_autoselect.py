@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 
 import pytest
 
@@ -63,7 +64,7 @@ def test_one_running_many_stopped_auto_selects(cmd, cache, capsys):
 
     assert rc in (0, 1), f"{cmd} failed to auto-select"
     assert "Multiple VMs found" not in json.dumps(data)
-    assert data.get("vm_id", "live") == "live"
+    assert data["vm_id"] == "live"
 
 
 NOTE = "[qmu] Auto-selected the only running VM 'live' (pass --vm to pin it)."
@@ -84,7 +85,7 @@ def test_auto_selection_is_disclosed_not_silent(cmd, cache, capsys):
     cli.main(["--format", "json", cmd, *extra])
     captured = capsys.readouterr()
     data = json.loads(captured.out)
-    assert data.get("vm_id", "live") == "live"
+    assert data["vm_id"] == "live"
     assert data["autoselected"] is True
     assert NOTE in captured.err
 
@@ -92,6 +93,38 @@ def test_auto_selection_is_disclosed_not_silent(cmd, cache, capsys):
     captured = capsys.readouterr()
     assert NOTE in captured.err
     assert "Auto-selected" not in captured.out, "the note must not pollute stdout"
+
+
+@pytest.mark.parametrize("vm_id", ["daily check", "user's guest", "-nightly", "plain"])
+def test_no_ssh_recovery_can_read_the_selected_guest_log(vm_id, cache, monkeypatch, capsys):
+    monkeypatch.setenv("QMU_REQUIRE_VM", "1")
+    _mk("decoy", alive=True)
+    _mk(vm_id, alive=True)
+    assert cli.main(["--format", "json", "exec", f"--vm={vm_id}", "true"]) == 1
+    refusal = json.loads(capsys.readouterr().out)
+    assert refusal["vm_id"] == vm_id
+    assert f"VM '{vm_id}'" in refusal["error"]
+    command = shlex.split(refusal["hint"].split("; ", 1)[0])
+    assert command[:2] == ["qmu", "log"]
+    assert cli.main(["--format", "json", *command[1:]]) == 0
+    log = json.loads(capsys.readouterr().out)
+    assert log["vm_id"] == vm_id and f"serial-of-{vm_id}" in log["log"]
+
+
+@pytest.mark.parametrize("auto", [True, False])
+def test_qmp_error_is_attributed_only_after_resolution(cache, capsys, auto):
+    _mk("daily check", alive=True)
+    if not auto:
+        _mk("decoy", alive=True)
+    target = [] if auto else ["--vm", "daily check"]
+    assert cli.main(["--format", "json", "qmp", "query-status", *target]) == 4
+    error = json.loads(capsys.readouterr().out)
+    assert error["vm_id"] == "daily check"
+    assert "qmu status --vm 'daily check'" in error["hint"]
+    assert bool(error.get("autoselected")) is auto
+    assert cli.main(["--format", "json", "log", "--vm", "absent"]) == 1
+    missing = json.loads(capsys.readouterr().out)
+    assert "vm_id" not in missing and "autoselected" not in missing
 
 
 @pytest.mark.parametrize("cmd", ["log", "crash"])
