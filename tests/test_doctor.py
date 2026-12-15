@@ -753,7 +753,7 @@ def test_doctor_blocks_on_a_configured_initrd_that_is_missing(
     assert rc == 1 and payload["ok"] is False
     assert row["status"] == "fail" and row["blocking"] is True
     assert row["detail"].startswith("./initramfs.cpio.gz (not found) — resolves to ")
-    assert "launch will fail with `Initrd not found`" in row["detail"]
+    assert f"[project {tmp_path / 'qmu.toml'}]" in row["detail"]
     assert row["hint"] == "set [boot] initrd in qmu.toml or pass --initrd"
     # #120: the unhealthy envelope itself carries a hint that names the
     # failing row(s) and their fixes — not a bare "run qmu doctor".
@@ -1165,7 +1165,9 @@ def test_doctor_missing_rootfs_and_key_say_not_found_with_their_layer(
     assert key["detail"] == f"{tmp_path / 'gone_key'} (not found) [flag]"
 
 
-@pytest.mark.parametrize("fields", [("rootfs",), ("ssh_key",), ("rootfs", "ssh_key")])
+@pytest.mark.parametrize("fields", [
+    ("rootfs",), ("ssh_key",), ("rootfs", "ssh_key"), ("kernel", "initrd"),
+])
 @pytest.mark.parametrize("written", ["./inputs", ""])
 def test_doctor_rejects_non_file_boot_inputs(
     doctor_env, monkeypatch, capsys, tmp_path, fields, written
@@ -1182,14 +1184,42 @@ def test_doctor_rejects_non_file_boot_inputs(
     assert rc == 1 and not payload["ok"]
     for field, label, key, dependent in [
         ("rootfs", "rootfs image", "[drive] rootfs", "rootfs sshd policy"),
+        ("kernel", "kernel", "[boot] kernel", None),
+        ("initrd", "initrd", "[boot] initrd", None),
         ("ssh_key", "SSH key", "[ssh] key", "SSH key permissions"),
     ]:
         row = _check(payload, label)
         assert row["blocking"] == (field in fields)
         if field in fields:
-            assert ("not a regular file" if written else "empty path") in row["detail"]
+            assert "not a regular file" in row["detail"]
+            assert "not found" not in row["detail"]
+            if not written:
+                assert "empty path" in row["detail"]
             assert key in row["hint"]
-            assert not any(c["check"] == dependent for c in payload["checks"])
+            if dependent:
+                assert not any(c["check"] == dependent for c in payload["checks"])
+
+
+def test_doctor_names_inaccessible_boot_paths_without_probing_them(
+    doctor_env, monkeypatch, capsys, tmp_path
+):
+    _passt_ok(monkeypatch)
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    for field in ("kernel", "initrd", "rootfs", "ssh_key"):
+        setattr(doctor_env.config, field, str(loop))
+
+    rc, payload = _run_json_doctor(capsys)
+
+    assert rc == 1
+    for name in ("kernel", "initrd", "rootfs image", "SSH key"):
+        row = _check(payload, name)
+        assert row["blocking"] and "not accessible" in row["detail"]
+        assert "not found" not in row["detail"]
+        assert str(loop) in row["detail"]
+    assert "chmod" not in payload["hint"]
+    assert not any(c["check"] in ("rootfs sshd policy", "SSH key permissions")
+                   for c in payload["checks"])
 
 
 def test_doctor_accepts_symlinks_to_regular_disk_and_key(doctor_env, monkeypatch, capsys, tmp_path):

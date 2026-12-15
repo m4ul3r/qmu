@@ -74,6 +74,7 @@ from .._cliutil import (
     _add_common_opts,
     _auth_refused_error,
     _auth_refused_hint,
+    _guest_exit_code,
     _make_ssh,
     _preflight_ssh_guest,
     _qmp_stopped_status,
@@ -1541,12 +1542,11 @@ def _guest_result(
         notes = [*notes, "\n".join(text)]
     notes = [*notes, *followups]
     if isinstance(sink, _TextStreamSink):
-        exit_rc = data.get("exit_code")
         sink.finish(
             stdout,
             stderr,
             source_ok=bool(data.get("ok", False)),
-            exit_code=exit_rc if isinstance(exit_rc, int) else None,
+            exit_code=_guest_exit_code(data),
         )
         if not sink.err_at_line_start and any(isinstance(n, str) for n in notes):
             notes = [b"\n", *notes]

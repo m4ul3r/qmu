@@ -117,6 +117,7 @@ def harness(monkeypatch, tmp_path):
         ssh = FakeSSH(serial_path=serial, **ssh_kw)
 
         def _launch(**kwargs):
+            kwargs["before_start"](tmp_path / "rootfs.img")
             state["launched"] = True
             state["launch_kwargs"] = kwargs
             return inst
@@ -485,11 +486,11 @@ def test_inject_runs_before_boot_on_run(monkeypatch, harness):
 
     calls: list[tuple] = []
     monkeypatch.setattr(
-        lifecycle, "_preflight_injects",
+        lifecycle.rootfs_mod, "preflight_inject",
         lambda config, specs, partition=1, mkdir=False: None,
     )
     monkeypatch.setattr(
-        lifecycle, "_inject_into_rootfs",
+        lifecycle.rootfs_mod, "inject",
         lambda config, specs, partition=1, mkdir=False: calls.append(
             (specs, partition, mkdir)
         ),
@@ -497,7 +498,7 @@ def test_inject_runs_before_boot_on_run(monkeypatch, harness):
 
     cli.main(_argv("--inject", "./exploit:/root", "--mkdir", "id"))
 
-    assert calls == [(["./exploit:/root"], 1, True)]
+    assert calls == [([("./exploit", "/root")], 1, True)]
     assert state["launched"] is True
 
 

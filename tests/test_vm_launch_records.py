@@ -15,6 +15,7 @@ something QEMU was never told.
 
 from __future__ import annotations
 
+import json
 import fcntl
 import os
 import socket
@@ -27,7 +28,7 @@ from pathlib import Path
 
 import pytest
 
-from qmu import vm as vm_module
+from qmu import cli, vm as vm_module
 from qmu.config import QMUConfig
 from qmu.instance import QMUError, load_instance
 from qmu.paths import qemu_log_path, qmp_socket_path
@@ -227,6 +228,33 @@ def test_harness_without_drive_or_rootfs_records_none(tmp_path, healthy_qemu):
 
     assert inst.rootfs is None
     assert "-drive" not in healthy_qemu["spawned"][0]
+
+
+@pytest.mark.parametrize("drive", [False, True])
+def test_cli_harness_overrides_keep_their_provenance(
+    tmp_path, healthy_qemu, monkeypatch, capsys, drive
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "Image").touch()
+    (tmp_path / "qmu.toml").write_text(
+        '[boot]\nkernel = "Image"\nprofile = "unused"\ncmdline = ""\n'
+        '[ssh]\nkey = "missing"\n'
+    )
+    argv = [
+        "launch", "--harness", "--name", "override", "--format", "json", "--append", "quiet",
+    ]
+    if drive:
+        (tmp_path / "disk").touch()
+        argv += ["--drive", "file=disk,format=raw", "--rootfs", str(tmp_path)]
+
+    assert cli.main(argv) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["profile"] == "unused" and not payload["profile_applied"]
+    assert payload["cmdline"] == "quiet"
+    inst = load_instance("override")
+    assert inst.cmdline_override and inst.rootfs is None and inst.ssh_key is None
+    cmd = healthy_qemu["spawned"][0]
+    assert ("file=disk,format=raw" in cmd) is drive
 
 
 # ---------------------------------------------------------------------------
