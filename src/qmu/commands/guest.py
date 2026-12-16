@@ -54,7 +54,6 @@ from ..output import (
     _artifact_payload,
     _estimate_tokens,
     _spill_path,
-    release_closed_streams,
     text_out_pointer,
 )
 from ..runtime import invalidate_owned_spill_marker, mark_spill_artifact
@@ -83,6 +82,7 @@ from .._cliutil import (
     _require_ssh,
     _stdout_is_terminal,
     _stopped_guest_payload,
+    _stream_failed,
 )
 
 
@@ -398,10 +398,43 @@ def _handle_push(args: argparse.Namespace) -> Result:
 
 def _add_pull(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser("pull", help="Copy file from guest")
-    p.add_argument("remote", help="Remote file path")
-    p.add_argument("local", nargs="?", default=".", help="Local path (default: .)")
+    p.add_argument("remote", help="One literal guest file path (no glob expansion)")
+    p.add_argument("local", nargs="?", default=".",
+                   help="Local file or existing directory (default: .); use a separate --out receipt")
     _add_common_opts(p)
     p.set_defaults(handler=_handle_pull)
+
+
+def _validate_pull_output(args: argparse.Namespace) -> None:
+    """Reject a receipt that would overwrite the download, even on error.
+
+    Run before the config gate: its errors, like guest refusals, are also
+    rendered to --out. Never send the collision error itself there.
+    """
+    if args.out is None:
+        return
+    local = Path(args.local)
+    receipt = Path(args.out)
+    try:
+        if local.is_dir() or args.local.endswith("/"):
+            local /= posixpath.basename(args.remote.rstrip("/"))
+        # Resolve missing targets too (including dangling symlinks); compare
+        # inodes when both exist so hard links cannot evade the check.
+        target = local.resolve()
+        output = receipt.resolve()
+        if target != output:
+            try:
+                if not target.samefile(output):
+                    return
+            except FileNotFoundError:
+                return
+        message = f"--out {args.out!r} would overwrite the pull destination {str(local)!r}"
+    except (OSError, RuntimeError) as exc:
+        message = f"Cannot check --out against the pull destination: {exc}"
+    args.out = None
+    error = SCPFileError(message, hint="Omit --out or choose a separate file for the receipt.")
+    error.vm_id = args.vm
+    raise error
 
 
 def _handle_pull(args: argparse.Namespace) -> Result:
@@ -1148,24 +1181,24 @@ def _with_guest_output(
 STREAM_SPILL_BYTES = DEFAULT_SPILL_TOKEN_LIMIT * _CHARS_PER_TOKEN
 
 
-def _relay(stream: Any, data: bytes | str) -> None:
-    """Write and flush one relayed chunk on `stream` (`sys.stdout`/`stderr`).
+class _StreamSink:
+    # Keep draining the SSH child after a failed write. Raising inside
+    # on_chunk kills the child and loses the actual command outcome.
+    delivery_error: str | None = None
 
-    A reader that closed the stream (`qmu exec … | head -5`, #208) drops
-    the rest of it: the guest command still runs to its own end and qmu
-    exits with that command's code, as the buffered rendering does.
-    """
-    try:
-        stream.flush()
-        target = stream.buffer if isinstance(data, bytes) else stream
-        target.write(data)
-        target.flush()
-    except BrokenPipeError:
-        if not release_closed_streams():
-            raise
+    def _relay(self, stream: Any, data: bytes | str) -> None:
+        try:
+            stream.flush()
+            target = stream.buffer if isinstance(data, bytes) else stream
+            target.write(data)
+            target.flush()
+        except (OSError, ValueError, AttributeError) as exc:
+            if _stream_failed(stream, exc):
+                name = "stdout" if stream is sys.stdout else "stderr"
+                self.delivery_error = f"Cannot write {name}: {exc}"
 
 
-class _TextStreamSink:
+class _TextStreamSink(_StreamSink):
     """Relay guest bytes live. Only a terminal needs a bounded preview.
 
     Pipes and redirects get the complete stream, never a spill pointer.
@@ -1186,6 +1219,7 @@ class _TextStreamSink:
         self._file = None
         self._path: Path | None = None
         self._spilled = False
+        self._file_failed = False
         self._prefix = bytearray() if out_path is None and _stdout_is_terminal() else None
         self._out_received = 0
         self._err_received = 0
@@ -1209,26 +1243,39 @@ class _TextStreamSink:
         if stream == "stderr":
             self._err_received += len(data)
             if data:
-                _relay(sys.stderr, data)
+                self._relay(sys.stderr, data)
                 self.err_at_line_start = data.endswith(b"\n")
             return
         self._out_received += len(data)
-        self._write_out(data)
+        if not self._file_failed:
+            try:
+                self._write_out(data)
+            except OSError as exc:
+                self._file_failed = True
+                self.delivery_error = f"Cannot write {self._path or 'automatic spill'}: {exc}"
+                # A failing flush leaves pending bytes in BufferedWriter.
+                # Close explicitly, not from a finalizer during shutdown.
+                if self._file is not None:
+                    try:
+                        self._file.close()
+                    except OSError:
+                        pass  # Report the original write failure once.
+                    self._file = None
 
     def _write_out(self, data: bytes) -> None:
         if not data:
             return
         if self._file is None:
             if self._prefix is None:
-                _relay(sys.stdout, data)
+                self._relay(sys.stdout, data)
                 return
             room = STREAM_SPILL_BYTES - len(self._prefix)
             if len(data) <= room:
-                _relay(sys.stdout, data)
+                self._relay(sys.stdout, data)
                 self._prefix.extend(data)
                 return
             if room:
-                _relay(sys.stdout, data[:room])
+                self._relay(sys.stdout, data[:room])
             # The crossing chunk is written in full below, including any
             # part of it just shown on the terminal.
             self._spilled = True
@@ -1277,12 +1324,12 @@ class _TextStreamSink:
             )
         else:
             rendered = text_out_pointer(artifact)
-        _relay(sys.stdout, rendered.encode("utf-8"))
+        self._relay(sys.stdout, rendered.encode("utf-8"))
         if self._spilled:
-            _relay(sys.stderr, f"[qmu] Output spilled to {self._path}\n")
+            self._relay(sys.stderr, f"[qmu] Output spilled to {self._path}\n")
 
 
-class _NdjsonStreamSink:
+class _NdjsonStreamSink(_StreamSink):
     """Relay guest output as `{"event": "chunk", ...}` lines (ndjson mode).
 
     Each drained read becomes one line on stdout, `stream` being `stdout` or
@@ -1307,7 +1354,7 @@ class _NdjsonStreamSink:
             },
             sort_keys=True,
         )
-        _relay(sys.stdout, line + "\n")
+        self._relay(sys.stdout, line + "\n")
 
     def finish(self, *args: Any, **kwargs: Any) -> None:
         return None
@@ -1565,15 +1612,17 @@ def _guest_result(
         )
         if not sink.err_at_line_start and any(isinstance(n, str) for n in notes):
             notes = [b"\n", *notes]
-        return Result(
-            data=data, stem=stem, exit_code=exit_code, notes=tuple(notes),
-            streamed=True,
-        )
+    # NDJSON still renders the complete operation to --out even when its
+    # live chunks could not be delivered to stdout (#294).
+    failure = sink.delivery_error if sink is not None else None
+    streamed = isinstance(sink, _TextStreamSink)
     return Result(
         data=data,
         stem=stem,
-        exit_code=exit_code,
-        raw=raw,
+        exit_code=4 if failure else exit_code,
+        warnings=(f"[qmu] Error: {failure}\n",) if failure else (),
+        streamed=streamed,
+        raw=None if streamed else raw,
         suffix=".txt",
         notes=tuple(notes),
     )

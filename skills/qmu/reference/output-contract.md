@@ -238,3 +238,10 @@ omits bulky output and clips long strings and warning lists (`warnings_omitted`
 counts extra entries). If a debugger stop left the guest command running,
 `detached_output` gives the full path to its further output even when the
 hint is clipped. NDJSON chunks already sent stay before the receipt.
+
+If the file **was written** but stdout cannot carry its pointer (for example,
+a full redirected output device), qmu exits 4 and names the saved file on
+stderr when possible. Read that file for the original result before retrying.
+A failed stderr notice also gives exit 4 without replacing the file or
+appending another result to stdout. A reader closing a pipe early still
+leaves the operation's exit code unchanged.

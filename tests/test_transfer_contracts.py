@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import shlex
+from pathlib import Path
 
 import pytest
 
@@ -127,6 +128,100 @@ def test_transfer_success_preserves_paths_and_status(
         payload = json.loads(out)
         assert payload == {
             "ok": True, "vm_id": "xfer-vm", "local": local, "remote": remote,
+        }
+
+
+@pytest.mark.parametrize("fmt", ["text", "json", "ndjson"])
+@pytest.mark.parametrize(
+    "case", ["implicit", "explicit", "directory", "symlink", "dangling", "hardlink", "dir-link"]
+)
+def test_pull_refuses_receipt_alias_before_transfer(
+    monkeypatch, tmp_path, capsys, fmt, case
+):
+    monkeypatch.chdir(tmp_path)
+    fake, inst, _ = _install_transfer(monkeypatch, tmp_path, operation="pull")
+    filename = "run[1].bin"
+    dest = tmp_path / filename
+    receipt = dest
+    local = []
+    if case == "explicit":
+        dest = tmp_path / "renamed"
+        local = [str(dest)]
+        receipt = Path("renamed")
+    elif case in ("directory", "dir-link"):
+        directory = tmp_path / "results"
+        directory.mkdir()
+        dest = directory / filename
+        receipt = dest
+        if case == "dir-link":
+            Path("link").symlink_to(directory, target_is_directory=True)
+            local = ["link"]
+        else:
+            local = ["results/"]
+    elif case in ("symlink", "dangling", "hardlink"):
+        receipt = tmp_path / "receipt"
+        if case == "hardlink":
+            dest.write_bytes(b"previous")
+            receipt.hardlink_to(dest)
+        else:
+            if case == "symlink":
+                dest.write_bytes(b"previous")
+            receipt.symlink_to(filename)
+    previous = dest.read_bytes() if dest.exists() else None
+
+    rc = cli.main([
+        "--format", fmt, "pull", "--vm", inst.vm_id, f"/tmp/{filename}", *local,
+        "--out", str(receipt),
+    ])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert fake.calls == []
+    assert (dest.read_bytes() if dest.exists() else None) == previous
+    if fmt == "text":
+        assert not captured.out
+        assert "--out" in captured.err and "pull destination" in captured.err
+    else:
+        result = json.loads(captured.out)
+        assert result["ok"] is False and result["error_type"] == "SCPFileError"
+        assert result["vm_id"] == inst.vm_id
+        assert "--out" in result["error"] and "pull destination" in result["error"]
+        assert "separate" in result["hint"]
+
+
+def test_pull_protects_destination_even_from_config_error(monkeypatch, tmp_path, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "qmu.toml").write_text("[invalid")
+    dest = tmp_path / "protected"
+    dest.write_bytes(b"previous")
+    Path("download").symlink_to(dest)
+
+    rc = cli.main(["--format", "json", "--out", str(dest), "pull", "/tmp/file", "download"])
+    assert rc == 1
+    assert json.loads(capsys.readouterr().out)["error_type"] == "SCPFileError"
+    assert dest.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize("fmt", ["text", "json", "ndjson"])
+def test_pull_separate_receipt_preserves_download(monkeypatch, tmp_path, capsys, fmt):
+    monkeypatch.chdir(tmp_path)
+    fake, inst, _ = _install_transfer(monkeypatch, tmp_path, operation="pull")
+    dest = tmp_path / "run[1].bin"
+    receipt = tmp_path / "run1.bin"
+    remote = f"/tmp/{dest.name}"
+
+    def download(source, local, **kwargs):
+        (Path(local) / Path(source).name).write_bytes(b"\xffpayload\x00")
+
+    monkeypatch.setattr(fake, "pull", download)
+    rc = cli.main(["--out", str(receipt), "pull", "--vm", inst.vm_id, remote, "--format", fmt])
+    assert rc == 0
+    assert dest.read_bytes() == b"\xffpayload\x00"
+    assert str(receipt) in capsys.readouterr().out
+    if fmt == "text":
+        assert receipt.read_text().strip() == f"Pulled guest:{remote} -> ."
+    else:
+        assert json.loads(receipt.read_text()) == {
+            "ok": True, "vm_id": inst.vm_id, "remote": remote, "local": ".",
         }
 
 

@@ -20,7 +20,9 @@ Findings exercised: H3 (JSON error contract) / universal-ok / M2.
 
 from __future__ import annotations
 
+import io
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -233,6 +235,28 @@ def test_transient_write_failure_does_not_overwrite_report_with_error(
     assert "write failed" in failure["error"]
     assert failure["operation_exit"] == 0
     assert out.read_text() == "last good report"
+
+
+@pytest.mark.parametrize("fmt", ["json", "ndjson"])
+def test_stderr_failure_keeps_one_pointer_and_original_artifact(fmt, tmp_path, monkeypatch, capsys):
+    class FailedStderr(io.StringIO):
+        def write(self, text):
+            raise OSError("cannot write warning")
+
+    monkeypatch.setenv("QMU_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "config.toml").write_text("[invalid\n")
+    out = tmp_path / "result"
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stderr", FailedStderr())
+        rc = cli.main(["--format", fmt, "--out", str(out), "status", "--vm", "missing"])
+
+    assert rc == 4
+    pointer = json.loads(capsys.readouterr().out)
+    assert pointer["artifact_path"] == str(out)
+    stored = json.loads(out.read_text())
+    assert stored["error_type"] == pointer["error_type"] == "QMUError"
+    assert "missing" in stored["error"]
+    assert stored["warnings"][0].startswith("ignoring global config:")
 
 
 @pytest.mark.parametrize("fmt", ["json", "ndjson"])

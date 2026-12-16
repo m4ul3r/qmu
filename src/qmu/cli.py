@@ -352,7 +352,11 @@ def _absorb_trailing_positionals(
 
 
 
-def _check_project_config(args: argparse.Namespace) -> None:
+def _preflight(args: argparse.Namespace) -> None:
+    # Even a config error would write its receipt to --out. Protect the
+    # download before anything can render to the same path (#293).
+    if args.subcommand == "pull":
+        guest._validate_pull_output(args)
     if args.subcommand not in _CONFIG_EXEMPT_SUBCOMMANDS:
         _resolve_config_from_args(args)
 
@@ -383,7 +387,7 @@ def invoke(argv: list[str]) -> Result:
     args = _parse(argv)
     if args is None:
         raise SystemExit(2)
-    _check_project_config(args)
+    _preflight(args)
     return _dispatch(args)
 
 
@@ -407,7 +411,7 @@ def run_parsed(args: argparse.Namespace) -> int:
     # exception, even a ConfigError, is not by itself proof of that (#273).
     dispatched = False
     try:
-        _check_project_config(args)
+        _preflight(args)
         dispatched = True
         return render(args, _dispatch(args))
     except QMUError as exc:

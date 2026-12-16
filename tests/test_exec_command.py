@@ -1048,6 +1048,27 @@ CHUNKS = [
 ]
 
 
+@pytest.mark.skipif(not Path("/dev/full").exists(), reason="requires /dev/full")
+@pytest.mark.parametrize("fmt", ["text", "ndjson"])
+def test_failed_stream_stdout_keeps_the_completed_artifact(
+    streaming, monkeypatch, tmp_path, capsys, fmt
+):
+    out = tmp_path / "result"
+    ssh = streaming(CHUNKS, rc=7)
+    with open("/dev/full", "w") as full, monkeypatch.context() as patch:
+        patch.setattr(sys, "stdout", full)
+        assert cli.main(["--format", fmt, "--out", str(out), "exec", "--vm", "exec-vm", "cmd"]) == 4
+    assert ssh.chunk_order == CHUNKS
+    err = capsys.readouterr().err
+    assert err.count("Cannot write stdout") == 1 and "Traceback" not in err
+    if fmt == "ndjson":
+        data = json.loads(out.read_text())
+        assert data["stdout"] == "a\x00b\n2\n" and data["stderr"] == "warn"
+        assert data["exit_code"] == 7 and data["ok"] is False
+    else:
+        assert out.read_bytes() == b"a\x00b\n2\n"
+
+
 def test_text_mode_streams_stdout_and_stderr_as_they_arrive(streaming, capsysbinary):
     """Chunks go to stdout/stderr in arrival order, byte for byte (`printf
     'a\\0b'` included); guest stderr is not repeated after the stream and the

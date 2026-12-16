@@ -274,33 +274,34 @@ def _check_launch_owner(vm_id: str, *, may_replace: bool = False) -> None:
 
 
 @contextmanager
-def _reserve_launch_name(vm_id: str, *, may_replace: bool) -> Iterator[Path]:
-    """Keep this name through the callback, retries and final publication.
+def _lock_vm_name(vm_id: str, *, wait: bool) -> Iterator[Path]:
+    """Exclude name handoff, not activity on unrelated VMs.
 
-    Never queue a second replacement behind the first: it would kill the
-    VM that just won. The lock lives outside instances/ so a rejected boot
-    preflight creates no instance state. After a launcher dies an empty
-    directory is reusable; never overwrite retained files it left behind.
+    A second launch must never queue a replacement behind the first. A
+    retiring run, on the other hand, must see which launch owns the name
+    after any in-flight launch commits or rolls back (#290).
     """
-    home = instances_dir()
-    directory = home.parent / "launch-locks" / f"{instance_json_path(vm_id).stem}.lock"
+    directory = instances_dir().parent / "launch-locks" / f"{instance_json_path(vm_id).stem}.lock"
     with ExitStack() as cleanup:
-        try:
+        while True:
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            cleanup.callback(os.close, fd)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            # The previous holder may have removed this inode between our
-            # open and flock. Only the holder of the named inode may proceed.
-            current = os.path.samefile(fd, directory)
-        except (BlockingIOError, FileNotFoundError):
-            current = False
-        if not current:
-            raise QMUError(
-                f"A launch of VM '{vm_id}' is already in progress.",
-                hint="Wait for that launch to finish or choose a different --name.",
-                vm_id=vm_id,
-            )
+            try:
+                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                cleanup.callback(os.close, fd)
+                fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # A previous holder can retire the inode between open and
+                # flock. Only the holder of the named inode may proceed.
+                if os.path.samefile(fd, directory):
+                    break
+            except (BlockingIOError, FileNotFoundError):
+                pass
+            if not wait:
+                raise QMUError(
+                    f"A launch or teardown of VM '{vm_id}' is already in progress.",
+                    hint="Wait for it to finish or choose a different --name.",
+                    vm_id=vm_id,
+                )
+            cleanup.close()
         if any(directory.iterdir()):
             raise QMUError(
                 f"An interrupted launch of VM '{vm_id}' left retained files in {directory}.",
@@ -308,7 +309,14 @@ def _reserve_launch_name(vm_id: str, *, may_replace: bool) -> Iterator[Path]:
                 vm_id=vm_id,
             )
         cleanup.callback(directory.rmdir)
-        if home.exists():
+        yield directory
+
+
+@contextmanager
+def _reserve_launch_name(vm_id: str, *, may_replace: bool) -> Iterator[Path]:
+    """Keep the name through the callback, retries and final publication."""
+    with _lock_vm_name(vm_id, wait=False) as directory:
+        if instances_dir().exists():
             with instance_artifacts_lock():
                 _check_launch_owner(vm_id, may_replace=may_replace)
         yield directory

@@ -187,6 +187,7 @@ def test_kill_on_a_busy_socket_signals_within_about_a_second(
         _cliutil, "is_pid_alive",
         lambda pid: alive.pop(0) if len(alive) > 1 else alive[0],
     )
+    monkeypatch.setattr(_cliutil, "instance_alive", lambda inst: alive[0])
     monkeypatch.setattr(_cliutil.os, "kill", lambda pid, sig: signals.append(sig))
     monkeypatch.setattr(_cliutil, "remove_instance", lambda vm_id: None)
     # Zombie reaping is a no-op for a pid that is not our child.

@@ -496,6 +496,27 @@ _PROBE_CHATTER = (
 )
 
 
+def _scp_pull_source(path: str) -> str:
+    """Quote one pathname for both scp protocols, not a glob or shell word.
+
+    SFTP runs glob(3) on the source. Legacy scp passes the same string to
+    the remote shell and checks the returned basename with brace expansion
+    and fnmatch(3). All three understand backslash escapes; shell quotes
+    would become part of the expected filename. A backslash-newline would
+    disappear in the shell and legacy scp cannot frame that name.
+    """
+    if "\n" in path:
+        raise SCPFileError(
+            "pull cannot transfer a guest path containing a newline",
+            hint="Rename the guest file or archive it under a single-line name.",
+        )
+    if path == "~" or path.startswith("~/"):
+        path = "." + path[1:]  # guest login directory, also on a shell without tilde expansion
+    elif path.startswith("-"):
+        path = "./" + path
+    return re.sub(r"[^\w@%+=:,./-]", r"\\\g<0>", path)
+
+
 class SSHClient:
     """Wraps system ssh/scp for guest communication."""
 
@@ -791,9 +812,15 @@ class SSHClient:
         *,
         abort_when: Callable[[], bool] | None = None,
     ) -> None:
-        """Copy a file from the guest. `abort_when` as in :meth:`run`."""
+        """Copy one literal file from the guest. `abort_when` as in :meth:`run`."""
+        source = _scp_pull_source(remote_path)
+        # A colon before the first slash denotes another host to scp; a
+        # leading dash can become an option. Keep the destination local.
+        destination = local_path
+        if local_path.startswith("-") or ":" in local_path.partition("/")[0]:
+            destination = "./" + local_path
         self._transfer(
-            [f"{self._target()}:{remote_path}", local_path],
+            [f"{self._target()}:{source}", destination],
             operation="pull",
             direction=f"{remote_path} -> {local_path}",
             abort_when=abort_when,

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import shlex
+import shutil
+from pathlib import Path
 
 import pytest
 
@@ -167,3 +169,101 @@ def test_scp_success_returns_none_and_keeps_argument_direction(
         result = client.pull("/root/source.bin", str(dest))
         assert result is None
         assert argv() == ["root@localhost:/root/source.bin", str(dest)]
+
+
+@pytest.fixture(params=["sftp", "legacy"])
+def local_scp(request, client, monkeypatch, tmp_path):
+    """Use real OpenSSH globbing and strict filename checks without a VM.
+
+    Replace only ssh with a local transport: run an SFTP subsystem, or
+    refuse it and let scp -O's command go through the usual remote shell.
+    """
+    if not shutil.which("scp"):
+        pytest.skip("requires OpenSSH scp")
+    if request.param == "sftp":
+        server = shutil.which("sftp-server") or shutil.which(
+            "sftp-server", path="/usr/lib/openssh:/usr/libexec/openssh:/usr/lib/ssh:/usr/libexec"
+        )
+        if not server:
+            pytest.skip("requires a local OpenSSH sftp-server")
+        subsystem = f"exec {shlex.quote(server)}"
+    else:
+        subsystem = "echo 'subsystem request failed' >&2; exit 255"
+    transport = tmp_path / "transport"
+    transport.write_text(
+        "#!/bin/sh\n"
+        "for command do :; done\n"
+        f'if [ "$command" = sftp ]; then {subsystem}; fi\n'
+        'exec sh -c "$command"\n'
+    )
+    transport.chmod(0o700)
+    base = client._scp_base
+    monkeypatch.setattr(client, "_scp_base", lambda: [*base(), "-S", str(transport)])
+    guest = tmp_path / "guest"
+    guest.mkdir()
+    monkeypatch.chdir(guest)
+    return client, request.param
+
+
+@pytest.mark.parametrize(
+    ("remote", "sibling"),
+    [
+        ("run[1].txt", "run1.txt"),
+        ("run*.txt", "run1.txt"),
+        ("run?.txt", "run1.txt"),
+        ("run[1]/out", "run1/out"),
+        (r"run\[1].txt", r"run\1.txt"),
+        ("{one,two}", "one"),
+        ("Jo's $(printf file); [a]", "Jo's file; a"),
+        ("-sample", "sample"),
+    ],
+)
+def test_pull_downloads_only_the_literal_file(local_scp, tmp_path, remote, sibling):
+    client, protocol = local_scp
+    for path in (Path(remote), Path(sibling)):
+        path.parent.mkdir(exist_ok=True)
+    Path(remote).write_bytes(b"\xffliteral\x00")
+    Path(sibling).write_bytes(b"sibling")
+    dest = tmp_path / "dest"
+    dest.mkdir()
+
+    client.pull(remote, str(dest))
+    assert {p.name: p.read_bytes() for p in dest.iterdir()} == {Path(remote).name: b"\xffliteral\x00"}
+    assert client.scp_legacy == (protocol == "legacy")
+    # Repeat with the selected protocol and an explicit local filename.
+    client.pull(f"~/{remote}", "-result:bytes")
+    assert Path("-result:bytes").read_bytes() == b"\xffliteral\x00"
+
+
+def test_pull_missing_literal_never_substitutes_a_match(local_scp, tmp_path):
+    client, _ = local_scp
+    Path("run1.txt").write_bytes(b"sibling")
+    dest = tmp_path / "out"
+    dest.write_bytes(b"previous")
+    with pytest.raises(SCPFileError):
+        client.pull("run[1].txt", str(dest))
+    assert dest.read_bytes() == b"previous"
+
+
+def test_legacy_pull_rejects_unrequested_filename(monkeypatch, client, tmp_path):
+    if not shutil.which("scp"):
+        pytest.skip("requires OpenSSH scp")
+    monkeypatch.chdir(tmp_path)
+    Path("run1.txt").write_bytes(b"sibling")
+    transport = tmp_path / "transport"
+    transport.write_text("#!/bin/sh\nexec scp -f run1.txt\n")
+    transport.chmod(0o700)
+    client.scp_legacy = True
+    base = client._scp_base
+    monkeypatch.setattr(client, "_scp_base", lambda: [*base(), "-S", str(transport)])
+
+    dest = tmp_path / "out"
+    with pytest.raises(SCPFileError, match="filename does not match request"):
+        client.pull("run[1].txt", str(dest))
+    assert not dest.exists()
+
+
+def test_pull_does_not_fold_newline_into_a_different_name(monkeypatch, client, tmp_path):
+    _stub_scp(monkeypatch, client, tmp_path)
+    with pytest.raises(SCPFileError, match="newline"):
+        client.pull("one\ntwo", str(tmp_path))

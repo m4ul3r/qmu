@@ -15,6 +15,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -274,6 +275,23 @@ class _SaveStop:
 # ---------------------------------------------------------------------------
 
 
+# The daemon waits on an Event; DaemonQMP.execute gives the reply socket
+# five extra seconds. Keep both representable before a save cuts SSH (#295).
+_MAX_SNAPSHOT_SECONDS = threading.TIMEOUT_MAX - 5.0
+
+
+def _snapshot_seconds(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a number of seconds") from exc
+    if not 0 < seconds <= _MAX_SNAPSHOT_SECONDS:
+        raise argparse.ArgumentTypeError(
+            f"must be positive and finite (maximum {_MAX_SNAPSHOT_SECONDS:.0f} seconds)"
+        )
+    return seconds
+
+
 def _add_snapshot(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser("snapshot", help="VM snapshot management")
     p.set_defaults(group_parser=p)
@@ -284,9 +302,9 @@ def _add_snapshot(sub: argparse._SubParsersAction) -> None:
     s = sp.add_parser("save", help="Save a snapshot")
     s.add_argument("name", help=restorable)
     s.add_argument(
-        "--timeout", type=float, default=None, metavar="SECONDS",
+        "--timeout", type=_snapshot_seconds, default=None, metavar="SECONDS",
         help=(
-            "budget for HMP savevm (default: "
+            "positive finite budget in seconds for HMP savevm (default: "
             f"{SAVEVM_BASE_SECONDS:g} s + {SAVEVM_SECONDS_PER_GIB:g} s per GiB "
             "of guest RAM, e.g. 140 s for 4G). On expiry the result is UNKNOWN: "
             "exit 124, may_have_landed: true, and QEMU is probably still writing"
@@ -302,9 +320,9 @@ def _add_snapshot(sub: argparse._SubParsersAction) -> None:
 
     s = sp.add_parser("list", help="List snapshots")
     s.add_argument(
-        "--timeout", type=float, default=SNAPSHOT_LIST_TIMEOUT, metavar="SECONDS",
+        "--timeout", type=_snapshot_seconds, default=SNAPSHOT_LIST_TIMEOUT, metavar="SECONDS",
         help=(
-            f"how long to wait for QEMU to answer (default {SNAPSHOT_LIST_TIMEOUT:g}); "
+            f"positive finite seconds to wait for QEMU to answer (default {SNAPSHOT_LIST_TIMEOUT:g}); "
             "raise it after a `snapshot save` that expired, QEMU may still be "
             "writing that snapshot"
         ),
@@ -394,7 +412,7 @@ def _snapshot_save_timeout(
     (`may_have_landed: true`) and names the one command that settles it with
     a budget that will outlast the save.
     """
-    follow_up = max(2 * timeout, 300.0)
+    follow_up = min(max(2 * timeout, 300.0), _MAX_SNAPSHOT_SECONDS)
     selector = vm_selector(inst.vm_id)
     error = (
         f"snapshot save '{args.name}' on VM '{inst.vm_id}' did not finish within "
@@ -402,10 +420,10 @@ def _snapshot_save_timeout(
         "unknown and every QMP command queues behind it until it completes"
     )
     hint = (
-        f"qmu snapshot list {selector} --timeout {follow_up:g} waits for "
+        f"qmu snapshot list {selector} --timeout {follow_up:.15g} waits for "
         f"QEMU to answer and shows whether '{args.name}' landed. Do not retry the "
         f"save until it does; next time pass qmu snapshot save {selector} "
-        f"--timeout {follow_up:g} -- {shlex.quote(args.name)}"
+        f"--timeout {follow_up:.15g} -- {shlex.quote(args.name)}"
     )
     data = {
         "ok": False,

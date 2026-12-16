@@ -68,6 +68,7 @@ import argparse
 import contextlib
 import json
 import shlex
+import threading
 
 from qmu.qmp import QMPTimeoutError
 from qmu.snapshot import SnapshotResult
@@ -135,9 +136,35 @@ def test_snapshot_save_success_emits_no_hint(monkeypatch, capsys):
     assert "snapshot save failed" not in captured.err
 
 
-@pytest.mark.parametrize("vm_id, tag", [("daily check", "clean"), ("-Sam's check", "-it's-ready")])
-def test_snapshot_save_timeout_quotes_both_followups(monkeypatch, capsys, vm_id, tag):
+@pytest.mark.parametrize("action", ["save", "list"])
+@pytest.mark.parametrize("value", [
+    "-1", "0", "nan", "inf", "-inf", "1e-999", "1e999", "1e100", str(threading.TIMEOUT_MAX),
+])
+def test_invalid_snapshot_timeout_rejected_before_vm_access(monkeypatch, capsys, action, value):
+    def unexpected_vm_access(vm):
+        pytest.fail("invalid timeout reached VM selection before SSH teardown or QMP")
+
+    monkeypatch.setattr(qmp_cmds, "choose_instance", unexpected_vm_access)
+    argv = ["--format", "json", "snapshot", action, "--vm", "dev", f"--timeout={value}"]
+    if action == "save":
+        argv += ["--", "clean"]
+    with pytest.raises(SystemExit) as error:
+        cli.main(argv)
+    assert error.value.code == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False and payload["error_type"] == "UsageError"
+    assert "--timeout" in payload["error"]
+    assert "may_have_landed" not in payload
+
+
+@pytest.mark.parametrize("vm_id, tag, budget", [
+    ("daily check", "clean", 180),
+    ("-Sam's check", "-it's-ready", 0.125),
+    ("dev", "large", threading.TIMEOUT_MAX * 0.75),
+])
+def test_snapshot_save_timeout_quotes_both_followups(monkeypatch, capsys, vm_id, tag, budget):
     def timeout(qmp, name, **kw):
+        assert kw["timeout"] == budget
         raise QMPTimeoutError("savevm", kw["timeout"])
 
     monkeypatch.setattr(_FakeInst, "vm_id", vm_id)
@@ -145,10 +172,11 @@ def test_snapshot_save_timeout_quotes_both_followups(monkeypatch, capsys, vm_id,
     monkeypatch.setattr(qmp_cmds, "_qmp_ctx", lambda inst: contextlib.nullcontext(None))
     monkeypatch.setattr(qmp_cmds, "save_snapshot", timeout)
     assert cli.main([
-        "--format", "json", "snapshot", "save", f"--vm={vm_id}", "--timeout", "180", "--", tag,
+        "--format", "json", "snapshot", "save", f"--vm={vm_id}", "--timeout", str(budget), "--", tag,
     ]) == 124
     payload = json.loads(capsys.readouterr().out)
     assert payload["vm_id"] == vm_id and payload["may_have_landed"] is True
+    assert payload["timeout"] == budget
     hint = payload["hint"]
     parser = cli.build_parser()
     for action, command in (
@@ -158,7 +186,8 @@ def test_snapshot_save_timeout_quotes_both_followups(monkeypatch, capsys, vm_id,
         argv = shlex.split(command)
         assert argv[:3] == ["qmu", "snapshot", action]
         args = parser.parse_args(argv[1:])
-        assert args.vm == vm_id and args.timeout == 360
+        assert args.vm == vm_id
+        assert args.timeout == min(max(2 * budget, 300), threading.TIMEOUT_MAX - 5)
         if action == "save":
             assert args.name == tag
 

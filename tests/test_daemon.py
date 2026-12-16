@@ -644,7 +644,7 @@ def _killable(monkeypatch, vm, alive):
         return False
 
     monkeypatch.setattr(_cliutil, "_wait_pid_exit", pid_exits)
-    monkeypatch.setattr(_cliutil, "is_pid_alive", pid_alive)
+    monkeypatch.setattr(_cliutil, "instance_alive", pid_alive)
 
 
 class _Waiter(threading.Thread):

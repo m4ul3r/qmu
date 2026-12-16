@@ -194,6 +194,13 @@ non-zero, leaves no VM (`vm_state: "reaped"`). Check `exit_code` and `stderr`;
 use `--keep` on a future run for live inspection. With `--keep`, check
 `vm_state` before using `exec`: `"running"` means QEMU is still up, while
 `"exited on its own"` leaves only offline diagnostics such as `qmu log --vm X`.
+`--keep` still leaves the guest alone if output delivery fails (exit 4).
+Check the guest before retrying: the command may already have completed.
+
+If the record was removed or the name reused before cleanup, `run` reports
+`vm_state: "no longer owned"`, `state_preserved: false` and `serial_log: null`.
+Use this run's captured output. A subsequent `log`, `kill` or `prune` by name
+could target a different VM.
 
 Without `--keep`, anything left to inspect — a
 crash, a *survived* report (`crash_detected: true`, `crash`, exit unchanged),
@@ -256,7 +263,18 @@ qmu push --vm X exploit.c /tmp/exploit.c   # destination file name
 qmu push --vm X exploit.c /tmp/            # trailing / = into that directory
 qmu pull --vm X /root/output.txt           # → CWD
 qmu pull --vm X /root/output.txt ./results/
+qmu pull --vm X '/tmp/run[1].bin' ./results/ --format json --out receipt.json
 ```
+
+`pull` takes **one literal guest file**, not a glob. Quote the name once for
+the host shell; `*`, `?`, brackets, braces and backslashes are filename
+characters on both SFTP and legacy scp. `~/` still means the guest login
+directory. Rename or archive paths containing newlines before pulling them.
+Omit the local path for the current directory, give an existing directory
+to keep the guest basename, or give a file path to rename the download.
+`--out` saves the **receipt**, not guest bytes. If it names the download
+(including via a symlink or hard link), `pull` refuses before transferring
+or writing the receipt (exit 1, `SCPFileError`).
 
 `push` transfers ONE regular file (archive directories first). A caller error
 — missing local file, a directory, missing remote directory, permission

@@ -100,6 +100,8 @@ def test_schema_maps_flags_choices_and_repeatables():
     assert "required" not in by_name["qmu_launch"].input_schema
     save = by_name["qmu_snapshot_save"].input_schema
     assert save["required"] == ["name"] and save["properties"]["name"]["type"] == "string"
+    assert save["properties"]["timeout"]["type"] == "number"
+    assert by_name["qmu_snapshot_list"].input_schema["properties"]["timeout"]["type"] == "number"
 
 
 def test_descriptions_are_whole_sentences_and_name_their_flag():

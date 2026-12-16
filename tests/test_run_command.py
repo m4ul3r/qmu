@@ -23,6 +23,7 @@ import json
 import os
 import shlex
 import sys
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,7 +31,7 @@ import pytest
 
 from qmu import cli, vm
 from qmu.commands import guest, lifecycle, run
-from qmu.instance import QMUError, VMInstance, save_instance
+from qmu.instance import QMUError, VMInstance, load_instance, remove_instance, save_instance
 from qmu.ssh import PROBE_AUTH_FAILED, GuestText, SSHAborted, SSHAuthError, SSHError
 
 # Captured before any test stubs it: the fixture replaces this seam with a
@@ -134,6 +135,7 @@ def harness(monkeypatch, tmp_path):
                 kwargs["notes"].append(startup_note)
             state["launched"] = True
             state["launch_kwargs"] = kwargs
+            save_instance(inst)
             return inst
 
         monkeypatch.setattr(run, "launch_vm", _launch)
@@ -524,6 +526,90 @@ def test_keep_leaves_the_vm_running(harness, capsys):
     captured = capsys.readouterr()
     assert captured.out == "ok\n"
     assert "run-vm" in captured.err and "running" in captured.err
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+@pytest.mark.parametrize("outcome", ["success", "timeout", "exception"])
+def test_delayed_run_never_reaps_or_advertises_a_successor(
+    harness, monkeypatch, capsys, replacement, outcome
+):
+    install, state = harness
+    ssh = install()
+    original = state["inst"]
+    # Same pid, paths and port: neither a PID check nor a path check is enough.
+    successor = replace(original, started_at="later") if replacement else None
+
+    def finish(*args, **kwargs):
+        remove_instance(original.vm_id)
+        if successor:
+            save_instance(successor)
+        if outcome == "exception":
+            raise RuntimeError("lost output")
+        if outcome == "timeout":
+            raise SSHError("timeout", stdout="partial", stderr="")
+        return 0, "original output", ""
+
+    monkeypatch.setattr(ssh, "run", finish)
+    rc = cli.main(_argv("--format", "json", "id"))
+    result = json.loads(capsys.readouterr().out)
+    assert rc == {"success": 0, "timeout": 124, "exception": 4}[outcome]
+    assert state["kills"] == [] and ssh.master_closes == 0
+    assert load_instance(original.vm_id) == successor
+    if outcome != "exception":
+        assert result["stdout"] == ("partial" if outcome == "timeout" else "original output")
+        assert not result["state_preserved"] and result["serial_log"] is None
+        assert "no longer owned" in result["warnings"][-1]
+        assert "--vm" not in result.get("hint", "")
+
+
+def test_run_excludes_name_handoff_during_teardown(harness, monkeypatch):
+    install, state = harness
+    ssh = install()
+
+    def close():
+        with pytest.raises(QMUError, match="in progress"):
+            with vm._reserve_launch_name("run-vm", may_replace=True):
+                pytest.fail("another launch acquired the name during teardown")
+
+    monkeypatch.setattr(ssh, "close_control_master", close)
+    assert cli.main(_argv("id")) == 0
+    assert state["kills"] == [True]
+    with vm._reserve_launch_name("run-vm", may_replace=True):
+        assert load_instance("run-vm") == state["inst"]
+
+
+@pytest.mark.skipif(not Path("/dev/full").exists(), reason="requires /dev/full")
+@pytest.mark.parametrize("keep", [False, True])
+def test_failed_stream_write_finishes_the_command_and_honors_keep(
+    harness, monkeypatch, capsys, keep
+):
+    install, state = harness
+    ssh = install()
+
+    def stream(command, *, on_chunk, **kwargs):
+        on_chunk("stdout", b"first")
+        on_chunk("stderr", b"still running\n")
+        on_chunk("stdout", b"second")
+        return 0, "firstsecond", "still running\n"
+
+    monkeypatch.setattr(ssh, "run", stream)
+    flags = ["--keep"] if keep else []
+    assert cli.main(_argv(*flags, "--out", "/dev/full", "id")) == 4
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "still running" in captured.err and captured.err.count("/dev/full") == 1
+    assert "Traceback" not in captured.err
+    assert state["kills"] == ([] if keep else [False])
+    assert ssh.master_closes == (0 if keep else 1)
+    assert ("VM 'run-vm' running." in captured.err) == keep
+
+
+def test_unopenable_output_does_not_kill_kept_guest(harness, capsys, tmp_path):
+    install, state = harness
+    ssh = install()
+    assert cli.main(_argv("--keep", "--out", str(tmp_path), "id")) == 4
+    assert not ssh.runs and not state["kills"]
+    assert str(tmp_path) in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("body", [b"x", b"\x00\xff" * 32_768], ids=["one-byte", "large-binary"])
