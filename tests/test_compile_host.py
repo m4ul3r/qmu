@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 
 import pytest
@@ -442,22 +443,56 @@ def test_leftover_args_before_python_312_are_absorbed_or_refused():
         cli._absorb_trailing_positionals(parser, argparse.Namespace(), ["x"])
 
 
-def test_program_arguments_without_run_are_refused_before_compiling(wired, source, capsys):
+@pytest.mark.parametrize("host", [False, True])
+@pytest.mark.parametrize("cflags", ["-O2", "-static -O2", "-DMSG='hello world'"])
+def test_program_arguments_without_run_are_refused_before_compiling(wired, source, capsys, host, cflags):
     install, _state = wired
     ssh = install()
 
+    program_args = ["hello", "-x", "two words", "Jo's file"]
     rc = cli.main([
-        "--format", "json", "compile", "--vm", "hostcc-vm", "--host",
-        "--cflags", "-static -O2", "--timeout", "120", str(source), "--", "x",
+        "--format", "json", "compile", str(source), "--vm", "hostcc-vm",
+        *(["--host"] if host else []), f"--cflags={cflags}", "--cc=gcc",
+        "--timeout", "120", "--user", "nobody", "--", *program_args,
     ])
 
     assert rc == 1
     assert ssh.runs == [] and ssh.pushes == []
-    # The corrected command is the caller's own, with --run added.
-    assert json.loads(capsys.readouterr().out)["hint"] == (
-        f"qmu compile {source} --vm hostcc-vm --host --cflags '-static -O2' "
-        "--timeout 120 --run -- x"
-    )
+    command, *argv = shlex.split(json.loads(capsys.readouterr().out)["hint"])
+    assert command == "qmu"
+    retry = cli.build_parser().parse_args(argv)
+    assert retry.subcommand == "compile" and retry.run
+    assert retry.source == str(source) and retry.program_args == program_args
+    assert retry.vm == "hostcc-vm" and retry.host_build is host
+    assert retry.cflags == cflags and retry.cc == "gcc"
+    assert retry.timeout == 120 and retry.user == "nobody"
+
+
+def test_compile_retry_preserves_option_like_values_and_source(capsys):
+    assert cli.main([
+        "--format", "json", "compile", "--vm=-vm", "--cc=-cc", "--user=-user",
+        "--", "-demo.c", "--help",
+    ]) == 1
+    retry = cli.build_parser().parse_args(shlex.split(json.loads(capsys.readouterr().out)["hint"])[1:])
+    assert (retry.vm, retry.cc, retry.user) == ("-vm", "-cc", "-user")
+    assert retry.run and retry.source == "-demo.c" and retry.program_args == ["--help"]
+
+
+@pytest.mark.parametrize("host", [False, True])
+def test_missing_source_points_to_the_exact_local_file(wired, host, capsys, tmp_path, monkeypatch):
+    install, _ = wired
+    ssh = install()
+    monkeypatch.chdir(tmp_path)
+    missing = "-Jo's missing file.c"
+    rc = cli.main([
+        "--format", "json", "compile", "--vm", "hostcc-vm",
+        *(["--host"] if host else []), "--", missing,
+    ])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 1 and payload["error_type"] == "QMUError"
+    assert payload["vm_id"] == "hostcc-vm" and missing in payload["error"]
+    assert shlex.split(payload["hint"].split(": ", 1)[1]) == ["ls", "-l", "--", missing]
+    assert not ssh.pushes and not ssh.runs
 
 
 def test_run_text_mode_stdout_is_the_program_output_only(wired, source, capsys):
@@ -613,5 +648,4 @@ def test_compile_cmd_is_rendered_as_a_reusable_command(wired, source, capsys):
     payload = json.loads(capsys.readouterr().out)
     assert "'-DMSG=hello world'" in payload["compile_cmd"]
     # Round-trips: splitting the rendered command recovers the exact argv.
-    import shlex
     assert "-DMSG=hello world" in shlex.split(payload["compile_cmd"])

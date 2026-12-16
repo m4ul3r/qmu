@@ -1716,20 +1716,22 @@ def _handle_compile(args: argparse.Namespace) -> Result:
     if getattr(args, "program_args", None) and not args.run:
         # The corrected command is the caller's own, plus --run: dropping
         # --host/--cflags/--cc/--timeout/--user would rebuild something else.
-        retry = ["qmu", "compile", args.source]
-        if args.vm:
-            retry += [f"--vm={args.vm}"] if args.vm.startswith("-") else ["--vm", args.vm]
+        # Keep option values attached and all positionals after --. Shell
+        # quoting alone doesn't stop argparse treating e.g. -O2 as a flag.
+        retry = ["qmu", "compile"]
+        if args.vm is not None:
+            retry.append(f"--vm={args.vm}")
         if args.host_build:
             retry.append("--host")
         if args.cc is not None:
-            retry += ["--cc", args.cc]
+            retry.append(f"--cc={args.cc}")
         if args.cflags != _COMPILE_DEFAULT_CFLAGS:
-            retry += ["--cflags", args.cflags]
+            retry.append(f"--cflags={args.cflags}")
         if args.timeout != _COMPILE_DEFAULT_TIMEOUT:
-            retry += ["--timeout", f"{args.timeout:g}"]
-        if args.user:
-            retry += ["--user", args.user]
-        retry += ["--run", "--", *args.program_args]
+            retry.append(f"--timeout={args.timeout}")
+        if args.user is not None:
+            retry.append(f"--user={args.user}")
+        retry += ["--run", "--", args.source, *args.program_args]
         raise QMUError(
             "compile got program arguments without --run: "
             + shlex.join(args.program_args),
@@ -1746,12 +1748,16 @@ def _handle_compile(args: argparse.Namespace) -> Result:
     _require_ssh(inst)
     if (refused := _preflight_ssh_guest(inst, stem="compile")) is not None:
         return refused
-    ssh = _make_ssh(inst)
     source = Path(args.source)
 
     if not source.exists():
-        raise QMUError(f"Source file not found: {source}", vm_id=inst.vm_id)
+        raise QMUError(
+            f"Source file not found: {source}",
+            hint=f"Check the local path: ls -l -- {shlex.quote(args.source)}",
+            vm_id=inst.vm_id,
+        )
 
+    ssh = _make_ssh(inst)
     name = source.stem
     # The SSH user's home (/root) is unreadable to another account, so a
     # binary that runs as --user is built into /tmp (#150).

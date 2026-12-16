@@ -9,7 +9,8 @@ All commands take `--format text|json|ndjson`, accepted before or after the
 subcommand (`qmu --format json status --vm X` ≡ `qmu status --vm X --format
 json`). `--vm` and `--out` are accepted in both positions too. `qmu --version`
 (and `qmu version`) prints `qmu <ver>`; under `--format json` given before it,
-`{"ok": true, "version": "…"}`.
+`{"ok": true, "version": "…"}`. Put `--out PATH` before `--version` to
+write that result to a file and print the same pointer as `qmu version`.
 
 Once a single VM is resolved its `vm_id` stays in structured results, including
 snapshot successes, raw `qmp`/`monitor` replies, and SSH preflight refusals.

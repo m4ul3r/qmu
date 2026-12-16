@@ -320,7 +320,7 @@ def call_cli(argv: list[str], progress: ProgressFn | None = None) -> dict[str, A
     out.capture(buf)
     try:
         try:
-            # Version and usage errors render before run_parsed (#255).
+            # Usage errors and --version can exit inside the parser (#255).
             fmt = MANAGED_VALUES["format"]
             args = cli._parse(["--format", fmt, *argv], managed_format=fmt)
             if args is None:

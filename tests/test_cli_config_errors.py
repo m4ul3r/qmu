@@ -897,9 +897,31 @@ def test_explicit_config_refusal_points_at_the_flag_not_at_cwd(
 
     assert rc == 1
     assert str(source) in err
-    assert "before every non-exempt subcommand" in err
+    assert "cleanup is blocked" not in err
+    assert "before every non-exempt subcommand" not in err
     assert "drop `--config`" in err
     assert "outside the project" not in err
+
+
+@pytest.mark.parametrize("fmt", ["json", "ndjson"])
+def test_bad_alternate_config_does_not_block_project_cleanup(config_cli_env, capsys, fmt):
+    config_cli_env["project"].write_text('[machine]\ncpus = 2\n')
+    source, opts = _install_source(
+        config_cli_env, "explicit", '[machine]\nnet_backend = "unknown-backend"\n'
+    )
+    log = instances_dir() / "alternate.serial.log"
+    log.parent.mkdir(exist_ok=True)
+    log.write_text("console output\n")
+    status = ["--format", fmt, "status", "--vm", "alternate"]
+    assert cli.main([*status, *opts]) == 1
+    error = json.loads(capsys.readouterr().out)
+    assert error["error_type"] == "ConfigError" and error["source"] == str(source)
+    assert error["key"] == "machine.net_backend"
+    assert "drop `--config`" in error["error"] and "cleanup is blocked" not in error["error"]
+    assert cli.main(status) == 0
+    assert json.loads(capsys.readouterr().out)["logs_retained"]
+    assert cli.main(["prune", "--vm", "alternate"]) == 0
+    assert not log.exists() and source.exists()
 
 
 def test_missing_explicit_config_path_also_carries_the_guidance(
@@ -913,6 +935,7 @@ def test_missing_explicit_config_path_also_carries_the_guidance(
     assert rc == 1
     assert f"Invalid config {missing.resolve()}: file not found" in err
     assert "drop `--config`" in err
+    assert "cleanup is blocked" not in err
 
 
 def test_recovery_guidance_survives_json_as_one_record(config_cli_env, capsys):

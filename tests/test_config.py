@@ -679,7 +679,8 @@ def test_validation_collects_every_problem_in_one_pass(isolate_config):
         f"Invalid config {path.resolve()}: key 'machine.memroy': unknown key; "
         "did you mean 'memory'?"
     )
-    assert lines[3].startswith("This file is validated before every")
+    assert "drop `--config`" in lines[3]
+    assert "cleanup is blocked" not in lines[3]
     assert len(lines) == 4
 
 

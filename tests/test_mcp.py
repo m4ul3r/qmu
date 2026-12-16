@@ -304,18 +304,24 @@ def test_unknown_tool_is_a_usage_error_result():
     assert env["error_type"] == "UsageError" and env["qmu_exit"] == 2
 
 
-def test_version_via_argv_matches_the_tool():
+def test_version_via_argv_matches_the_tool(tmp_path):
     """#255: --version exits in argparse, but still uses the managed format."""
     expected = _call("qmu_version").structured_content
+    dest = tmp_path / "managed output"
     for argv in (
         ["version"],
         ["--version"],
         ["--format", "text", "--version"],
         ["--format=text", "--version"],
         ["--for=text", "--version"],
+        ["--out", str(dest), "--version"],
+        [f"--out={dest}", "--format", "text", "--version"],
+        ["--ou", str(dest), "--fo=ndjson", "--version"],
+        [f"--ou={dest}", "--version"],
         ["--format=text", "version"],
     ):
         assert _call("qmu_argv", {"argv": argv}).structured_content == expected, argv
+    assert not dest.exists()
 
 
 def _retain_logs(*vm_ids):

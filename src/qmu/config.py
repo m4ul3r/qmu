@@ -793,21 +793,9 @@ def _apply_config_file(
     _apply_toml(cfg, raw, f"{source_kind}: {source}", base_dir=source.parent)
 
 
-# Recovery guidance for the FATAL layer. The project/explicit config is
-# validated at the cli.main dispatch choke point before every non-exempt
-# subcommand, so one unknown key in a qmu.toml refuses `kill`, `prune` and
-# `wait` as well — and the bare "Invalid config <path>: ..." line says nothing
-# about that, nor about the way out. Measured next move for an agent holding a
-# VM it cannot reap: `qmu kill --vm X --config good.toml`, which is exit 2
-# `unrecognized arguments` (only status/list/log/crash register --config, and
-# _add_common_opts cannot carry it without colliding with _add_launch_opts).
-# So the guidance never prescribes --config: it names the escape hatch that
-# works on every verb, grounded in find_project_config walking up from CWD only.
-#
-# It rides on the ConfigError itself, not on the gate in cli.main, because
-# `config show` and `doctor` reach the same fault through their own
-# resolve_config call — and the #37 contract is that every surface reports a
-# broken project config with one byte-identical message.
+# Keep recovery on ConfigError so the dispatch gate, `config show` and
+# `doctor` give the same answer. Only the auto-discovered project file
+# applies to cleanup commands; they do not accept --config.
 _PROJECT_CONFIG_RECOVERY = (
     "This file is validated before every non-exempt subcommand — `kill`, "
     "`prune` and `wait` included — so VM cleanup is blocked until it parses. "
@@ -815,8 +803,7 @@ _PROJECT_CONFIG_RECOVERY = (
     "search only walks up from the current directory."
 )
 _EXPLICIT_CONFIG_RECOVERY = (
-    "This file is validated before every non-exempt subcommand — `kill`, "
-    "`prune` and `wait` included — so VM cleanup is blocked until it parses. "
+    "This `--config` override applies only to this invocation. "
     "Fix it, or drop `--config` to fall back to the project and global layers."
 )
 

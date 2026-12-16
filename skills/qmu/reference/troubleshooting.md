@@ -109,16 +109,14 @@ problems of a file are reported in one run**: text prints one `Invalid config
 adds `source`, `key`, `hint` (first problem) and `errors: [{source, key,
 message, hint}]`.
 
-Every subcommand validates the project/explicit layer before it runs —
-including `kill`, `prune`, `crash`, `log` and `wait`, which answer from
-instance records. Only `config`, `doctor`, `cache`, `rootfs`, `skill` and
-`version` are exempt (`config` and `doctor` report the same fault themselves;
-the rest never read `qmu.toml`). So a broken `qmu.toml` blocks VM cleanup too:
-fix the file, or run the command from a directory outside the project — the
-project search walks up from CWD only. Do **not** reach for `--config` as the
-way out: only `launch`, `run`, `status`/`show`, `list`, `log`, `crash`,
-`doctor` and `config show` register that flag, so `qmu kill --vm X --config
-good.toml` is an argparse error (exit 2), not a recovery.
+A broken auto-discovered `qmu.toml` also blocks `kill`, `prune` and `wait`.
+Fix it or run cleanup from outside the project: qmu searches upward from
+the current directory. Cleanup commands do not accept `--config`.
+
+An alternate `--config PATH` replaces the project layer only for the command
+that names it. Fix the alternate file or drop `--config` to use the normal
+project and global layers. If the project config is valid, you can still
+inspect and clean up VMs without the override.
 
 Relative paths in a config file (`kernel`, `rootfs`, `initrd`, `ssh.key`)
 resolve relative to **that config file's directory**, like every other
