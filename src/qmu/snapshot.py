@@ -32,9 +32,9 @@ class SnapshotResult:
     message: str
     resumed: bool = False
     guest_paused: bool = False
-    # Why a FAILED operation failed, for the CLI's `hint`: `missing` (no such
-    # tag), `bad_name` (HMP parse error), `drive` (a writable drive whose
-    # format cannot hold internal snapshots), `hmp` (any other QEMU refusal).
+    # Why an operation failed, for the CLI's hint: missing, bad_name,
+    # numeric_name, usage, drive, hmp or unverified (save returned without
+    # an error, but the resulting checkpoint could not be confirmed).
     reason: str | None = None
     # How far a FAILED load got: `none` (QEMU refused before touching the
     # machine), `partial` (QEMU's error text shows restoration had started),
@@ -165,28 +165,55 @@ def savevm_timeout(memory: str | None) -> float:
     return SAVEVM_BASE_SECONDS + SAVEVM_SECONDS_PER_GIB * gib
 
 
+def snapshot_name_error(name: str, operation: str) -> SnapshotResult | None:
+    """Require a literal tag that survives HMP and QEMU's name buffer.
+
+    HMP strips double quotes and splits on whitespace. QEMUSnapshotInfo.name
+    holds 256 bytes including the terminator. A post-save comparison is too
+    late: savevm replaces an existing tag before writing the new image.
+
+    qcow2 resolves loadvm by disk ID first, even when a different snapshot
+    has that exact tag. IDs are decimal, per disk, and `info snapshots` can
+    hide them as `--`. Don't create or load such tags. delvm looks up the
+    exact name, so old numeric checkpoints can still be removed.
+    """
+    reason = "bad_name"
+    if not name or not name.isprintable() or " " in name or '"' in name:
+        message = "Snapshot names must be one printable token without double quotes"
+    elif (len(name) if name.isascii() else len(name.encode("utf-8"))) > 255:
+        message = "Snapshot names cannot exceed 255 UTF-8 bytes"
+    elif operation != "delete" and name.isascii() and name.isdecimal():
+        reason = "numeric_name"
+        message = f"Numeric snapshot name '{name}' can select a different checkpoint by disk ID"
+    else:
+        return None
+    return SnapshotResult(
+        False, message, reason=reason, restore_state="none" if operation == "load" else None,
+    )
+
+
 def save_snapshot(qmp: QMPClient, name: str, timeout: float = SAVEVM_BASE_SECONDS) -> SnapshotResult:
     """Save a VM snapshot and confirm it is listed afterwards.
 
-    HMP parse errors (`savevm: extraneous characters at the end of line` for
-    a name with whitespace) come back as result text with no snapshot written,
-    so the result is cross-checked against `info snapshots` rather than
-    trusting a reply that merely arrived.
+    HMP returns errors as text. A reply without one is not enough to prove
+    success, and a missing row after savevm does not prove no write occurred.
 
     `timeout` bounds the `savevm` itself (see `savevm_timeout`); when it
     expires `QMPTimeoutError` propagates with the socket closed, and QEMU is
     most likely still writing the snapshot — the caller reports that as an
     unknown result, not as a failure.
     """
+    refusal = snapshot_name_error(name, "save")
+    if refusal is not None:
+        return refusal
     result = qmp.execute_hmp(f"savevm {name}", timeout=timeout).strip()
     if hmp_failed(result):
         return SnapshotResult(False, result, reason=_classify_hmp_failure(result))
     if name not in snapshot_tags(qmp):
-        return SnapshotResult(
-            False,
-            result or f"Snapshot '{name}' is not listed by 'info snapshots' after savevm",
-            reason=_classify_hmp_failure(result) if result else "hmp",
-        )
+        message = f"Snapshot '{name}' is not listed by 'info snapshots' after savevm"
+        if result:
+            message += f": {result}"
+        return SnapshotResult(False, message, reason="unverified")
     return SnapshotResult(True, result or f"Snapshot '{name}' saved.")
 
 
@@ -271,6 +298,9 @@ def load_snapshot(
     side effects of a load (closing the SSH ControlMaster) belong to a load
     that is attempted, never to a refused name.
     """
+    refusal = snapshot_name_error(name, "load")
+    if refusal is not None:
+        return refusal
     if name not in snapshot_tags(qmp):
         return SnapshotResult(
             False,
@@ -350,6 +380,9 @@ def settle_loadvm(
 def delete_snapshot(qmp: QMPClient, name: str, timeout: float = 30.0) -> SnapshotResult:
     """Delete a VM snapshot. HMP `delvm` is silent for a missing tag, so the
     tag is checked against `info snapshots` first."""
+    refusal = snapshot_name_error(name, "delete")
+    if refusal is not None:
+        return refusal
     if name not in snapshot_tags(qmp):
         return SnapshotResult(False, f"Snapshot '{name}' does not exist", reason="missing")
     result = qmp.execute_hmp(f"delvm {name}", timeout=timeout).strip()

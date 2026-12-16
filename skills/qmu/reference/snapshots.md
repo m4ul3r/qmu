@@ -31,6 +31,20 @@ an integer byte count. Fractional sizes remain visible to `list` and usable
 by `save`/`delete`. Each checkpoint stores that image in the overlay under
 `/var/tmp` — the cost of a `save` on a shared host.
 
+## Choosing a tag
+
+Use one printable token of at most 255 UTF-8 bytes, without whitespace or
+literal double quotes. Shell quotes around a tag are fine; don't include
+them in the argument itself. For a leading dash, put options first:
+`qmu snapshot save --vm X -- -baseline`.
+
+Use `step-1`, not `1`. QEMU can restore by disk ID **before** checking
+the tag, and `info snapshots` may hide those IDs as `--`. `snapshot save`
+and `load` refuse all-ASCII-digit names, including existing tags on load.
+`list` still shows them and `delete` uses the exact tag. Invalid names
+return `SnapshotError` (1) without cutting SSH, stopping the guest or
+modifying checkpoints. Raw monitor commands still use QEMU's own syntax.
+
 ## `snapshot save --timeout` and the unknown result
 
 HMP `savevm` writes every non-zero guest page synchronously on QEMU's main
@@ -54,8 +68,10 @@ instead of dying at the 30 s `list` default while QEMU is still writing.
 Text mode says the same on stderr (`[qmu] Error: snapshot save 'X' … did not
 finish within Ns …`, `may_have_landed: true`, the hint). Do not retry the
 save until the list answers; pass the longer `--timeout` next time. A proven
-HMP failure (exit 1) carries `may_have_landed: false` — `save` cross-checks
-`info snapshots` before it reports either way.
+HMP refusal (exit 1) carries `may_have_landed: false`. If QEMU answered
+`savevm` without an error but `info snapshots` did not confirm the tag,
+the save is **unverified** (exit 1, `may_have_landed: true`). Inspect
+`qmu monitor 'info snapshots' --vm X` before retrying.
 
 The qmu-side mechanics that make the follow-up safe: a client whose command
 timed out closes its socket at once (the late reply would otherwise be read

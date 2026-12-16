@@ -24,8 +24,9 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -39,6 +40,7 @@ from ..instance import (
     HELD_MALFORMED_METADATA,
     HELD_QMP_BUSY,
     QMUError,
+    VMInstance,
     VM_HELD_BACK,
     VM_ORPHANED,
     VM_RUNNING,
@@ -48,6 +50,7 @@ from ..instance import (
     find_orphan_qemus,
     held_back_vms,
     instance_alive,
+    instance_artifacts_lock,
     is_pid_alive,
     list_instances,
     list_prunable_instance_ids,
@@ -145,7 +148,7 @@ def _note(prep: _BootPrep | None, message: str) -> None:
 
 
 def _replace_existing_named_vm(name: str | None, no_replace: bool) -> Any:
-    """Clear the way for a named launch: kill a live namesake, reap a stale one.
+    """Handle a live namesake; launch_vm retires stale state at path handoff.
 
     Shared with ``qmu run`` (``commands.run``) so both boot paths treat a
     same-named VM identically; a second copy would let one of them orphan a QEMU
@@ -179,9 +182,6 @@ def _replace_existing_named_vm(name: str | None, no_replace: bool) -> Any:
         _release_from_daemon(existing)
         _kill_vm(existing)
         return existing
-    elif existing is not None:
-        # Stale metadata from dead process — just clean up
-        remove_instance(existing.vm_id)
     return None
 
 
@@ -392,7 +392,9 @@ def _profile_params(inst: Any) -> set[str]:
     return {token for token in profile_cmdline.split()}
 
 
-def _warn_unknown_kernel_params(inst: Any) -> dict[str, list[str]]:
+def _warn_unknown_kernel_params(
+    inst: Any, *, tail: SerialTail | None = None
+) -> dict[str, list[str]]:
     """Report boot params the kernel did not claim, ranked by who supplied them.
 
     Params that came from qmu's own profile are never printed. They are not
@@ -403,7 +405,7 @@ def _warn_unknown_kernel_params(inst: Any) -> dict[str, list[str]]:
     returned `profile` bucket so the JSON envelope keeps the split.
     """
     unknown = extract_unknown_params(
-        inst.serial_log,
+        tail if tail is not None else inst.serial_log,
         start_offset=inst.guest_epoch_serial_offset or 0,
         arch=getattr(inst, "arch", None),
     )
@@ -2301,6 +2303,27 @@ def _add_wait(sub: argparse._SubParsersAction) -> None:
 _PATTERN_POLL_INTERVAL = 0.25
 
 
+@contextmanager
+def _wait_record(inst: VMInstance) -> Iterator[VMInstance | None]:
+    """Only mutate the launch this wait selected, through the last unlink.
+
+    The process may have exited and the name been reused even between a
+    console scan and its epoch write. Never republish a vanished record or
+    overwrite a successor's. A reboot changes the epoch, not the launch;
+    started_at distinguishes recycled pids even on hosts without /proc.
+    """
+    with instance_artifacts_lock():
+        current = load_instance(inst.vm_id)
+        if (
+            current is not None and current.vm_id == inst.vm_id
+            and current.pid == inst.pid and current.pid_start == inst.pid_start
+            and current.started_at == inst.started_at and current.harness == inst.harness
+        ):
+            yield current
+        else:
+            yield None
+
+
 def _handle_wait(args: argparse.Namespace) -> Result:
     if getattr(args, "pattern", None) is not None:
         return _wait_for_pattern(args)
@@ -2314,7 +2337,11 @@ def _handle_wait(args: argparse.Namespace) -> Result:
             return _wait_already_stopped(args, info["instance"])
         if info["state"] == VM_ORPHANED:
             _require_running(args.vm, "wait")
-    inst = debug_mod.check_unwarned_reboot(choose_instance(args.vm))
+    inst = choose_instance(args.vm)
+    if inst.gdb_port is not None:
+        with _wait_record(inst) as current:
+            if current is not None:
+                inst = debug_mod.check_unwarned_reboot(current)
     start = time.monotonic()
     deadline: float | None = (
         start + args.timeout if args.timeout is not None else None
@@ -2357,7 +2384,7 @@ def _wait_standalone(
     probe: _QMPProbe | None = None
     qemu_status = "unknown"
     last_status: str | None = None
-    boot_offset = current_boot_offset(inst.serial_log, inst.guest_epoch_serial_offset)
+    boot_offset = current_boot_offset(tail, inst.guest_epoch_serial_offset)
     # Line-aligned high-water mark of the console bytes already examined.
     # Rescanning from `boot_offset` every tick made a 20 s wait on a chatty
     # guest burn half a core (r2-shared: 10 s user CPU); each tick now reads
@@ -2378,18 +2405,19 @@ def _wait_standalone(
         """
         nonlocal scanned, boot_offset, last_event, event_data, inst
         scanned, banner, panicked = scan_console_growth(
-            inst.serial_log, scanned=scanned, boot_offset=boot_offset
+            tail, scanned=scanned, boot_offset=boot_offset
         )
         if banner != boot_offset:
             source = "boot-banner" if banner > boot_offset else "log-replaced"
             boot_offset = banner
             last_event = "RESET"
             event_data = {"source": source, "offset": banner}
-            inst = save_guest_epoch_serial_offset(inst, banner)
-            if inst.gdb_port is not None:
-                # This wait is what tells the debugger (#184): the next
-                # command must not announce the same reboot again.
-                inst = debug_mod.mark_debugger_epoch(inst, banner, banners=1)
+            with _wait_record(inst) as current:
+                if current is not None:
+                    inst = save_guest_epoch_serial_offset(current, banner)
+                    if inst.gdb_port is not None:
+                        # The next command must not announce the same reboot (#184).
+                        inst = debug_mod.mark_debugger_epoch(inst, banner, banners=1)
             # #46: a reset overwrites the software breakpoints' int3s without
             # telling the client. A reset qmu did not issue is seen here mid-wait (between
             # commands, `debug.check_unwarned_reboot` catches it, #184).
@@ -2558,7 +2586,9 @@ def _daemon_wait_request(
             # about here, not to a later unannounced reboot (#184).
             offset = event.get("boot_offset")
             if inst.gdb_port is not None and isinstance(offset, int):
-                debug_mod.mark_debugger_epoch(inst, offset, banners=1)
+                with _wait_record(inst) as current:
+                    if current is not None:
+                        debug_mod.mark_debugger_epoch(current, offset, banners=1)
             if (
                 warnings is not None and reset_warning not in warnings
                 and debug_session_present(inst)
@@ -2629,7 +2659,7 @@ def _wait_via_daemon(
     elapsed = float(reply.get("elapsed", 0.0))
     boot_offset = reply.get("boot_offset")
     if not isinstance(boot_offset, int):
-        boot_offset = current_boot_offset(inst.serial_log, inst.guest_epoch_serial_offset)
+        boot_offset = current_boot_offset(tail, inst.guest_epoch_serial_offset)
     qemu_status = reply.get("qemu_status")
     qemu_status = qemu_status if isinstance(qemu_status, str) else "unknown"
     last_event = reply.get("last_event")
@@ -2723,17 +2753,15 @@ def _finish_wait(
     )
     # Operator typos are still worth a line here; the profile bucket is never
     # printed by any command.
-    _unknown_params = _warn_unknown_kernel_params(inst)
+    _unknown_params = _warn_unknown_kernel_params(inst, tail=tail)
 
     cleaned = False
-    if (
-        stopped and reason != _WAIT_REASON_ALREADY_STOPPED and inst.harness
-        and not args.no_clean and not instance_alive(inst)
-    ):
-        # Identity death is proven. Remove owned state directly; do not pass a
-        # potentially recycled PID to _kill_vm's pid-only signaling.
-        remove_instance(inst.vm_id)
-        cleaned = True
+    if stopped and reason == "process_exited" and inst.harness and not args.no_clean:
+        with _wait_record(inst) as current:
+            if current is not None and not instance_alive(current):
+                # Never pass a potentially recycled PID to _kill_vm.
+                remove_instance(current.vm_id)
+                cleaned = True
 
     result = {
         "ok": stopped,

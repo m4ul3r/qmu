@@ -355,8 +355,13 @@ def _absorb_trailing_positionals(
 
 
 
+def _check_project_config(args: argparse.Namespace) -> None:
+    if args.subcommand not in _CONFIG_EXEMPT_SUBCOMMANDS:
+        _resolve_config_from_args(args)
+
+
 def _dispatch(args: argparse.Namespace) -> Result:
-    """Apply the project-config gate, then run the handler; nothing rendered.
+    """Run the handler after the project-config gate; nothing rendered.
 
     Warnings recorded outside the handler's Result — a broken global config
     the gate skipped (never fatal), a guest reboot the VM's debugger was not
@@ -364,8 +369,6 @@ def _dispatch(args: argparse.Namespace) -> Result:
     Result so they reach stderr and the envelope's `warnings[]` through the
     same rendering as every other warning (#74).
     """
-    if args.subcommand not in _CONFIG_EXEMPT_SUBCOMMANDS:
-        _resolve_config_from_args(args)
     result = args.handler(args)
     return result.warn(*dispatch_warnings())
 
@@ -383,6 +386,7 @@ def invoke(argv: list[str]) -> Result:
     args = _parse(argv)
     if args is None:
         raise SystemExit(2)
+    _check_project_config(args)
     return _dispatch(args)
 
 
@@ -402,7 +406,12 @@ def run_parsed(args: argparse.Namespace) -> int:
     real parser and then force ``args.format``/``args.out`` (#123) before
     anything is dispatched or rendered.
     """
+    # Only a failure before handler entry rules out side effects. A handler
+    # exception, even a ConfigError, is not by itself proof of that (#273).
+    dispatched = False
     try:
+        _check_project_config(args)
+        dispatched = True
         return render(args, _dispatch(args))
     except QMUError as exc:
         # Exit-code contract: 2 is reserved for argparse usage errors (argparse
@@ -410,14 +419,11 @@ def run_parsed(args: argparse.Namespace) -> int:
         # agent can tell a typo from an operational/infra failure:
         #   QMUError (operational, e.g. "no running VM", "kernel not found") -> 1
         #   QMPError/SSHError (infrastructure transport failures)            -> 4
-        _emit_error(args, exc, "[qmu] Error:")
-        return 1
+        return _emit_error(args, exc, "[qmu] Error:", 1, dispatched=dispatched)
     except QMPError as exc:
-        _emit_error(args, exc, "[qmu] QMP error:")
-        return 4
+        return _emit_error(args, exc, "[qmu] QMP error:", 4, dispatched=dispatched)
     except SSHError as exc:
-        _emit_error(args, exc, "[qmu] SSH error:")
-        return 4
+        return _emit_error(args, exc, "[qmu] SSH error:", 4, dispatched=dispatched)
     except KeyboardInterrupt:
         return 130
     except BrokenPipeError as exc:
@@ -427,8 +433,7 @@ def run_parsed(args: argparse.Namespace) -> int:
         # shell's SIGPIPE convention. Any other EPIPE (a socket) is a fault.
         if release_closed_streams():
             return 141
-        _emit_error(args, exc, "[qmu] Error:")
-        return 4
+        return _emit_error(args, exc, "[qmu] Error:", 4, dispatched=dispatched)
     except Exception as exc:  # noqa: BLE001 — agent-facing catch-all
         # CORR-3: never surface a raw Python traceback to the agent. Any
         # unexpected internal error (the main() catch-all, plus infra-subprocess
@@ -436,5 +441,4 @@ def run_parsed(args: argparse.Namespace) -> int:
         # message + JSON envelope with exit code 4 (internal/unexpected qmu
         # error) so it is NOT confused with a guest kernel crash / SSH
         # transport-loss (exit 3) or an ordinary non-zero guest command (exit 1).
-        _emit_error(args, exc, "[qmu] Error:")
-        return 4
+        return _emit_error(args, exc, "[qmu] Error:", 4, dispatched=dispatched)

@@ -18,7 +18,7 @@ def _lock_held(path: Path) -> bool:
     """True when another open file description still holds `path` (flock)."""
     if not path.exists():
         return False
-    fd = os.open(path, os.O_RDWR)
+    fd = os.open(path, os.O_RDONLY if path.is_dir() else os.O_RDWR)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -156,6 +156,43 @@ def _attempt_paths(vm_id: str) -> tuple[Path, Path, Path, Path]:
         serial_log_path(vm_id),
         qemu_log_path(vm_id),
     )
+
+
+def test_portless_relaunch_retires_the_old_record_before_reusing_paths(tmp_path, monkeypatch):
+    """#270: --no-replace accepts a dead namesake. The old waiter may
+    finish while QEMU is starting, well before the new record is published.
+    """
+    kernel = _kernel(tmp_path)
+    record, qmp, serial, _ = _attempt_paths("txn-vm")
+    launches = iter([(0, "first"), (802, "second")])
+
+    def spawn(*args, **kwargs):
+        pid, marker = next(launches)
+        assert not record.exists()
+        qmp.touch()
+        serial.write_text(marker)
+        return FakeProcess(pid=pid)
+
+    def before_start(rootfs):
+        assert not _lock_held(instances_dir())
+
+    def handshake(path):
+        assert not _lock_held(instances_dir())
+
+    def launch():
+        return launch_vm(
+            config=QMUConfig(), kernel=str(kernel), name="txn-vm", harness=True,
+            before_start=before_start,
+        )
+
+    monkeypatch.setattr(vm_module.subprocess, "Popen", spawn)
+    monkeypatch.setattr(vm_module, "_validate_qmp", handshake)
+    launch()
+    with serial.open("rb") as pinned:
+        second = launch()
+        assert pinned.read() == b"first"
+    assert load_instance("txn-vm") == second
+    assert serial.read_text() == "second"
 
 
 def test_launch_spawn_failure_closes_log_and_removes_partial_artifacts(

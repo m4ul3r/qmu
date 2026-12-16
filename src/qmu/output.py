@@ -171,6 +171,54 @@ def _outcome_fields(value: Any) -> dict[str, Any]:
     }
 
 
+def _bounded(text: str) -> str:
+    return text if len(text) <= 512 else text[:509] + "..."
+
+
+def delivery_failure(
+    value: Any, exc: OSError, *, out_path: Path | None, operation_exit: int, dispatched: bool
+) -> dict[str, Any]:
+    """A last, inline receipt. Even the original error and warnings can be huge."""
+    if out_path is None:
+        destination = "automatic spill"
+        hint = "Check space and permissions under QMU_TEMP_DIR or use a writable --out file."
+    else:
+        destination = f"--out {_bounded(str(out_path))!r}"
+        hint = "Choose a writable file for --out or omit it."
+    if dispatched:
+        hint += " The command may have changed state; check its effects before retrying."
+    else:
+        hint += " The command was not dispatched; fix the input error first."
+
+    payload: dict[str, Any] = {
+        "ok": False,
+        "error_type": "OutputDeliveryError",
+        "error": f"Cannot write {destination}: {_bounded(exc.strerror or str(exc))}",
+        "hint": hint,
+        "dispatched": dispatched,
+        "operation_exit": operation_exit,
+    }
+    if not isinstance(value, dict):
+        return payload
+    # Keep the pointer's discriminators, but never substitute an operation's
+    # own (potentially retry-oriented) hint for the delivery recovery above.
+    for key, item in _outcome_fields(value).items():
+        if key in ("error_type", "hint"):
+            key = f"operation_{key}"
+        payload[key] = _bounded(item) if isinstance(item, str) else item
+    if isinstance(value.get("error"), str):
+        payload["operation_error"] = _bounded(value["error"])
+    for key in ("autoselected", "guest_mutated"):
+        if isinstance(value.get(key), bool):
+            payload[key] = value[key]
+    warnings = value.get("warnings")
+    if isinstance(warnings, list):
+        payload["warnings"] = [_bounded(line) for line in warnings[:8]]
+        if len(warnings) > 8:
+            payload["warnings_omitted"] = len(warnings) - 8
+    return payload
+
+
 def _artifact_payload(
     *,
     artifact_path: Path,

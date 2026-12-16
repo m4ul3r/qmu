@@ -17,7 +17,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
@@ -1085,6 +1085,52 @@ def test_bare_wait_ends_on_observed_exit(daemon_env, vm, monkeypatch, capsys):
     assert payload["reason"] == "process_exited"
     assert payload["last_event"] == "SHUTDOWN"
     assert payload["qmp"] == "daemon"
+
+
+@pytest.mark.parametrize("successor", [None, "stopped", "running"])
+def test_daemon_harness_wait_only_cleans_its_own_launch(
+    successor, daemon_env, vm, monkeypatch
+):
+    """Hold the daemon's exit reply until the old name has been reused (#270)."""
+    daemon_client.watch("fake-vm")
+    alive = _liveness(monkeypatch, vm)
+    subscribed = threading.Event()
+    release = threading.Event()
+    wait_bare = daemon_env._wait_bare
+
+    def hold_reply(*args, **kwargs):
+        subscribed.set()
+        reply = wait_bare(*args, **kwargs)
+        assert release.wait(5)
+        return reply
+
+    monkeypatch.setattr(daemon_env, "_wait_bare", hold_reply)
+    waiter = _Waiter(["wait", "--vm", "fake-vm", "--timeout", "5"])
+    try:
+        assert subscribed.wait(3)
+        alive["v"] = False
+        vm["server"].drop_client()
+        _wait_until(lambda: daemon_env.vm_state("fake-vm")["exited"], what="old VM exit")
+        if successor:
+            vm["log"].unlink()
+            vm["log"].write_text("second VM\n")
+            second = replace(
+                vm["inst"], pid=0 if successor == "stopped" else os.getpid(), started_at="later",
+            )
+            save_instance(second)
+    finally:
+        release.set()
+    result = waiter.finish()
+    assert result.exit_code == 0 and result.data["reason"] == "process_exited"
+    assert result.data["qmp"] == "daemon"
+    assert result.data["console_tail"] == [BANNER.rstrip(), "booting"]
+    assert result.data["cleaned"] is (successor is None)
+    if successor:
+        assert load_instance("fake-vm") == second
+        assert vm["log"].read_text() == "second VM\n"
+    else:
+        assert load_instance("fake-vm") is None
+        assert not vm["log"].exists()
 
 
 def test_bare_wait_terminal_panic_exits_three(daemon_env, vm, monkeypatch, capsys):

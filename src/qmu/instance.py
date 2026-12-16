@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
@@ -8,6 +9,8 @@ import stat
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
@@ -158,6 +161,25 @@ def _instance_from_dict(data: dict) -> VMInstance:
     return VMInstance(**{k: v for k, v in data.items() if k in known})
 
 
+@contextmanager
+def instance_artifacts_lock() -> Iterator[None]:
+    """Serialize name handoff and conditional removal, not VM operations.
+
+    The directory is stable across atomic record replacement and unlink.
+    The port lock cannot serve here: portless launches skip it, and a slow
+    QMP handshake can hold it for tens of seconds. Only take this lock for
+    local state changes, never across a launch callback, QMP or a wait.
+    """
+    home = instances_dir()
+    home.mkdir(parents=True, exist_ok=True)
+    fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def save_instance(inst: VMInstance) -> Path:
     path = instance_json_path(inst.vm_id)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -204,12 +226,10 @@ def save_ssh_severed(inst: VMInstance, cause: str) -> VMInstance:
 
 def load_instance(vm_id: str) -> VMInstance | None:
     path = instance_json_path(vm_id)
-    if not path.exists():
-        return None
     try:
         data = json.loads(path.read_text())
-        return _instance_from_dict(data)
-    except (json.JSONDecodeError, TypeError, KeyError):
+        return _instance_from_dict(data) if isinstance(data, dict) else None
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError, TypeError, KeyError):
         return None
 
 

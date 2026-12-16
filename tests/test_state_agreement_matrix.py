@@ -3189,6 +3189,43 @@ def test_every_hmp_route_agrees_an_hmp_error_form_is_a_failure(
             assert captured.err.startswith("[qmu] Error:"), f"`qmu {command}`: {captured.err}"
 
 
+@pytest.mark.parametrize("fmt", ["text", "json", "ndjson"])
+@pytest.mark.parametrize("op,tag", [
+    ("save", '"clean"'), ("load", '"clean"'), ("delete", '"clean"'),
+    ("save", "1"), ("load", "1"),
+])
+def test_unsafe_snapshot_selector_preserves_sessions_and_guest_state(
+    cache, monkeypatch, capsys, fmt, op, tag
+):
+    import contextlib
+    from tests.test_snapshot import FakeQMP, QEMU11_SINGLE
+
+    inst = _ssh_capable_instance(cache, "daily check")
+    save_instance(inst)
+    decoy = _decoy_running(monkeypatch)
+    monkeypatch.setattr(instance_mod, "list_instances", lambda: [decoy, inst])
+    qmp = FakeQMP("", listing=QEMU11_SINGLE + QEMU11_SINGLE.replace("clean", tag))
+    monkeypatch.setattr(qmp_cmds, "_qmp_ctx", lambda i: contextlib.nullcontext(qmp))
+    monkeypatch.setattr(qmp_cmds, "_drop_ssh_master", lambda i: pytest.fail("cut live SSH"))
+    argv = ["--format", fmt, "snapshot", op, "--vm", inst.vm_id, "--", tag]
+    assert cli.main(argv) == 1
+    captured = capsys.readouterr()
+    if fmt == "text":
+        assert not captured.out and "step-1" in captured.err
+    else:
+        result = json.loads(captured.out)
+        assert not result["ok"] and result["error_type"] == "SnapshotError"
+        assert result["vm_id"] == inst.vm_id and result["name"] == tag
+        assert "step-1" in result["hint"]
+        if op == "load":
+            assert result["restore_state"] == "none"
+            assert not result["guest_paused"] and not result["resumed"]
+        if op == "save":
+            assert result["may_have_landed"] is False
+    assert all(cmd == "info snapshots" for cmd in qmp.calls)
+    assert instance_mod.load_instance(inst.vm_id) == inst
+
+
 # ---------------------------------------------------------------------------
 # The guest epoch after a qmu-ISSUED reset. `snapshot load` advanced it; the
 # three raw routes to `system_reset` did not, so `wait --pattern 'login:'`
@@ -4435,6 +4472,44 @@ def test_snapshot_save_timeout_is_an_unknown_result_in_text_and_json(
     listed = json.loads(capsys.readouterr().out)
     assert rc == 0
     assert [s["tag"] for s in listed["snapshots"]] == ["clean"]
+
+
+@pytest.mark.parametrize("fmt", ["json", "ndjson", "text"])
+def test_unverified_save_does_not_claim_the_checkpoint_was_not_written(
+    fmt, cache, monkeypatch, capsys
+):
+    import contextlib
+
+    _savevm_subject(cache, monkeypatch)
+    monkeypatch.setattr(qmp_cmds, "_qmp_ctx", lambda i: contextlib.nullcontext(_HmpFailingQMP("")))
+    assert cli.main(["--format", fmt, "snapshot", "save", "clean", "--vm", VM]) == 1
+    captured = capsys.readouterr()
+    if fmt == "text":
+        assert captured.out == ""
+        assert "may have landed" in captured.err and "info snapshots" in captured.err
+    else:
+        data = json.loads(captured.out)
+        assert data["may_have_landed"] is True and "timeout" not in data
+        assert "could not be verified" in data["error"]
+        assert "info snapshots" in data["hint"]
+
+
+@pytest.mark.parametrize("fmt", ["json", "ndjson"])
+@pytest.mark.parametrize("tag,may_have_landed", [('\"clean\"', False), ("clean", True)])
+def test_failed_delivery_preserves_snapshot_retry_safety(
+    fmt, tag, may_have_landed, cache, monkeypatch, capsys
+):
+    """The receipt still distinguishes a refusal from an in-flight save."""
+    inst, _ = _savevm_subject(cache, monkeypatch)
+    assert cli.main([
+        "--format", fmt, "--out", str(cache), "snapshot", "save", tag, "--vm", inst.vm_id,
+    ]) == 4
+    failure = json.loads(capsys.readouterr().out)
+    assert failure["error_type"] == "OutputDeliveryError"
+    assert failure["vm_id"] == inst.vm_id
+    assert failure["operation_error_type"] == "SnapshotError"
+    assert failure["operation_exit"] == (124 if may_have_landed else 1)
+    assert failure["may_have_landed"] is may_have_landed
 
 
 def test_snapshot_save_default_budget_scales_with_guest_memory(cache, monkeypatch, capsys):

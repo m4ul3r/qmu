@@ -17,7 +17,10 @@ from pathlib import Path
 from typing import Any
 
 from .config import FORWARD_SPEC_HINT, QMUConfig, parse_forward_spec
-from .instance import QMUError, VMInstance, list_instances, proc_pid_start, save_instance, vm_selector
+from .instance import (
+    QMUError, VMInstance, instance_alive, instance_artifacts_lock, list_instances,
+    load_instance, proc_pid_start, remove_instance, save_instance, vm_selector,
+)
 from .paths import instances_dir, qmp_socket_path, qemu_log_path, serial_log_path
 from .qemu import native_passt_problem, probe_qemu_netdevs
 from .qmp import QMPBusyError, QMPClient, QMPError
@@ -917,7 +920,6 @@ def launch_vm(
             qmp_path = qmp_socket_path(vm_id)
             serial_path = serial_log_path(vm_id)
             qemu_log = qemu_log_path(vm_id)
-            qmp_path.unlink(missing_ok=True)  # remove stale socket if present
 
             cmd = build_qemu_command(
                 config=config,
@@ -937,6 +939,23 @@ def launch_vm(
                 extra_args=extra_args,
                 forwards=resolved_forwards,
             )
+
+            # Retire the old owner *before* reusing any paths (#270), even
+            # for --no-replace, generated names and launches without ports.
+            # An exiting wait either finishes its unlinks first or finds no
+            # matching record. Unlink rather than truncate the serial inode:
+            # it may still be open for the old wait's final receipt.
+            with instance_artifacts_lock():
+                existing = load_instance(vm_id)
+                if existing is not None and instance_alive(existing):
+                    # A new owner appeared after before_start (or during a retry).
+                    raise QMUError(
+                        f"VM '{vm_id}' is already running (pid={existing.pid}); "
+                        "it was left alone and nothing was launched.",
+                        hint=f"Inspect it with qmu status {vm_selector(vm_id)}; choose a different --name.",
+                        vm_id=vm_id,
+                    )
+                remove_instance(vm_id)
 
             try:
                 with qemu_log.open("w") as log_fd:
@@ -1121,7 +1140,8 @@ def launch_vm(
                 forwards=resolved_forwards,
             )
             try:
-                save_instance(inst)
+                with instance_artifacts_lock():
+                    save_instance(inst)
             except BaseException as primary:
                 try:
                     attempt.rollback()
