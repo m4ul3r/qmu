@@ -129,7 +129,12 @@ def _spill_path(stem: str, suffix: str) -> Path:
     fd, name = tempfile.mkstemp(
         dir=directory, prefix=f"{stem}-{now.strftime('%H%M%S')}-", suffix=suffix
     )
-    os.close(fd)
+    try:
+        os.close(fd)
+    except OSError:
+        # No caller has the name yet to roll back this automatic spill.
+        Path(name).unlink(missing_ok=True)
+        raise
     return Path(name)
 
 

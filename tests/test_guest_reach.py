@@ -186,7 +186,10 @@ def _called_with_legacy(calls: Path) -> list[bool]:
 
 @pytest.mark.parametrize("refusal", sorted(_SFTP_REFUSALS))
 def test_transfers_fall_back_to_legacy_scp_on_a_guest_without_sftp(tmp_path, monkeypatch, refusal):
-    calls = _fake_scp(tmp_path, monkeypatch, legacy="exit 0", refusal=_SFTP_REFUSALS[refusal])
+    calls = _fake_scp(
+        tmp_path, monkeypatch, refusal=_SFTP_REFUSALS[refusal],
+        legacy='for dest do :; done; if [ -d "$dest" ]; then printf x > "$dest/blob.bin"; fi; exit 0',
+    )
     client = SSHClient(port=2222, key_path="k")
     source = tmp_path / "blob.bin"
     source.write_bytes(b"x")
@@ -196,6 +199,7 @@ def test_transfers_fall_back_to_legacy_scp_on_a_guest_without_sftp(tmp_path, mon
 
     # The client stays on the protocol the guest speaks.
     client.pull("/tmp/blob.bin", str(tmp_path / "back.bin"))
+    assert (tmp_path / "back.bin").read_bytes() == b"x"
     assert _called_with_legacy(calls) == [False, True, True]
 
 

@@ -678,8 +678,9 @@ def _kill_args(**over):
 def test_kill_warns_about_stranded_pry_bridge(monkeypatch, tmp_path, capsys):
     from qmu.commands import lifecycle
     inst = _gdb_vm(tmp_path, kvm=None)  # gdb_port=1234
+    save_instance(inst)
     monkeypatch.setattr(lifecycle, "choose_instance", lambda vm: inst)
-    monkeypatch.setattr(lifecycle, "_kill_vm", lambda inst, force=False, clean=True: None)
+    monkeypatch.setattr(lifecycle, "_kill_vm", lambda inst, force=False, clean=True: clean)
     monkeypatch.setattr(lifecycle, "debug_session_present", lambda inst: True)
     rc = _run(lifecycle._handle_kill, _kill_args())
     err = capsys.readouterr().err
@@ -691,8 +692,9 @@ def test_kill_warns_about_stranded_pry_bridge(monkeypatch, tmp_path, capsys):
 def test_kill_no_bridge_note_when_no_client(monkeypatch, tmp_path, capsys):
     from qmu.commands import lifecycle
     inst = _gdb_vm(tmp_path, kvm=None)
+    save_instance(inst)
     monkeypatch.setattr(lifecycle, "choose_instance", lambda vm: inst)
-    monkeypatch.setattr(lifecycle, "_kill_vm", lambda inst, force=False, clean=True: None)
+    monkeypatch.setattr(lifecycle, "_kill_vm", lambda inst, force=False, clean=True: clean)
     monkeypatch.setattr(lifecycle, "debug_session_present", lambda inst: False)
     rc = _run(lifecycle._handle_kill, _kill_args())
     assert rc == 0
@@ -702,8 +704,9 @@ def test_kill_no_bridge_note_when_no_client(monkeypatch, tmp_path, capsys):
 def test_kill_does_not_probe_for_non_gdb_vm(monkeypatch, capsys):
     from qmu.commands import lifecycle
     inst = _gdb_inst(None)  # gdb_port None: a non-gdb VM never had a bridge
+    save_instance(inst)
     monkeypatch.setattr(lifecycle, "choose_instance", lambda vm: inst)
-    monkeypatch.setattr(lifecycle, "_kill_vm", lambda inst, force=False, clean=True: None)
+    monkeypatch.setattr(lifecycle, "_kill_vm", lambda inst, force=False, clean=True: clean)
     monkeypatch.setattr(
         lifecycle, "debug_session_present",
         lambda inst: pytest.fail("must not probe a non-gdb VM"),

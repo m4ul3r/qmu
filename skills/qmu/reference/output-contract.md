@@ -223,8 +223,10 @@ reclaimed by `qmu prune --runtime` (`reference/cache.md`).
 
 If `--out` or an automatic spill cannot be written, JSON/NDJSON ends with an
 inline `ok: false`, `error_type: "OutputDeliveryError"`, `error` and `hint`,
-not an `artifact_path`. The destination may be incomplete. Check free space
-and permissions; use a writable file, not a directory, for `--out`.
+not an `artifact_path`. An explicit destination may be incomplete; qmu
+removes unfinished automatic spills. Text mode still prints the command's
+diagnostics on stderr. Check free space and permissions; use a writable
+file, not a directory, for `--out`.
 
 **Check for side effects before retrying.** `dispatched: true` means qmu
 entered the handler, not that the guest necessarily ran. `operation_exit`
@@ -241,7 +243,9 @@ hint is clipped. NDJSON chunks already sent stay before the receipt.
 
 If the file **was written** but stdout cannot carry its pointer (for example,
 a full redirected output device), qmu exits 4 and names the saved file on
-stderr when possible. Read that file for the original result before retrying.
+stderr when possible. This includes a failure during the live preview or
+an earlier NDJSON chunk: qmu continues draining the command and saves the
+original result, not a delivery error. Read that file before retrying.
 A failed stderr notice also gives exit 4 without replacing the file or
 appending another result to stdout. A reader closing a pipe early still
 leaves the operation's exit code unchanged.

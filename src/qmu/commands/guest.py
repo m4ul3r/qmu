@@ -21,6 +21,7 @@ import json
 import posixpath
 import re
 import shlex
+import stat
 import sys
 import tempfile
 import threading
@@ -405,6 +406,26 @@ def _add_pull(sub: argparse._SubParsersAction) -> None:
     p.set_defaults(handler=_handle_pull)
 
 
+def _pull_path_identity(path: Path) -> tuple[int, int, list[str]]:
+    """Identify a file, or its nearest existing ancestor and missing suffix.
+
+    resolve() follows dangling links but cannot see bind mounts. For names
+    that do not exist yet, err on the safe side on case-insensitive volumes.
+    """
+    path = path.resolve()
+    missing = []
+    while True:
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            if not path.name:
+                raise
+            missing.append(path.name.casefold())
+            path = path.parent
+        else:
+            return info.st_dev, info.st_ino, missing
+
+
 def _validate_pull_output(args: argparse.Namespace) -> None:
     """Reject a receipt that would overwrite the download, even on error.
 
@@ -413,31 +434,44 @@ def _validate_pull_output(args: argparse.Namespace) -> None:
     """
     if args.out is None:
         return
-    local = Path(args.local)
-    receipt = Path(args.out)
+    out = args.out
+    args.out = None  # Never render a failed or inconclusive check to this path.
     try:
-        if local.is_dir() or args.local.endswith("/"):
-            local /= posixpath.basename(args.remote.rstrip("/"))
-        # Resolve missing targets too (including dangling symlinks); compare
-        # inodes when both exist so hard links cannot evade the check.
-        target = local.resolve()
-        output = receipt.resolve()
-        if target != output:
-            try:
-                if not target.samefile(output):
-                    return
-            except FileNotFoundError:
-                return
-        message = f"--out {args.out!r} would overwrite the pull destination {str(local)!r}"
-    except (OSError, RuntimeError) as exc:
+        local = Path(args.local)
+        child = local / posixpath.basename(args.remote.rstrip("/"))
+        try:
+            mode = local.stat().st_mode
+        except FileNotFoundError:
+            # SCP setup (e.g. QMU_TEMP_DIR) or even receipt parent creation
+            # can turn a missing LOCAL into a directory after the config gate.
+            destinations = (local, child)
+        else:
+            destinations = (child,) if stat.S_ISDIR(mode) or args.local.endswith("/") else (local,)
+        receipt = _pull_path_identity(Path(out))
+        for dest in destinations:
+            if _pull_path_identity(dest) == receipt:
+                message = f"--out {out!r} would overwrite the pull destination {str(dest)!r}"
+                break
+        else:
+            args.out = out
+            return
+    except (OSError, RuntimeError, ValueError) as exc:
         message = f"Cannot check --out against the pull destination: {exc}"
-    args.out = None
     error = SCPFileError(message, hint="Omit --out or choose a separate file for the receipt.")
     error.vm_id = args.vm
     raise error
 
 
 def _handle_pull(args: argparse.Namespace) -> Result:
+    try:
+        return _pull(args)
+    finally:
+        # A partial download or a refused transfer also has a receipt. Check
+        # the actual directory and file identities again before rendering it.
+        _validate_pull_output(args)
+
+
+def _pull(args: argparse.Namespace) -> Result:
     inst = _choose_running(args.vm, "pull")
     _require_ssh(inst)
     if (refused := _preflight_ssh_guest(inst, stem="pull")) is not None:
@@ -1193,9 +1227,13 @@ class _StreamSink:
             target.write(data)
             target.flush()
         except (OSError, ValueError, AttributeError) as exc:
-            if _stream_failed(stream, exc):
+            if _stream_failed(stream, exc) and self.delivery_error is None:
                 name = "stdout" if stream is sys.stdout else "stderr"
                 self.delivery_error = f"Cannot write {name}: {exc}"
+
+    def abort(self) -> str | None:
+        """A handler raised instead of finishing the stream."""
+        return self.delivery_error
 
 
 class _TextStreamSink(_StreamSink):
@@ -1251,16 +1289,40 @@ class _TextStreamSink(_StreamSink):
             try:
                 self._write_out(data)
             except OSError as exc:
-                self._file_failed = True
-                self.delivery_error = f"Cannot write {self._path or 'automatic spill'}: {exc}"
-                # A failing flush leaves pending bytes in BufferedWriter.
-                # Close explicitly, not from a finalizer during shutdown.
-                if self._file is not None:
-                    try:
-                        self._file.close()
-                    except OSError:
-                        pass  # Report the original write failure once.
-                    self._file = None
+                self._fail_file(exc)
+                self._close_file(complete=False)
+
+    def _fail_file(self, exc: OSError | ValueError) -> None:
+        if not self._file_failed:
+            self._file_failed = True
+            destination = "automatic spill" if self._spilled else self._path
+            self.delivery_error = f"Cannot write {destination}: {exc}"
+
+    def _close_file(self, *, complete: bool) -> None:
+        # Close even after a failed flush: pending bytes must not be retried
+        # by a finalizer. Only a closed, marked spill is a completed artifact.
+        try:
+            if self._file is not None:
+                self._file.close()
+            if complete and self._spilled:
+                mark_spill_artifact(self._path)
+        except (OSError, ValueError) as exc:
+            self._fail_file(exc)
+        finally:
+            self._file = None
+        if self._spilled and self._path is not None and (not complete or self._file_failed):
+            try:
+                self._path.unlink(missing_ok=True)
+            except OSError as exc:
+                self.delivery_error = (
+                    (f"{self.delivery_error}; " if self.delivery_error else "")
+                    + f"Cannot remove incomplete spill {self._path}: {exc}"
+                )
+
+    def abort(self) -> str | None:
+        if self._file is not None:
+            self._close_file(complete=False)
+        return self.delivery_error
 
     def _write_out(self, data: bytes) -> None:
         if not data:
@@ -1300,10 +1362,10 @@ class _TextStreamSink(_StreamSink):
         self.on_chunk("stderr", err_raw[self._err_received:])
         if self._file is None:
             return
-        self._file.close()
+        self._close_file(complete=True)
+        if self._file_failed:
+            return
         full = out_raw
-        if self._spilled:
-            mark_spill_artifact(self._path)
         artifact = _artifact_payload(
             artifact_path=self._path,
             fmt="text",
@@ -1325,7 +1387,9 @@ class _TextStreamSink(_StreamSink):
         else:
             rendered = text_out_pointer(artifact)
         self._relay(sys.stdout, rendered.encode("utf-8"))
-        if self._spilled:
+        if self.delivery_error:
+            self.delivery_error += f"; result saved to {self._path}"
+        elif self._spilled:
             self._relay(sys.stderr, f"[qmu] Output spilled to {self._path}\n")
 
 
@@ -1346,6 +1410,8 @@ class _NdjsonStreamSink(_StreamSink):
     err_at_line_start = True
 
     def on_chunk(self, stream: str, data: bytes) -> None:
+        if self.delivery_error:
+            return
         line = json.dumps(
             {
                 "event": "chunk",
@@ -1356,9 +1422,6 @@ class _NdjsonStreamSink(_StreamSink):
         )
         self._relay(sys.stdout, line + "\n")
 
-    def finish(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
 
 def _stream_sink(
     args: argparse.Namespace, *, stem: str
@@ -1368,10 +1431,14 @@ def _stream_sink(
     fmt = getattr(args, "format", "text")
     if fmt == "text":
         out = getattr(args, "out", None)
-        return _TextStreamSink(out_path=Path(out) if out else None, stem=stem)
-    if fmt == "ndjson":
-        return _NdjsonStreamSink()
-    return None
+        sink = _TextStreamSink(out_path=Path(out) if out else None, stem=stem)
+    elif fmt == "ndjson":
+        sink = _NdjsonStreamSink()
+    else:
+        return None
+    # Keep the live delivery state available to the exception renderer too.
+    args._stream_sink = sink
+    return sink
 
 
 def _run_guest_command(
@@ -1610,17 +1677,18 @@ def _guest_result(
             source_ok=bool(data.get("ok", False)),
             exit_code=_guest_exit_code(data),
         )
-        if not sink.err_at_line_start and any(isinstance(n, str) for n in notes):
+        if not sink.err_at_line_start and (
+            sink.delivery_error or any(isinstance(n, str) for n in notes)
+        ):
             notes = [b"\n", *notes]
     # NDJSON still renders the complete operation to --out even when its
     # live chunks could not be delivered to stdout (#294).
-    failure = sink.delivery_error if sink is not None else None
     streamed = isinstance(sink, _TextStreamSink)
     return Result(
         data=data,
         stem=stem,
-        exit_code=4 if failure else exit_code,
-        warnings=(f"[qmu] Error: {failure}\n",) if failure else (),
+        exit_code=exit_code,
+        delivery_error=sink.delivery_error if sink is not None else None,
         streamed=streamed,
         raw=None if streamed else raw,
         suffix=".txt",

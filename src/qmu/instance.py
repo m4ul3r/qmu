@@ -192,6 +192,12 @@ def launch_identity(inst: VMInstance) -> list[Any]:
     return [inst.vm_id, inst.pid, inst.pid_start, inst.started_at, inst.harness]
 
 
+def owns_instance(inst: VMInstance) -> bool:
+    """Does this name still refer to the selected launch? Not a lock."""
+    current = load_instance(inst.vm_id)
+    return current is not None and launch_identity(current) == launch_identity(inst)
+
+
 @contextmanager
 def instance_artifacts_lock() -> Iterator[None]:
     """Serialize name handoff and conditional removal, not VM operations.
@@ -289,8 +295,8 @@ def is_pid_alive(pid: int) -> bool:
         return False
 
 
-def proc_pid_start(pid: int) -> str | None:
-    """Return the kernel start-time of `pid` (field 22 of /proc/<pid>/stat).
+def _proc_identity(pid: int) -> tuple[str, str] | None:
+    """Return process state and start time (fields 3 and 22 of /proc/<pid>/stat).
 
     The comm field (2) is in parentheses and may itself contain spaces or
     parens, so we split on the LAST ')' before tokenizing. Returns None if
@@ -305,9 +311,15 @@ def proc_pid_start(pid: int) -> str | None:
     try:
         rest = stat.rsplit(")", 1)[1].split()
         # rest[0] is field 3 (state); field 22 (starttime) is rest[19].
-        return rest[19]
+        return rest[0], rest[19]
     except IndexError:
         return None
+
+
+def proc_pid_start(pid: int) -> str | None:
+    """Return the kernel process start time, if available."""
+    identity = _proc_identity(pid)
+    return identity[1] if identity is not None else None
 
 
 def instance_alive(inst: VMInstance) -> bool:
@@ -323,18 +335,13 @@ def instance_alive(inst: VMInstance) -> bool:
         return False
     if not is_pid_alive(inst.pid):
         return False
-    if inst.pid_start is None:
-        return True
-    current = proc_pid_start(inst.pid)
-    if current is None:
-        if not os.path.isdir("/proc"):
-            # Non-Linux: /proc not available, cannot verify identity.
-            # Fall back to pid-only liveness (already confirmed above).
-            return True
-        # /proc exists but the stat entry is gone/unreadable: the process
-        # most likely exited between the kill(0) probe and this read.
-        return False
-    return current == inst.pid_start
+    identity = _proc_identity(inst.pid)
+    if identity is None:
+        return inst.pid_start is None or not os.path.isdir("/proc")
+    # A dead child of a suspended launcher still answers kill(0). Its
+    # ports are already free and must not be treated as its endpoints.
+    state, start = identity
+    return state not in ("Z", "X", "x") and (inst.pid_start is None or start == inst.pid_start)
 
 
 def _iter_instance_records() -> list[VMInstance]:

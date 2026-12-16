@@ -719,7 +719,7 @@ class Daemon:
         _log(f"{watch.vm_id}: RESET observed, epoch -> {epoch}")
         if not inst.harness and inst.ssh_port is not None and inst.ssh_key:
             try:
-                SSHClient(port=inst.ssh_port, key_path=inst.ssh_key, user=inst.ssh_user).close_control_master()
+                SSHClient.for_instance(inst).close_control_master()
             except Exception as exc:  # noqa: BLE001 — best-effort teardown
                 _log(f"{watch.vm_id}: ssh master teardown failed: {exc}")
 

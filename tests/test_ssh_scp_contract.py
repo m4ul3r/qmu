@@ -205,6 +205,36 @@ def local_scp(request, client, monkeypatch, tmp_path):
     return client, request.param
 
 
+def test_push_preserves_literal_destinations_after_protocol_selection(local_scp, tmp_path):
+    client, protocol = local_scp
+    source = tmp_path / "my source.c"
+    source.write_bytes(b"\xffsource\x00")
+    directory = Path("Jo's builds")
+    directory.mkdir()
+    for name in ("guest's program.c", "host's binary"):
+        client.push(str(source), f"~/{directory}/{name}")
+        assert (directory / name).read_bytes() == b"\xffsource\x00"
+    assert client.scp_legacy == (protocol == "legacy")
+
+
+@pytest.mark.parametrize("kind", ["symlink", "dangling", "hardlink"])
+def test_pull_updates_the_local_referent(local_scp, tmp_path, kind):
+    client, _ = local_scp
+    Path("sample").write_bytes(b"download")
+    target = tmp_path / "target"
+    dest = tmp_path / "link"
+    if kind != "dangling":
+        target.write_bytes(b"old")
+    if kind == "hardlink":
+        dest.hardlink_to(target)
+    else:
+        dest.symlink_to(target)
+    client.pull("sample", str(dest))
+    assert target.read_bytes() == b"download"
+    assert dest.samefile(target)
+    assert dest.is_symlink() == (kind != "hardlink")
+
+
 @pytest.mark.parametrize(
     ("remote", "sibling"),
     [
@@ -261,6 +291,37 @@ def test_legacy_pull_rejects_unrequested_filename(monkeypatch, client, tmp_path)
     with pytest.raises(SCPFileError, match="filename does not match request"):
         client.pull("run[1].txt", str(dest))
     assert not dest.exists()
+
+
+@pytest.mark.parametrize("legacy_selected", [False, True])
+@pytest.mark.parametrize("directory", [False, True])
+def test_legacy_pull_rejects_verbatim_escaped_name(
+    monkeypatch, client, tmp_path, legacy_selected, directory
+):
+    """A non-shell scp peer can return the request's literal backslashes."""
+    if not shutil.which("scp"):
+        pytest.skip("requires OpenSSH scp")
+    monkeypatch.chdir(tmp_path)
+    escaped = r"run\[1\].txt"
+    Path(escaped).write_bytes(b"wrong file")
+    transport = tmp_path / "transport"
+    transport.write_text(
+        "#!/bin/sh\n"
+        "for command do :; done\n"
+        'if [ "$command" = sftp ]; then echo "subsystem request failed" >&2; exit 255; fi\n'
+        f"exec scp -f {shlex.quote(escaped)}\n"
+    )
+    transport.chmod(0o700)
+    client.scp_legacy = legacy_selected
+    base = client._scp_base
+    monkeypatch.setattr(client, "_scp_base", lambda: [*base(), "-S", str(transport)])
+    dest = tmp_path / "destination"
+    dest.mkdir()
+    requested = dest / "run[1].txt"
+    requested.write_bytes(b"previous")
+    with pytest.raises(SCPFileError, match="filename does not match request"):
+        client.pull("~/run[1].txt", str(dest if directory else requested))
+    assert {p.name: p.read_bytes() for p in dest.iterdir()} == {"run[1].txt": b"previous"}
 
 
 def test_pull_does_not_fold_newline_into_a_different_name(monkeypatch, client, tmp_path):

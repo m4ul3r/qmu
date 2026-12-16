@@ -19,9 +19,11 @@ verification lives.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shlex
+import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -216,9 +218,10 @@ def test_reaped_guest_exit_hint_survives_json_delivery(
 
 
 @pytest.mark.parametrize("alive", [True, False])
-def test_keep_guest_exit_recommends_only_available_diagnostics(harness, capsys, alive):
+def test_keep_guest_exit_recommends_only_available_diagnostics(harness, capsys, alive, monkeypatch):
     install, state = harness
-    install(run_result=(7, "", "failed"), alive=alive, serial_text="this guest\n")
+    ssh = install(run_result=(7, "", "failed"), serial_text="this guest\n")
+    monkeypatch.setattr(run, "instance_alive", lambda inst: not ssh.runs or alive)
     name = "daily check"
     state["inst"].vm_id = name
     save_instance(state["inst"])
@@ -560,6 +563,93 @@ def test_delayed_run_never_reaps_or_advertises_a_successor(
         assert not result["state_preserved"] and result["serial_log"] is None
         assert "no longer owned" in result["warnings"][-1]
         assert "--vm" not in result.get("hint", "")
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_run_refuses_a_reused_endpoint_before_dispatch(harness, monkeypatch, capsys, keep):
+    install, state = harness
+    ssh = install()
+    replacement = replace(state["inst"], started_at="second launch")
+
+    def ready(timeout):
+        save_instance(replacement)
+        return True
+
+    monkeypatch.setattr(ssh, "is_ready", ready)
+    flags = ["--keep"] if keep else []
+    assert cli.main(_argv("--format", "json", *flags, "id")) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert "before command dispatch" in result["error"]
+    assert not ssh.runs and not state["kills"]
+    assert load_instance(replacement.vm_id) == replacement
+
+
+def test_kept_auth_failure_never_suggests_killing_a_successor(harness, monkeypatch, capsys):
+    install, state = harness
+    ssh = install()
+    original = state["inst"]
+
+    ssh.last_client_log = "Permission denied (publickey)."
+    ssh.auth_error = lambda stderr=None: SSHAuthError(
+        "login refused", user="root", key_path=original.ssh_key
+    )
+
+    def refused(*args, **kwargs):
+        save_instance(replace(original, started_at="another launch"))
+        return 255, "", ""
+
+    monkeypatch.setattr(ssh, "run", refused)
+    assert cli.main(_argv("--format", "json", "--keep", "id")) == 4
+    result = json.loads(capsys.readouterr().out)
+    assert result["ssh_status"] == "auth-failed" and "another launch" in result["hint"]
+    assert "qmu kill" not in result["hint"] and not state["kills"]
+
+
+def test_interrupted_master_shutdown_still_stops_guest(harness, monkeypatch):
+    install, state = harness
+    ssh = install()
+
+    def interrupt():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ssh, "close_control_master", interrupt)
+    assert cli.main(_argv("id")) == 130
+    assert state["kills"] == [True]
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="needs recorded PID identity")
+@pytest.mark.parametrize("recycled", [False, True])
+def test_run_full_cache_uses_original_process_only(harness, monkeypatch, recycled):
+    from qmu import _cliutil, instance
+    install, state = harness
+    ssh = install()
+    original = state["inst"]
+    mkdir = Path.mkdir
+
+    def full(path, *args, **kwargs):
+        if path.parent.name == "launch-locks":
+            raise OSError(errno.ENOSPC, "cache full")
+        return mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", full)
+    monkeypatch.setattr(run, "_kill_vm", _cliutil._kill_vm)
+    monkeypatch.setattr(_cliutil, "_qmp_ctx", lambda _: pytest.fail("used an unreserved socket"))
+    child = subprocess.Popen(["sleep", "30"])
+    try:
+        original.pid = child.pid
+        original.pid_start = instance.proc_pid_start(child.pid)
+        assert original.pid_start is not None
+        if recycled:
+            original.pid_start += "0"
+        save_instance(original)
+        with pytest.raises(OSError, match="cache full"):
+            run._reap_run(original, clean=True, ssh=ssh)
+        assert (child.poll() is None) == recycled
+        assert ssh.master_closes == 0 and load_instance(original.vm_id) == original
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=5)
 
 
 def test_run_excludes_name_handoff_during_teardown(harness, monkeypatch):

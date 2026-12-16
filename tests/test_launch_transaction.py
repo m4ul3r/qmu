@@ -163,6 +163,22 @@ def _attempt_paths(vm_id: str) -> tuple[Path, Path, Path, Path]:
     )
 
 
+@pytest.mark.parametrize("name", ["./demo", "dir/demo", "demo/", ""])
+@pytest.mark.parametrize("selector", ["--name", "--vm"])
+def test_launch_rejects_names_that_cannot_round_trip(tmp_path, monkeypatch, capsys, name, selector):
+    def fail(*args, **kwargs):
+        pytest.fail("invalid name reached VM replacement or spawn")
+
+    monkeypatch.setattr("qmu.commands.lifecycle._replace_existing_named_vm", fail)
+    monkeypatch.setattr(vm_module.subprocess, "Popen", fail)
+    assert cli.main([
+        "--format", "json", "launch", "--kernel", str(_kernel(tmp_path)), "--harness",
+        selector, name, "--no-replace",
+    ]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert "Invalid VM name" in result["error"] and "slashes" in result["hint"]
+
+
 def test_portless_relaunch_retires_the_old_record_before_reusing_paths(tmp_path, monkeypatch):
     """#270: --no-replace accepts a dead namesake. The old waiter may
     finish while QEMU is starting, well before the new record is published.

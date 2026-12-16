@@ -71,6 +71,16 @@ def test_missing_pid_start_falls_back_to_pid_liveness(sleeper):
     assert instance_alive(_inst(sleeper.pid, None)) is True
 
 
+@pytest.mark.parametrize("legacy", [True, False])
+def test_exited_child_cannot_own_a_reused_endpoint(sleeper, legacy):
+    inst = _inst(sleeper.pid, None if legacy else proc_pid_start(sleeper.pid))
+    sleeper.terminate()
+    # Wait for exit without reaping it, as when the run client is suspended.
+    os.waitid(os.P_PID, sleeper.pid, os.WEXITED | os.WNOWAIT)
+    os.kill(sleeper.pid, 0)
+    assert not instance_alive(inst)
+
+
 def test_dead_pid_is_not_alive(sleeper):
     real = proc_pid_start(sleeper.pid)
     sleeper.terminate()

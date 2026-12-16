@@ -272,9 +272,12 @@ characters on both SFTP and legacy scp. `~/` still means the guest login
 directory. Rename or archive paths containing newlines before pulling them.
 Omit the local path for the current directory, give an existing directory
 to keep the guest basename, or give a file path to rename the download.
-`--out` saves the **receipt**, not guest bytes. If it names the download
-(including via a symlink or hard link), `pull` refuses before transferring
-or writing the receipt (exit 1, `SCPFileError`).
+`--out` saves the **receipt**, not guest bytes. Use a separate name, not
+a link to the download or a name differing only in case. `pull` checks
+before transferring and again before writing the receipt. If the paths
+collide or cannot be checked, it skips the receipt (exit 1, `SCPFileError`).
+A missing local path may become a directory during setup, so keep `--out`
+clear of both that path and the guest basename under it.
 
 `push` transfers ONE regular file (archive directories first). A caller error
 — missing local file, a directory, missing remote directory, permission
@@ -297,6 +300,10 @@ A guest with no SFTP server (Dropbear/BusyBox firmware: `sh:
 `sftp-server` is missing, which the client reports only as a bare `scp:
 Connection closed`; an sshd without `Subsystem sftp`) is retried once in the
 legacy protocol (`scp -O`), which such guests speak; nothing to configure.
+Quote upload paths once for the host shell, even with spaces and apostrophes.
+Legacy downloads are staged and only installed if the guest returned the
+exact requested basename. A missing or mismatched file leaves the local
+destination untouched.
 A dropped or refused connection names itself and is not retried. Only when
 the retry fails too is it an error, naming both attempts (exit 1
 `SCPFileError` when the guest has no `scp` either, with a hint to inject one).

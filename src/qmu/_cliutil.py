@@ -35,8 +35,7 @@ from .instance import (
     instance_alive,
     instance_artifacts_lock,
     is_pid_alive,
-    launch_identity,
-    load_instance,
+    owns_instance,
     remove_instance,
     selected_vm_id,
     vm_selector,
@@ -71,12 +70,7 @@ def dispatch_warnings() -> tuple[str, ...]:
 
 
 def _make_ssh(inst: VMInstance) -> SSHClient:
-    # `kvm` is the accel recorded at launch; None (a pre-#39 record) is
-    # unknown and keeps the KVM-sized probe.
-    return SSHClient(
-        port=inst.ssh_port, key_path=inst.ssh_key, user=inst.ssh_user,
-        emulated=getattr(inst, "kvm", None) is False,
-    )
+    return SSHClient.for_instance(inst)
 
 
 def _ssh_user(inst: Any) -> str | None:
@@ -255,8 +249,10 @@ class Result:
     install) and only the exit code remains. A `streamed` Result's text-mode
     stdout payload was already written by the handler as the guest produced
     it (`exec`/`run`/`compile --run` relay output live); render then skips
-    stdout and still writes `notes`/`warnings`. Handlers never write stdout
-    themselves otherwise: `cli.invoke` returns the Result unrendered (the seam
+    stdout and still writes `notes`/`warnings`. A live `delivery_error` is
+    separate from the operation's exit code and warnings: only render knows
+    whether the final NDJSON envelope made it to a file. Handlers never write
+    stdout themselves otherwise: `cli.invoke` returns the Result unrendered (the seam
     for in-process callers) and `cli.main` renders.
     """
 
@@ -271,6 +267,7 @@ class Result:
     refusal: bool = False
     silent: bool = False
     streamed: bool = False
+    delivery_error: str | None = None
 
     @classmethod
     def silent_exit(cls, exit_code: int) -> Result:
@@ -345,20 +342,20 @@ def _prepare_bytes(args: argparse.Namespace, result: Result) -> OutputWriteResul
 def _write_notes(notes: tuple[str | bytes, ...]) -> None:
     if not notes:
         return
-    sys.stderr.flush()
-    err = sys.stderr.buffer
+    err = sys.stderr
     at_line_start = True
     for note in notes:
         if isinstance(note, bytes):
             if note:
-                err.write(note)
+                err.flush()
+                err.buffer.write(note)
                 at_line_start = note.endswith(b"\n")
             continue
         if not at_line_start:
-            err.write(b"\n")
-        err.write(note.encode("utf-8"))
+            err.write("\n")
+        err.write(note)
         if not note.endswith("\n"):
-            err.write(b"\n")
+            err.write("\n")
         at_line_start = True
     err.flush()
 
@@ -415,6 +412,8 @@ def render(args: argparse.Namespace, result: Result, *, dispatched: bool = True)
     fmt = getattr(args, "format", "text")
     written = None
     raw = None
+    diagnostic = result.delivery_error
+    artifact_error = None
     if not result.silent and fmt != "text":
         data = _with_backstop_hint(
             _with_envelope_warnings(result.data, result.warnings), args
@@ -432,18 +431,24 @@ def render(args: argparse.Namespace, result: Result, *, dispatched: bool = True)
                 data, exc, out_path=Path(out) if out is not None else None,
                 operation_exit=result.exit_code, dispatched=dispatched,
             )
+            artifact_error = failure["error"]
             written = OutputWriteResult(render_value(failure, fmt))
     elif not result.silent and not result.refusal and not result.streamed:
-        if result.raw is None:
-            written = _prepare_text(args, result)
-        else:
-            written = _prepare_bytes(args, result)
-            if written is None:
-                raw = result.raw
+        try:
+            if result.raw is None:
+                written = _prepare_text(args, result)
+            else:
+                written = _prepare_bytes(args, result)
+                if written is None:
+                    raw = result.raw
+        except OSError as exc:
+            # The operation has finished. Its diagnostics (including compiler
+            # stderr on an empty stdout result) still belong to the caller.
+            destination = getattr(args, "out", None) or "automatic spill"
+            diagnostic = f"Cannot write {destination}: {exc.strerror or exc}"
 
     # No stream failure may reach the dispatch exception handler: it would
     # render again to the same --out, destroying the completed result (#294).
-    diagnostic = None
     try:
         if written is not None:
             sys.stdout.write(written.rendered)
@@ -454,15 +459,19 @@ def render(args: argparse.Namespace, result: Result, *, dispatched: bool = True)
     except (OSError, ValueError, AttributeError) as exc:
         # Python sets the stream to None if the process inherited a closed fd.
         if _stream_failed(sys.stdout, exc):
-            exit_code = 4
-            diagnostic = f"[qmu] Error: Cannot write stdout: {exc}"
-            if written is not None and written.artifact is not None:
-                diagnostic += f"; result saved to {written.artifact['artifact_path']}"
+            diagnostic = diagnostic or f"Cannot write stdout: {exc}"
+
+    if diagnostic:
+        exit_code = 4
+        diagnostic = f"[qmu] Error: {diagnostic}"
+        if written is not None and written.artifact is not None:
+            diagnostic += f"; result saved to {written.artifact['artifact_path']}"
+        elif artifact_error:
+            # Neither the file nor the inline fallback receipt got through.
+            diagnostic += f"; {artifact_error} (operation exit {result.exit_code})"
 
     try:
-        if diagnostic:
-            sys.stderr.write(diagnostic + "\n")
-        elif written is not None and written.spilled:
+        if not diagnostic and written is not None and written.spilled:
             sys.stderr.write(f"[qmu] Output spilled to {written.artifact['artifact_path']}\n")
         if not result.silent and fmt == "text":
             if result.refusal:
@@ -470,7 +479,9 @@ def render(args: argparse.Namespace, result: Result, *, dispatched: bool = True)
                 sys.stderr.write(f"[qmu] Error: {first}\n")
                 for line in rest:
                     sys.stderr.write(f"[qmu] {line}\n")
-            _write_notes(result.notes)
+            _write_notes((*result.notes, diagnostic) if diagnostic else result.notes)
+        elif diagnostic:
+            sys.stderr.write(diagnostic + "\n")
         for line in result.warnings:
             sys.stderr.write(line)
         sys.stderr.flush()
@@ -802,11 +813,19 @@ def _emit_error(
     fmt = getattr(args, "format", "text") or "text"
     specific = getattr(exc, "hint", None)
     warnings = dispatch_warnings()
+    # A handler can raise after relaying chunks but before _guest_result.
+    # Close its unfinished file and remember a failed stdout even if the fd
+    # now points at /dev/null. The error envelope itself may still be saved.
+    sink = getattr(args, "_stream_sink", None)
+    delivery_error = sink.abort() if sink is not None else None
     if fmt == "text":
         lines = [f"{text_prefix} {exc}\n"]
         if specific and specific not in str(exc):
             lines.append(f"[qmu] Hint: {specific}\n")
-        return render(args, Result.silent_exit(exit_code).warn(*lines, *warnings))
+        return render(args, Result(
+            data=None, silent=True, exit_code=exit_code, warnings=(*lines, *warnings),
+            delivery_error=delivery_error,
+        ))
     payload: dict[str, Any] = {
         "ok": False,
         "error": str(exc),
@@ -827,7 +846,8 @@ def _emit_error(
     if payload.get("hint") is None:
         payload["hint"] = specific or default_hint(type(exc), args)
     return render(
-        args, Result(data=payload, stem="error", warnings=warnings, exit_code=exit_code),
+        args, Result(data=payload, stem="error", warnings=warnings, exit_code=exit_code,
+                     delivery_error=delivery_error),
         dispatched=dispatched,
     )
 
@@ -863,8 +883,8 @@ def _wait_pid_exit(pid: int, timeout: float) -> bool:
 _KILL_GREETING_TIMEOUT = 1.0
 
 
-def _kill_vm(inst: VMInstance, force: bool = False, clean: bool = True) -> None:
-    """Kill a VM instance: QMP quit → SIGTERM → SIGKILL → optional cleanup.
+def _kill_vm(inst: VMInstance, force: bool = False, clean: bool = True) -> bool:
+    """Stop a VM under its name reservation. Return whether we removed its record.
 
     With clean=False, the process is terminated but instance files are left
     in place so the caller can still read .serial.log post-mortem.
@@ -907,9 +927,10 @@ def _kill_vm(inst: VMInstance, force: bool = False, clean: bool = True) -> None:
     if clean:
         # A PID going away does not grant ownership of the name (#290).
         with instance_artifacts_lock():
-            current = load_instance(inst.vm_id)
-            if current is not None and launch_identity(current) == launch_identity(inst):
+            if owns_instance(inst):
                 remove_instance(inst.vm_id)
+                return True
+    return False
 
 
 def _add_top_level_common_opts(parser: argparse.ArgumentParser) -> None:

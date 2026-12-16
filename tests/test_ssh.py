@@ -111,6 +111,35 @@ def test_ssh_and_scp_builders_share_current_bounded_control_options(
             assert not any(option.startswith("Control") for option in options)
 
 
+def test_master_is_shared_by_one_launch_only(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from qmu._cliutil import _make_ssh
+    from qmu.instance import VMInstance
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("QMU_TEMP_DIR", "rt")
+    inst = VMInstance(
+        vm_id="original", pid=123, pid_start="1", qmp_socket="q", ssh_port=2200,
+        ssh_key="key", gdb_port=None, serial_log="serial", kernel="Image",
+        rootfs=None, memory="1G", cpus=1, cmdline="", profile="default", started_at="now",
+    )
+    original = _make_ssh(inst)
+    control = _control_path(original._ssh_base())
+    assert _control_path(original._scp_base()) == control
+    assert _control_path(_make_ssh(replace(inst, guest_epoch_serial_offset=15))._ssh_base()) == control
+    for other in (replace(inst, vm_id="other"), replace(inst, started_at="later")):
+        assert _control_path(_make_ssh(other)._ssh_base()) != control
+    seen = []
+
+    def close(argv, **kwargs):
+        seen.append(_control_path(argv))
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(ssh.subprocess, "run", close)
+    assert original.close_control_master()
+    assert seen == [control]
+
+
 def test_is_ready_probe_never_spawns_a_control_master(tmp_path, monkeypatch):
     """`list`/`status`/launch probe every serving VM on the host; a multiplexed
     probe left a persistent `ssh [mux]` master (ControlPersist 60) per VM —

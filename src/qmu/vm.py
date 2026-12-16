@@ -281,6 +281,11 @@ def _lock_vm_name(vm_id: str, *, wait: bool) -> Iterator[Path]:
     retiring run, on the other hand, must see which launch owns the name
     after any in-flight launch commits or rolls back (#290).
     """
+    if not vm_id or "/" in vm_id or "\x00" in vm_id:
+        raise QMUError(
+            f"Invalid VM name {vm_id!r}: expected a single non-empty filename component.",
+            hint="Choose a name without a directory prefix or slashes.",
+        )
     directory = instances_dir().parent / "launch-locks" / f"{instance_json_path(vm_id).stem}.lock"
     with ExitStack() as cleanup:
         while True:
@@ -1010,12 +1015,12 @@ def launch_vm(
         # A named replacement must free its ports before allocation. Only
         # an auto-SSH name depends on allocation and can change on retry.
         fixed_id = name
-        if not fixed_id and not auto_ssh:
+        if fixed_id is None and not auto_ssh:
             if ssh_port is not None:
                 fixed_id = f"vm-{ssh_port}"
             else:
                 fixed_id = f"vm-{'h' if harness else 'n'}{uuid.uuid4().hex[:8]}"
-        if fixed_id:
+        if fixed_id is not None:
             reserve(fixed_id)
         idir.mkdir(parents=True, exist_ok=True)
 
