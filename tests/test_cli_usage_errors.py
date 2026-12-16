@@ -128,6 +128,41 @@ def test_missing_subcommand_under_json_is_an_envelope(capsys):
     assert payload["error"] == "a subcommand is required"
 
 
+@pytest.mark.parametrize("group", ["config", "snapshot", "rootfs", "cache", "daemon", "mcp", "skill"])
+def test_missing_group_action_uses_that_groups_help(group, capsys):
+    code, help_text, err = _run(["--format", "json", group, "--help"], capsys)
+    assert code == 0 and err == "" and help_text.startswith(f"usage: qmu {group} ")
+    assert cli.main([group]) == 2
+    assert capsys.readouterr() == ("", help_text)
+    for fmt in ("json", "ndjson"):
+        code, out, err = _run(["--format", fmt, group], capsys)
+        assert code == 2 and not err
+        payload = json.loads(out)
+        assert payload["ok"] is False and payload["error_type"] == "UsageError"
+        assert payload["hint"] == f"qmu {group} --help"
+        assert help_text.startswith(payload["usage"])
+        if fmt == "ndjson":
+            assert len(out.splitlines()) == 1
+
+
+@pytest.mark.parametrize(("argv", "hint"), [
+    (["--fo", "ndjson", "config", "bogus"], "qmu config --help"),
+    (["--fo=json", "config", "bogus"], "qmu config --help"),
+    (["--ou", "result.json", "--format=json", "config", "bogus"], "qmu config --help"),
+    (["--o=exec", "--f=json", "confgi"], "qmu --help"),
+    (["--format=json", "confgi"], "qmu --help"),
+    (["version", "--bogus", "--for=json"], "qmu version --help"),
+    (["--fo=json", "status", "--bogus", "--", "--fo=text"], "qmu status --help"),
+])
+def test_usage_error_keeps_renderer_and_only_suggests_real_commands(argv, hint, capsys):
+    code, out, err = _run(argv, capsys)
+    assert code == 2 and err == ""
+    payload = json.loads(out)
+    assert payload["error_type"] == "UsageError"
+    assert payload["hint"] == hint
+    assert _run(hint.split()[1:], capsys)[0] == 0
+
+
 def test_missing_subcommand_in_text_prints_help(capsys):
     rc = cli.main([])
     out, _ = capsys.readouterr()

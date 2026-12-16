@@ -30,7 +30,8 @@ line/scope rules that decide whether `--pattern` can ever match.
   'NOEOL-MARKER$'` → exit 0 with `matched_line: "localhost login:
   NOEOL-MARKER"`. Prefer `echo` with a newline so the match does not depend
   on console idleness. On a stopped VM (explicit `--vm`), the final
-  unterminated line is flushed and can match.
+  unterminated line is flushed and can match. UTF-8 markers match even when
+  the console delivers a character across multiple reads.
 - **Scan scope.** The scan starts at the later of the recorded guest epoch and
   the latest timestamped kernel boot banner (`serial.current_boot_offset`),
   so earlier-boot evidence is excluded even when the reboot was not observed

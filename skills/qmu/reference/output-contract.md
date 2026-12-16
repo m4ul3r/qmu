@@ -42,7 +42,10 @@ object with `"ok": <bool>` — the single, command-agnostic success predicate.
   true`, `hint`): the same shape for both verbs, so a caller branches once.
 - **Usage errors** (exit 2): text prints argparse usage on stderr; a JSON
   format emits `{"ok": false, "error": …, "error_type": "UsageError",
-  "usage": …, "hint": …}` on stdout. `run --harness` is this class.
+  "usage": …, "hint": …}` on stdout. A missing group action (for example
+  `qmu --format json snapshot`) includes that group's usage and help command.
+  An unknown top-level command points to `qmu --help`. Explicit `--help`
+  always prints plain help and exits 0.
 
 **Every `ok: false` envelope carries `hint`**, whichever of the three shapes
 produced it — the next command to run. On an exception path a raise site that
@@ -74,7 +77,7 @@ never for a type default; result-style hints are JSON-only (text mode already
 prints the report and its `[exit code: N]`/follow-up notes).
 
 **`warnings: [str]`** rides in every json/ndjson envelope that has
-something to warn about — launch-time lints, the debugger-coherence warnings
+something to warn about — boot warnings from `launch` and `run`, the debugger-coherence warnings
 (`snapshot save`/`load`, `qmp`/`monitor system_reset`, a guest reboot the
 next command on a `--gdb` VM announces once, `kill` with a stranded pry
 bridge; after a load or reset under qmu's own bridge, a teardown or

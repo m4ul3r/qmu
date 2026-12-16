@@ -84,7 +84,6 @@ from .._cliutil import (
     Result,
     _add_common_opts,
     _refusal,
-    _make_group_help_handler,
     _make_ssh,
     _preflight_ssh_guest,
     _require_ssh,
@@ -276,7 +275,7 @@ class _SaveStop:
 
 def _add_snapshot(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser("snapshot", help="VM snapshot management")
-    p.set_defaults(handler=_make_group_help_handler(p))
+    p.set_defaults(group_parser=p)
     sp = p.add_subparsers(dest="snapshot_cmd")
 
     s = sp.add_parser("save", help="Save a snapshot")

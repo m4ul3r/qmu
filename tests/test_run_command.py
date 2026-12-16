@@ -27,7 +27,7 @@ import pytest
 
 from qmu import cli
 from qmu.commands import guest, lifecycle, run
-from qmu.instance import VMInstance, save_instance
+from qmu.instance import QMUError, VMInstance, save_instance
 from qmu.ssh import PROBE_AUTH_FAILED, GuestText, SSHAborted, SSHAuthError, SSHError
 
 # Captured before any test stubs it: the fixture replaces this seam with a
@@ -255,8 +255,13 @@ def test_refused_login_after_cleanup_has_no_kill_step(harness, capsys, at_boot):
         "login refused", user="root", key_path=state["inst"].ssh_key
     )
 
-    assert cli.main(_argv("--format", "json", "--ssh-timeout", "0", "id")) == 4
-    payload = json.loads(capsys.readouterr().out)
+    assert cli.main(_argv(
+        "--format", "json", "--ssh-timeout", "0", "--append", "kasan.faul=panic", "id"
+    )) == 4
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    (warning,) = payload["warnings"]
+    assert "kasan.faul" in warning and captured.err.count(warning) == 1
     assert state["kills"] == [False] and payload["ssh_status"] == "auth-failed"
     assert "[ssh]" in payload["hint"] and "qmu kill" not in payload["hint"]
 
@@ -515,6 +520,110 @@ def test_json_envelope_identifies_the_vm_and_its_fate(harness, capsys):
     # L1 booleans present on every path.
     assert payload["ssh_error"] is False
     assert payload["crash_detected"] is False
+    assert "warnings" not in payload
+    assert payload["unknown_kernel_params"] == []
+
+
+@pytest.mark.parametrize("ready, keep", [(True, False), (False, False), (False, True)])
+def test_run_reports_dropped_boot_params_once(harness, tmp_path, capsys, ready, keep):
+    install, state = harness
+    install(ready=ready, run_result=(0, "out", "err"))
+    cfg = tmp_path / "qmu.toml"
+    cfg.write_text('[boot]\ncmdline = "console=ttyS0 root=/dev/sda quiet loglevel=4"\n')
+
+    rc = cli.main(_argv(
+        "--config", str(cfg), "--format", "json", "--profile", "exploit-dev",
+        "--ssh-timeout", "0", *(["--keep"] if keep else []), "--", "id",
+    ))
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert rc == (0 if ready else 124)
+    assert payload["ok"] is ready
+    assert state["kills"] == ([] if keep else [ready])
+    (warning,) = payload["warnings"]
+    assert "--profile exploit-dev overrides" in warning
+    assert "dropped: quiet loglevel=4" in warning
+    assert captured.err.count("dropped: quiet loglevel=4") == 1
+    if ready:
+        assert (payload["stdout"], payload["stderr"]) == ("out", "err")
+    else:
+        assert payload["timed_out"] is True
+        assert payload["unknown_kernel_params"] is None
+        assert payload["unknown_kernel_params_by_source"] is None
+
+
+@pytest.mark.parametrize("operator", [[], ["qontypo=banana"]])
+def test_run_ranks_unknown_params_before_guest_output(harness, capsys, operator):
+    install, _ = harness
+    params = ["apparmor=0", *operator]
+    install(
+        serial_text=f'[ 0.1] Unknown kernel command line parameters "{" ".join(params)}", '
+                    'will be passed to user space.\n',
+        append_on_run='[ 1.2] Unknown kernel command line parameters "late=1", '
+                      'will be passed to user space.\n',
+        run_result=(7, "", "guest stderr"),
+    )
+    flags = ["--append", operator[0]] if operator else []
+    assert cli.main(_argv("--format", "json", *flags, "false")) == 1
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["exit_code"] == 7 and payload["stderr"] == "guest stderr"
+    assert payload["unknown_kernel_params"] == params
+    assert payload["unknown_kernel_params_by_source"] == {
+        "operator": operator, "profile": ["apparmor=0"],
+    }
+    assert "apparmor=0" not in captured.err
+    assert captured.err.count("qontypo=banana") == len(operator)
+    assert "warnings" not in payload
+
+
+def test_run_credits_the_profile_in_the_explicit_config(harness, tmp_path, capsys):
+    install, _ = harness
+    install(serial_text=(
+        '[ 0.1] Unknown kernel command line parameters "project_only=1 apparmor=0", '
+        'will be passed to user space.\n'
+    ))
+    cfg = tmp_path / "custom.toml"
+    cfg.write_text('[profiles.exploit-dev]\ncmdline = "console=ttyS0 root=/dev/sda project_only=1"\n')
+    assert cli.main(_argv(
+        "--config", str(cfg), "--format", "json", "--append", "apparmor=0", "id"
+    )) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["unknown_kernel_params_by_source"] == {
+        "profile": ["project_only=1"], "operator": ["apparmor=0"],
+    }
+    assert "project_only=1" not in captured.err and "apparmor=0" in captured.err
+
+
+def test_run_reports_skipped_global_config_once(harness, tmp_path, monkeypatch, capsys):
+    install, _ = harness
+    install()
+    monkeypatch.setenv("QMU_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "config.toml").write_text('[machine]\nmemroy = "2G"\n')
+    assert cli.main(_argv("--format", "json", "id")) == 0
+    captured = capsys.readouterr()
+    (warning,) = json.loads(captured.out)["warnings"]
+    assert "ignoring global config" in warning and "memroy" in warning
+    assert captured.err.count("ignoring global config") == 1
+
+
+def test_failed_run_launch_keeps_lint_and_startup_notes(harness, monkeypatch, capsys):
+    install, state = harness
+    install()
+    note = "Waited 2.0s for the port-allocation lock"
+
+    def fail(**kwargs):
+        kwargs["notes"].append(note)
+        raise QMUError("failed to start", vm_id="run-vm")
+
+    monkeypatch.setattr(run, "launch_vm", fail)
+    assert cli.main(_argv("--format", "json", "--append", "kasan.faul=panic", "id")) == 1
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["vm_id"] == "run-vm" and not state["kills"]
+    lint, startup = payload["warnings"]
+    assert "kasan.faul" in lint and startup == note
+    assert captured.err.count(lint) == captured.err.count(note) == 1
 
 
 def test_json_envelope_on_a_crash_reports_preserved_state(harness, capsys):

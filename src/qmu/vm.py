@@ -16,7 +16,7 @@ from difflib import get_close_matches
 from pathlib import Path
 from typing import Any
 
-from .config import FORWARD_SPEC_HINT, QMUConfig, parse_forward_spec
+from .config import FORWARD_SPEC_HINT, MAX_PORT, QMUConfig, parse_forward_spec
 from .instance import QMUError, VMInstance, list_instances, proc_pid_start, save_instance, vm_selector
 from .paths import instances_dir, qmp_socket_path, qemu_log_path, serial_log_path
 from .qemu import native_passt_problem, probe_qemu_netdevs
@@ -356,8 +356,13 @@ def find_free_port(start: int, max_tries: int = 100, exclude: Collection[int] = 
     `exclude` carries the ports this launch already picked but QEMU has not
     bound yet, which a probe alone would report free.
     """
-    for offset in range(max_tries):
-        port = start + offset
+    if not 1 <= start <= MAX_PORT:
+        raise QMUError(
+            f"Invalid starting TCP port: {start}",
+            hint=f"choose a port in range 1-{MAX_PORT}",
+        )
+    last = min(start + max_tries - 1, MAX_PORT)
+    for port in range(start, last + 1):
         if port in exclude:
             continue
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -366,7 +371,11 @@ def find_free_port(start: int, max_tries: int = 100, exclude: Collection[int] = 
                 return port
             except OSError:
                 continue
-    raise QMUError(f"No free port found in range {start}-{start + max_tries - 1}")
+    raise QMUError(
+        f"No free port found in range {start}-{last}",
+        hint="check `ss -ltnp` and `qmu list` for claimed ports, or change "
+             "[ssh] port_start (SSH and auto forwards) or [gdb] port_start (GDB)",
+    )
 
 
 def _resolve_forwards(
@@ -427,7 +436,7 @@ def _bind_forward_ports(
     for forward in forwards:
         port = forward["host_port"]
         if port is None:
-            port = find_free_port(start, exclude=taken)
+            port = _allocate_port(start, taken)
         else:
             if port in taken:
                 raise QMUError(
@@ -446,7 +455,7 @@ def _bind_forward_ports(
                         hint="check `ss -ltnp` for the listener, pick another host "
                              "port, or pass a bare GPORT to auto-allocate",
                     ) from exc
-        taken.add(port)
+            taken.add(port)
         resolved.append({**forward, "host_port": port})
     return resolved
 
@@ -469,14 +478,9 @@ def _recorded_ports() -> set[int]:
 
 
 def _allocate_port(start: int, taken: set[int]) -> int:
-    """`find_free_port` from `start`, skipping ports a live record claims."""
-    port = find_free_port(start)
-    for _ in range(len(taken)):
-        if port not in taken:
-            break
-        port = find_free_port(port + 1)
-    if port in taken:
-        raise QMUError(f"No unclaimed free port found from {start}")
+    """Reserve a port for this attempt, skipping live and earlier claims."""
+    port = find_free_port(start, exclude=taken)
+    taken.add(port)
     return port
 
 
@@ -883,27 +887,22 @@ def launch_vm(
         try:
             if auto_ssh or auto_gdb or forwards:
                 port_lock.acquire()
-                # Ports a live VM of this cache recorded are taken even when
-                # nothing listens on them yet: a VM retained with its QMP
-                # handshake pending may not have bound its hostfwd (#157).
+                # Rebuild the claims on every retry: only pinned ports carry
+                # over. QEMU has not bound any of this attempt's ports yet.
                 taken = _recorded_ports()
-            if auto_ssh:
-                ssh_port = _allocate_port(config.ssh_port_start, taken)
-            if auto_gdb:
-                gdb_port = _allocate_port(config.gdb_port_start, taken)
-            # Forwards after SSH/GDB: an auto host port must skip the ports
-            # this launch just picked (QEMU has not bound them yet) and every
-            # port a live VM's record claims. Forwards hold the lock, so
-            # `taken` exists whenever there are any.
-            resolved_forwards = (
-                _bind_forward_ports(
-                    forwards,
-                    start=config.ssh_port_start,
-                    taken=taken | {p for p in (ssh_port, gdb_port) if p is not None},
+                if not auto_ssh and ssh_port is not None:
+                    taken.add(ssh_port)
+                if not auto_gdb and gdb_port is not None:
+                    taken.add(gdb_port)
+                if auto_ssh:
+                    ssh_port = _allocate_port(config.ssh_port_start, taken)
+                if auto_gdb:
+                    gdb_port = _allocate_port(config.gdb_port_start, taken)
+                resolved_forwards = _bind_forward_ports(
+                    forwards, start=config.ssh_port_start, taken=taken,
                 )
-                if forwards
-                else []
-            )
+            else:
+                resolved_forwards = []
 
             if name:
                 vm_id = name

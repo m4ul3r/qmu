@@ -7,6 +7,7 @@ serial bytes during the operation and raise structured `SSHError` evidence.
 from __future__ import annotations
 
 import json
+import shlex
 
 import pytest
 
@@ -72,7 +73,7 @@ def _install_transfer(
     operation: str,
     initial_serial: str = "boot ok\n",
     append_text: str = "",
-    failure: SSHError | None = None,
+    failure: SSHError | SCPFileError | None = None,
     forbid_extract: bool = False,
 ):
     serial = tmp_path / "xfer-vm.serial.log"
@@ -141,7 +142,7 @@ def test_transfer_local_validation_is_exit1_without_crash_claim(
     missing = tmp_path / "missing.bin"
     failure = SCPFileError(
         f"Local file not found: {missing}",
-        hint=f"Check the local path: ls -l {missing}",
+        hint=f"Check the local path: ls -l -- {missing}",
     )
     _install_transfer(
         monkeypatch,
@@ -159,7 +160,7 @@ def test_transfer_local_validation_is_exit1_without_crash_claim(
         assert captured.out == ""
         assert captured.err == (
             f"[qmu] Error: Local file not found: {missing}\n"
-            f"[qmu] Hint: Check the local path: ls -l {missing}\n"
+            f"[qmu] Hint: Check the local path: ls -l -- {missing}\n"
         )
         return
     if fmt == "ndjson":
@@ -168,7 +169,7 @@ def test_transfer_local_validation_is_exit1_without_crash_claim(
     assert payload["ok"] is False
     assert payload["error_type"] == "SCPFileError"
     assert payload["error"] == f"Local file not found: {missing}"
-    assert payload["hint"] == f"Check the local path: ls -l {missing}"
+    assert payload["hint"] == f"Check the local path: ls -l -- {missing}"
     # #159: a caller error still names the VM, as the success envelope does.
     assert payload["vm_id"] == "xfer-vm"
     assert "crash" not in payload
@@ -176,24 +177,37 @@ def test_transfer_local_validation_is_exit1_without_crash_claim(
     assert "ssh_error" not in payload
 
 
-@pytest.mark.parametrize("operation", ["push", "pull"])
+def _guest_argv(suggestion, vm_id):
+    """Follow a hint through the host shell, qmu's parser and the guest shell."""
+    command = shlex.split(suggestion[suggestion.index("qmu exec "):])
+    args = cli.build_parser().parse_args(command[1:])
+    assert args.vm == vm_id
+    return shlex.split(guest._join_exec_command(args.command))
+
+
 @pytest.mark.parametrize(
-    "stderr",
-    ["No such file or directory", "Permission denied"],
+    ("operation", "reason", "remote", "target"),
+    [
+        ("push", "No such file or directory", "/tmp/Jo's folder/", "/tmp/Jo's folder"),
+        ("push", "No such file or directory", "--out/sample", "--out"),
+        ("push", "Permission denied", "/root/payload.bin", "/root"),
+        ("push", "Not a directory", "bare name", "."),
+        ("pull", "No such file or directory", "/tmp/Jo's résumé", "/tmp/Jo's résumé"),
+        ("pull", "Permission denied", "--help", "--help"),
+        ("pull", "Is a directory", "open local sample", "open local sample"),
+    ],
 )
 @pytest.mark.parametrize("fmt", ["json", "ndjson"])
 def test_transfer_remote_filesystem_failure_is_operational_exit1(
-    monkeypatch, tmp_path, capsys, operation, stderr, fmt
+    monkeypatch, tmp_path, capsys, operation, reason, remote, target, fmt
 ):
     """scp's file-level refusal on a working connection keeps its wording."""
     local = str(tmp_path / "payload.bin")
-    remote = "/root/payload.bin"
+    stderr = f'scp: open remote "{remote}": {reason}'
     (tmp_path / "payload.bin").write_bytes(b"data")
-    message = (
-        f"SCP {operation} failed: {stderr}"
-    )
+    message = f"SCP {operation} failed: {stderr}"
     failure = SCPFileError(message, returncode=1, stderr=stderr)
-    _install_transfer(
+    _, inst, _ = _install_transfer(
         monkeypatch,
         tmp_path,
         operation=operation,
@@ -202,41 +216,58 @@ def test_transfer_remote_filesystem_failure_is_operational_exit1(
         forbid_extract=True,
     )
 
-    rc = _run_transfer(operation, fmt, local, remote)
-    out = capsys.readouterr().out
-    payload = json.loads(out)
-
-    # The hint names the guest path, never the host-environment generic: scp's
-    # non-255 exit proves the connection worked and the path did not.
-    if operation == "push" and stderr == "No such file or directory":
-        hint = (
-            "The guest directory must exist: qmu exec --vm xfer-vm 'ls -ld /root'; "
-            "create it first with qmu exec --vm xfer-vm 'mkdir -p /root'"
-        )
-    elif operation == "push":
-        hint = (
-            "Check ownership/mode on the guest path: qmu exec --vm xfer-vm "
-            "'ls -ld /root'"
-        )
-    elif stderr == "No such file or directory":
-        hint = (
-            "Check the guest file exists: qmu exec --vm xfer-vm "
-            "'ls -l /root/payload.bin'; and that the local destination "
-            "directory exists"
-        )
-    else:
-        hint = (
-            "Check ownership/mode on the guest path: qmu exec --vm xfer-vm "
-            "'ls -l /root/payload.bin'; and that the local destination is writable"
-        )
+    inst.vm_id = "-Sam's guest" if operation == "push" else "daily check"
+    paths = [local, remote] if operation == "push" else [remote, local]
+    rc = cli.main(["--format", fmt, operation, f"--vm={inst.vm_id}", "--", *paths])
+    payload = json.loads(capsys.readouterr().out)
+    hint = payload.pop("hint")
     assert rc == 1
     assert payload == {
         "ok": False,
-        "vm_id": "xfer-vm",
+        "vm_id": inst.vm_id,
         "error": message,
         "error_type": "SCPFileError",
-        "hint": hint,
     }
+    inspect, _, followup = hint.partition("; ")
+    mode = "-ld" if operation == "push" else "-l"
+    assert _guest_argv(inspect, inst.vm_id) == ["ls", mode, "--", target]
+    if reason == "Permission denied":
+        assert "ownership/mode" in inspect
+    if operation == "push" and reason == "No such file or directory":
+        assert _guest_argv(followup, inst.vm_id) == ["mkdir", "-p", "--", target]
+    elif operation == "pull" and reason != "Is a directory":
+        assert "local destination" in followup
+
+
+@pytest.mark.parametrize(
+    ("operation", "local", "reason"),
+    [
+        ("pull", "./Jo's results/", "Is a directory"),
+        ("pull", "--out", "Permission denied"),
+        ("pull", "./missing folder/out", "No such file or directory"),
+        ("push", "-Jo's input", "Permission denied"),
+    ],
+)
+def test_open_local_points_at_host_not_guest(
+    monkeypatch, tmp_path, capsys, operation, local, reason
+):
+    remote = "/tmp/guest sample"
+    stderr = f'scp: open local "{local}": {reason}'
+    failure = SCPFileError(f"SCP {operation} failed: {stderr}", returncode=1, stderr=stderr)
+    _, inst, _ = _install_transfer(monkeypatch, tmp_path, operation=operation, failure=failure)
+    paths = [local, remote] if operation == "push" else [remote, local]
+    rc = cli.main(["--format", "json", operation, "--", *paths])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert rc == 1
+    assert payload["error_type"] == "SCPFileError"
+    assert payload["vm_id"] == inst.vm_id
+    assert payload["error"] == str(failure)
+    hint = payload["hint"]
+    assert "qmu exec" not in hint and remote not in hint
+    assert ("local destination" if operation == "pull" else "local source") in hint
+    mode = "-ld" if operation == "pull" else "-l"
+    assert shlex.split(hint.split(": ", 1)[1]) == ["ls", mode, "--", local]
 
 
 @pytest.mark.parametrize("operation", ["push", "pull"])

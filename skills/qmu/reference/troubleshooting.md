@@ -89,6 +89,9 @@ its values are applied. Malformed TOML, unknown keys, misplaced keys, wrong
 section shapes, and wrong value types fail with the source path and offending
 key. Flat `arch`, `rootfs`, or `ssh_key` entries are invalid and the error
 names the canonical destination (`[machine] arch`, `[drive] rootfs`, `[ssh] key`).
+Both `[ssh] port_start` and `[gdb] port_start` must be integers from 1 to
+65535. If every candidate through 65535 is busy or reserved, choose a lower
+starting port or free a port in the range.
 
 Each layer may be empty or partial. `[drive]` and `[ssh]` are not universally
 required: another layer or CLI flags may provide their values, and harness mode

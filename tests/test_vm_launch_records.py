@@ -106,7 +106,7 @@ def healthy_qemu(monkeypatch):
         qmp_socket_path(vm_id).write_text("sock")
         return FakeProcess(pid=4242)
 
-    def fake_find_free_port(start, max_tries=100):
+    def fake_find_free_port(start, max_tries=100, exclude=()):
         allocated.append(start)
         return start + 5
 
@@ -391,6 +391,64 @@ def test_missing_rootfs_and_key_errors_name_resolved_path_and_source(tmp_path):
         f"SSH key not found: {tmp_path / 'missing_key'} "
         "(from [ssh] key in config: /work/cfg.toml)"
     )
+
+
+@pytest.mark.parametrize(
+    "argv, probes",
+    [
+        (["launch"], [65535]),
+        (["run", "--", "true"], [65535]),
+        (["launch", "--gdb"], [65535]),
+        (["launch", "--forward", "80"], [65535]),
+        (["launch", "--ssh-port", "65535", "--gdb"], []),
+        (["launch", "--gdb", "--gdb-port", "65535"], []),
+    ],
+)
+def test_last_port_busy_or_claimed_is_operational_exhaustion(
+    tmp_path, boot_files, monkeypatch, capsys, argv, probes
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "qmu.toml").write_text(
+        '[boot]\nkernel = "bzImage"\n[drive]\nrootfs = "rootfs.img"\n'
+        '[ssh]\nkey = "id_ed25519"\nport_start = 65535\n[gdb]\nport_start = 65535\n'
+    )
+    attempted = []
+
+    def bind(sock, address):
+        attempted.append(address[1])
+        # With GDB or a forward, SSH gets the port and the second
+        # allocation must see that claim even before QEMU has bound it.
+        if "--gdb" not in argv and "--forward" not in argv:
+            raise OSError("Address already in use")
+
+    monkeypatch.setattr(socket.socket, "bind", bind)
+    monkeypatch.setattr(
+        vm_module.subprocess, "Popen", lambda *a, **kw: pytest.fail("unexpected spawn")
+    )
+    rc = cli.main(["--format", "json", *argv])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 1 and payload["ok"] is False
+    assert payload["error_type"] == "QMUError"
+    assert "No free port" in payload["error"] and "65535-65535" in payload["error"]
+    assert "port_start" in payload["hint"]
+    assert attempted == probes
+
+
+def test_port_scan_includes_last_port_but_skips_live_claims(monkeypatch):
+    attempted = []
+
+    def bind(sock, address):
+        attempted.append(address[1])
+        if address[1] == 65534:
+            raise OSError("Address already in use")
+
+    monkeypatch.setattr(socket.socket, "bind", bind)
+    assert vm_module.find_free_port(65534) == 65535
+    assert attempted == [65534, 65535]
+    attempted.clear()
+    with pytest.raises(QMUError, match="65534-65535"):
+        vm_module._allocate_port(65534, {65535})
+    assert attempted == [65534]
 
 
 # ---------------------------------------------------------------------------

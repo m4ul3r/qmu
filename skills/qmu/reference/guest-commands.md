@@ -186,6 +186,9 @@ run executes a guest command over SSH; for boot-and-die kernels use launch
 | `4` | sshd answered and refused the `[ssh] user`/key (`error_type: "SSHAuthError"`, `ssh_status: "auth-failed"`; within ~5 s, not after `--ssh-timeout`) |
 | `124` | guest never answered SSH within `--ssh-timeout`, or the command outran `--timeout` |
 
+Boot warnings, including parameters dropped by `--profile`, appear in
+`warnings[]` even if boot fails. They are not part of the guest's `stderr`.
+
 A clean run prints exactly what `exec` prints. An ordinary guest exit, even
 non-zero, leaves no VM (`vm_state: "reaped"`). Check `exit_code` and `stderr`;
 use `--keep` on a future run for live inspection. With `--keep`, check
@@ -262,6 +265,9 @@ bare `SSHAborted`/exit 4. The same rule covers every watched SSH step of
 `compile` (source push, in-guest `gcc`, host-build delivery and `chmod`). An
 scp *timeout* with no fresh panic stays 4 `SSHError`; a halted vCPU is the
 paused envelope, exit 1. All carry `vm_id`.
+If `pull` reports `open local`, check the destination on the host. For
+guest-side failures, the suggested `qmu exec` command preserves pathnames
+containing spaces and apostrophes.
 
 A guest with no SFTP server (Dropbear/BusyBox firmware: `sh:
 /usr/libexec/sftp-server: No such file or directory`; an OpenSSH sshd whose
