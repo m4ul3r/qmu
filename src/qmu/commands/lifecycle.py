@@ -234,9 +234,8 @@ _CONSEQUENTIAL_DROPS = {
     "nokaslr": "every kernel address changes; hardcoded offsets will be wrong",
     "init": "the guest runs its default init, not your harness script",
     "root": "the guest may stall in initramfs",
-    "rw": "the guest root mounts read-only; writes from your exploit or harness "
-          "fail with EROFS",
-    "ro": "the guest root mounts writable, so the image is no longer protected",
+    "rw": "it requested a read-write initial root mount; userspace can remount it",
+    "ro": "it requested a read-only initial root mount; userspace can remount it",
     "kasan.fault": "KASAN will no longer panic on first fault",
     "panic_on_warn": "a WARNING will no longer stop the run",
     "oops": "an Oops will no longer panic, so a corrupted kernel reads as a clean run",
@@ -245,7 +244,7 @@ _CONSEQUENTIAL_DROPS = {
 
 
 def _warn_profile_override_drops(
-    config: Any, append: str | None, prep: _BootPrep
+    config: QMUConfig, append: str | None, prep: _BootPrep
 ) -> None:
     """Name the params a CLI --profile is about to discard.
 
@@ -264,14 +263,11 @@ def _warn_profile_override_drops(
         if token.split("=", 1)[0] not in kept
     ]
 
-    _boot_stderr(
-        f"[qmu] --profile {config.profile} overrides the [boot] cmdline in "
-        f"qmu.toml for this launch.\n"
-    )
     summary = (
-        f"--profile {config.profile} overrides the [boot] cmdline in qmu.toml "
-        "for this launch"
+        f"--profile {config.profile} overrides the [boot] cmdline from "
+        f"{config.source_layer('cmdline')} for this launch"
     )
+    _boot_stderr(f"[qmu] {summary}.\n")
     if not dropped:
         _note(prep, summary)
         return

@@ -66,8 +66,10 @@ outcome: a guest exit N → `see stderr; qmu exec --vm X 'dmesg | tail -n 30'`
 a guest `--timeout` → raise it, `crash` with no current report → `qmu log --vm
 X --tail 200` / `qmu crash --vm X --full-history`, `doctor` unhealthy → the
 failing rows and their per-row `hint`s, `wait` timeout → raise `--timeout` /
-`qmu log --vm X --tail 50`, `compile` failure → `compile_stderr` /
-`--cflags`/`--host-build`, `prune --orphans` kill failure → the pid and `ps`.
+`qmu log --vm X --tail 50`, `compile` failure → check `compile_stderr` and
+adjust `--cflags` or `--cc`. If the guest lacks a compiler, use `--host`
+without `--cc` so qmu selects a host toolchain for the guest architecture.
+For a `prune --orphans` kill failure the hint names the pid and `ps`.
 None of these send you to `qmu doctor`: it checks the host, not the guest or
 the caller's arguments. The renderer backstops any `ok: false` that reached it
 without a hint with the neutral `qmu status --vm X; qmu log --vm X --tail 50`

@@ -14,20 +14,21 @@ Companion to `skill://qmu`.
   the config line).
 - An explicit CLI `--profile` beats that config cmdline — otherwise `--profile
   exploit-test` would be a silent no-op in any project whose config sets a
-  cmdline — and says so on stderr, listing every dropped param and calling out
-  the ones that silently invalidate work:
+  cmdline — and names the file that supplied `[boot] cmdline` on stderr and
+  in `warnings[]`. For example, with an alternate config:
 
 ```
-[qmu] --profile exploit-test overrides the [boot] cmdline in qmu.toml for this launch.
-[qmu]   dropped: nokaslr rw slub_debug=- init=/init.sh
+[qmu] --profile exploit-test overrides the [boot] cmdline from --config /work/custom.toml for this launch.
+[qmu]   dropped: nokaslr rw init=/init.sh
 [qmu]   note: 'nokaslr' is gone — every kernel address changes; hardcoded offsets will be wrong
+[qmu]   note: 'rw' is gone — it requested a read-write initial root mount; userspace can remount it
 [qmu]   note: 'init=/init.sh' is gone — the guest runs its default init, not your harness script
 [qmu]   re-add any you still need with --append.
 ```
 
-  Re-add them with `--append` in the same launch. `nokaslr` is the one to
-  watch: a final-validation run under `--profile exploit-test` is exactly when
-  you least want KASLR quietly back on.
+  Restore needed parameters with `--append` in the same launch. `rw` and `ro`
+  request an initial root mount mode, not the final state. Check the current
+  options in the guest with `findmnt -no OPTIONS /`.
 - CLI `--cmdline` wins over both. When a full override applies, `qmu status`
   text marks the profile `(NOT applied — cmdline was overridden)` and JSON
   carries the bare `profile` name with `profile_applied: false`.

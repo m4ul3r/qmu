@@ -228,22 +228,34 @@ def test_prune_all_on_a_truly_empty_cache_keeps_the_plain_message(
 # ---------------------------------------------------------------------------
 
 
-def test_dropped_rw_explains_the_read_only_root(tmp_path, monkeypatch, capsys):
-    """Measured: root mounts ro and writes fail EROFS — same class as init=."""
-    cfg = tmp_path / "qmu.toml"
-    cfg.write_text(
-        '[boot]\nkernel = "./bzImage"\n'
-        'cmdline = "console=ttyS0 root=/dev/sda rw"\n'
-    )
+@pytest.mark.parametrize("mode,access", [("rw", "read-write"), ("ro", "read-only")])
+@pytest.mark.parametrize("restore", [False, True])
+def test_override_names_inherited_cmdline_and_distinguishes_initial_root_mount(
+    tmp_path, monkeypatch, capsys, mode, access, restore
+):
+    # The alternate config sets the kernel, but inherits [boot] cmdline.
+    monkeypatch.setenv("QMU_CONFIG_DIR", str(tmp_path))
+    global_cfg = tmp_path / "config.toml"
+    global_cfg.write_text(f'[boot]\ncmdline = "console=ttyS0 root=/dev/sda {mode}"\n')
+    cfg = tmp_path / "custom.toml"
+    cfg.write_text('[boot]\nkernel = "./bzImage"\n')
     monkeypatch.setattr(lifecycle, "load_instance", lambda name: None)
     monkeypatch.setattr(lifecycle, "launch_vm", lambda **kw: _instance())
 
-    cli.main(["launch", "--config", str(cfg), "--harness",
-              "--profile", "exploit-test"])
-
-    err = capsys.readouterr().err
-    assert "'rw' is gone" in err
-    assert "EROFS" in err
+    assert cli.main([
+        "--format", "json", "launch", "--config", str(cfg), "--harness",
+        "--profile", "exploit-test", *(["--append", mode] if restore else []),
+    ]) == 0
+    captured = capsys.readouterr()
+    (warning,) = json.loads(captured.out)["warnings"]
+    for message in (warning, captured.err):
+        assert f"overrides the [boot] cmdline from global {global_cfg.resolve()}" in message
+        if restore:
+            assert "dropped:" not in message and "remount" not in message
+        else:
+            assert f"'{mode}' is gone" in message
+            assert f"{access} initial root mount" in message
+            assert "userspace can remount" in message
 
 
 # ---------------------------------------------------------------------------

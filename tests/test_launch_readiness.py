@@ -251,7 +251,10 @@ def test_launch_json_carries_warnings_config_sources_and_replaced(
     assert f"[qmu] config: {tmp_path.resolve() / 'qmu.toml'}" in output.err
     assert payload["replaced"] is None
     warnings = payload["warnings"]
-    assert any("--profile exploit-test overrides" in w and "nokaslr" in w for w in warnings)
+    project = tmp_path.resolve() / "qmu.toml"
+    origin = f"--profile exploit-test overrides the [boot] cmdline from project {project}"
+    assert any(origin in w and "nokaslr" in w for w in warnings)
+    assert origin in output.err
     assert any("kasan.faul" in w and "kasan.fault" in w for w in warnings)
     # stderr still carries the text form of each
     assert "dropped: nokaslr" in output.err
