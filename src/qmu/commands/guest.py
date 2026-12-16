@@ -1851,12 +1851,13 @@ def _handle_compile(args: argparse.Namespace) -> Result:
         result["hint"] = (
             f"The compiler exited {rc} {where} — fix the errors in "
             "compile_stderr; pass --cflags/--cc to change the build line"
-        )
-        if not args.host_build:
-            result["hint"] += (
-                ". If the guest compiler is unavailable, use --host without --cc "
-                "to select a host toolchain and push the binary"
+            + (
+                ""
+                if args.host_build
+                else ". If the guest compiler is unavailable, use --host without --cc "
+                     "to select a host toolchain and push the binary"
             )
+        )
         return Result(
             data=result,
             text=f"Compilation failed {where}:\n{str(result['compile_stderr']).strip()}",
