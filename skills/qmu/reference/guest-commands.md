@@ -267,7 +267,8 @@ scp *timeout* with no fresh panic stays 4 `SSHError`; a halted vCPU is the
 paused envelope, exit 1. All carry `vm_id`.
 If `pull` reports `open local`, check the destination on the host. For
 guest-side failures, the suggested `qmu exec` command preserves pathnames
-containing spaces and apostrophes.
+containing spaces and apostrophes. Quote `~` and `~/…` on the host to refer
+to the guest login directory; the suggested commands use `.` for that directory.
 
 A guest with no SFTP server (Dropbear/BusyBox firmware: `sh:
 /usr/libexec/sftp-server: No such file or directory`; an OpenSSH sshd whose

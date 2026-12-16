@@ -209,6 +209,12 @@ def test_argv_bad_flag_is_a_usage_error_result():
     assert overridden == env
 
 
+def test_argv_ambiguous_prefix_keeps_managed_usage_error():
+    env = _call("qmu_argv", {"argv": ["launch", "--fo", "text", "--format=text"]}).structured_content
+    assert env["qmu_exit"] == 2 and env["error_type"] == "UsageError"
+    assert "ambiguous option" in env["error"]
+
+
 def test_missing_command_keeps_a_managed_usage_error():
     env = _call("qmu_argv", {"argv": ["--format", "text"]}).structured_content
     assert env["qmu_exit"] == 2 and env["error_type"] == "UsageError"

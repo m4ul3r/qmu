@@ -353,18 +353,20 @@ def find_free_port(start: int, max_tries: int = 100, exclude: Collection[int] = 
     *concurrent qmu launches* that window is closed by `PortAllocationLock`,
     which `launch_vm` holds from this probe until QEMU has bound; callers
     outside the lock must be prepared for a launch-time bind failure.
-    `exclude` carries the ports this launch already picked but QEMU has not
-    bound yet, which a probe alone would report free.
+    Recorded reservations are skipped without spending any of the
+    `max_tries` bind attempts. The scan never wraps past port 65535.
     """
     if not 1 <= start <= MAX_PORT:
         raise QMUError(
             f"Invalid starting TCP port: {start}",
             hint=f"choose a port in range 1-{MAX_PORT}",
         )
-    last = min(start + max_tries - 1, MAX_PORT)
-    for port in range(start, last + 1):
+    port = start - 1
+    while port < MAX_PORT and max_tries > 0:
+        port += 1
         if port in exclude:
             continue
+        max_tries -= 1
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             try:
                 s.bind(("127.0.0.1", port))
@@ -372,7 +374,7 @@ def find_free_port(start: int, max_tries: int = 100, exclude: Collection[int] = 
             except OSError:
                 continue
     raise QMUError(
-        f"No free port found in range {start}-{last}",
+        f"No free port found in range {start}-{port}",
         hint="check `ss -ltnp` and `qmu list` for claimed ports, or change "
              "[ssh] port_start (SSH and auto forwards) or [gdb] port_start (GDB)",
     )
@@ -778,13 +780,15 @@ def launch_vm(
     net_backend: str | None = None,
     harness: bool = False,
     notes: list[str] | None = None,
+    report_retention: bool = True,
     before_start: Callable[[Path | None], None] | None = None,
 ) -> VMInstance:
     """Launch a QEMU VM and return the instance.
 
     `notes`, when given, collects what a successful launch wants the caller
     to report alongside the instance (the first-QMP-connect retry note); the
-    CLI mirrors it into `warnings[]`.
+    CLI mirrors it into `warnings[]`. One-shot callers set `report_retention`
+    false: their own cleanup decides whether a pending VM will still exist.
     `before_start` receives the resolved implicit disk, if any. Run the
     caller's replacement/injection exactly once after preflight, before
     allocating ports or touching any of the named VM's artifacts.
@@ -1074,20 +1078,18 @@ def launch_vm(
 
         try:
             if qmp_pending and notes is not None:
-                # Retained, never rolled back: the process is alive and its
-                # serial and QEMU logs are the only evidence of why it is slow.
-                # The SSH readiness wait that follows decides the launch's
-                # outcome — ready, `no-console-output` (4, only once QMP shows
-                # the vCPUs running, #176) or a timeout (124), the VM kept in
-                # each.
-                notes.append(
-                    f"QMP did not complete its handshake within "
+                note = (
+                    "QMP did not complete its handshake within "
                     f"{QMP_STARTUP_SECONDS:g}s of launch, but QEMU (pid {proc.pid}) "
-                    f"is alive. A fresh VM has no other QMP client, so QEMU is still "
-                    f"initialising (host load or a slow TCG start); VM '{vm_id}' is "
-                    f"retained — `qmu status {vm_selector(vm_id)}` re-checks QMP, "
-                    f"`qmu log {vm_selector(vm_id)}` shows the console"
+                    "was alive at that point. A fresh VM has no other QMP client, "
+                    "so QEMU was still initialising (host load or a slow TCG start)"
                 )
+                if report_retention:
+                    note += (
+                        f"; VM '{vm_id}' is retained — `qmu status {vm_selector(vm_id)}` "
+                        f"re-checks QMP, `qmu log {vm_selector(vm_id)}` shows the console"
+                    )
+                notes.append(note)
 
             # Build and save instance under the attempt transaction.
             inst = VMInstance(

@@ -451,6 +451,25 @@ def test_port_scan_includes_last_port_but_skips_live_claims(monkeypatch):
     assert attempted == [65534]
 
 
+def test_recorded_reservations_do_not_consume_bind_attempts(monkeypatch):
+    attempted = []
+
+    def bind(sock, address):
+        port = address[1]
+        attempted.append(port)
+        if port != 65535:
+            raise OSError("Address already in use")
+
+    monkeypatch.setattr(socket.socket, "bind", bind)
+    assert vm_module._allocate_port(65435, {65435}) == 65535
+    assert attempted == list(range(65436, 65536))
+
+    attempted.clear()
+    with pytest.raises(QMUError, match="65531-65534"):
+        vm_module.find_free_port(65531, max_tries=2, exclude={65531, 65533})
+    assert attempted == [65532, 65534]
+
+
 # ---------------------------------------------------------------------------
 # Concurrent launches allocate distinct ports (#113)
 #

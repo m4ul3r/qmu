@@ -806,6 +806,8 @@ def _write_error(args: argparse.Namespace, exc: BaseException, text_prefix: str)
     # later SSH failure (or another exception) has no warnings of its own.
     if boot_warnings := getattr(args, "_boot_warnings", None):
         payload["warnings"] = list(dict.fromkeys((*boot_warnings, *payload.get("warnings", ()))))
+    if boot_params := getattr(args, "_boot_params", None):
+        payload.update(boot_params)
     if "vm_id" not in payload and (vm_id := selected_vm_id()) is not None:
         payload["vm_id"] = vm_id
     if payload.get("hint") is None:

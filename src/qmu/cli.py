@@ -76,6 +76,7 @@ class _UsageError(Exception):
         super().__init__(message)
         self.parser = parser
         self.message = message
+        self.argv: list[str] | None = None
 
 
 class _QMUArgumentParser(argparse.ArgumentParser):
@@ -88,6 +89,17 @@ class _QMUArgumentParser(argparse.ArgumentParser):
 
     def error(self, message: str) -> NoReturn:
         raise _UsageError(self, message)
+
+    def parse_known_args(self, args=None, namespace=None):  # type: ignore[override]
+        try:
+            return super().parse_known_args(args, namespace)
+        except _UsageError as exc:
+            # argparse passes each subparser just its suffix. Recover options
+            # there, not in the parent's already-parsed (possibly abbreviated)
+            # flags, where the same prefix can mean something different.
+            if exc.parser is self:
+                exc.argv = args
+            raise
 
     def parse_args(self, args=None, namespace=None):  # type: ignore[override]
         parsed, extras = self.parse_known_args(args, namespace)
@@ -192,23 +204,26 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _requested_format(argv: list[str]) -> str:
+def _requested_format(exc: _UsageError, argv: list[str], fmt: str) -> str:
     """Recover the requested renderer even if parsing failed before reaching it.
 
-    Include argparse's long-option prefixes, but never scan the guest argv.
+    Leftovers reported after parsing have already passed argparse's ambiguity
+    checks. For an earlier error, only scan the failing parser's arguments.
     """
-    fmt = "text"
-    tokens = iter(argv)
-    for token in tokens:
+    if exc.argv is not None:
+        argv = exc.argv
+    for i, token in enumerate(argv):
         if token == "--":
             break
         flag, equals, value = token.partition("=")
         if not flag.startswith("--f") or not "--format".startswith(flag):
             continue
-        if not equals:
-            value = next(tokens, "")
-            if value == "--":
-                break
+        if flag != "--format":
+            matches = exc.parser._get_option_tuples(flag)
+            if len(matches) != 1 or matches[0][1] != "--format":
+                continue
+        if not equals and i + 1 < len(argv):
+            value = argv[i + 1]
         if value in ("text", "json", "ndjson"):
             fmt = value
     return fmt
@@ -295,7 +310,8 @@ def _parse(argv: list[str], *, managed_format: str | None = None) -> argparse.Na
     try:
         parser.parse_args(argv, namespace=args)
     except _UsageError as exc:
-        _emit_usage_error(exc, args.subcommand, managed_format or _requested_format(argv))
+        fmt = managed_format or _requested_format(exc, argv, args.format)
+        _emit_usage_error(exc, args.subcommand, fmt)
 
     if getattr(args, "handler", None) is None:
         target = getattr(args, "group_parser", parser)

@@ -329,7 +329,7 @@ def _offline_recovery(
 
 
 def _handle_run(args: argparse.Namespace) -> Result:
-    config, inst, prep = _boot_vm(args, launch_vm)
+    config, inst, prep = _boot_vm(args, launch_vm, report_retention=False)
 
     # Everything after a successful launch runs under this guard: an exception
     # between here and the reap would otherwise leave an untracked QEMU process
@@ -337,9 +337,10 @@ def _handle_run(args: argparse.Namespace) -> Result:
     # for. State is preserved rather than cleaned, because an unexpected error is
     # exactly when the serial log is worth keeping.
     try:
+        prep.report_startup()
         ssh = _make_ssh(inst)
         outcome = _wait_for_guest(ssh, inst, float(args.ssh_timeout))
-        boot_params = _boot_param_fields(inst, config, ready=outcome == "ready")
+        boot_params = _boot_param_fields(args, inst, config, ready=outcome == "ready")
         command = _join_exec_command(args.command)
         sink = _stream_sink(args, stem="run")
         if outcome != "ready":

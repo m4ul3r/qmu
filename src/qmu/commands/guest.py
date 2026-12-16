@@ -136,6 +136,11 @@ def _scp_file_hint(
             f"ls -ld -- {shlex.quote(local)}"
         )
 
+    # scp treats ~ and ~/... as relative to the login directory, where exec
+    # starts. Use "." so exec can quote every component literally, even "~".
+    if remote == "~" or remote.startswith("~/"):
+        remote = "." + remote[1:]
+
     # Give exec separate words so it quotes the path again for the guest
     # shell. The first -- ends qmu options, the second ends ls/mkdir options.
     prefix = f"qmu exec {vm_selector(inst.vm_id)} --"
