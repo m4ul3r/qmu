@@ -1976,7 +1976,8 @@ def _handle_compile(args: argparse.Namespace) -> Result:
             + (
                 ""
                 if args.host_build
-                else f", or --host-build to compile on the host and push the binary"
+                else ". If the guest compiler is unavailable, use --host without --cc "
+                     "to select a host toolchain and push the binary"
             )
         )
         return _guest_result(

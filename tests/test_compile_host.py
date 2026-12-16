@@ -291,6 +291,28 @@ def test_cc_flag_is_honored_by_the_guest_compile_too(wired, source, capsys):
     assert ssh.runs == [payload["compile_cmd"]]
 
 
+@pytest.mark.parametrize("fmt", ["json", "ndjson"])
+@pytest.mark.parametrize("code,override", [(127, ["--cc", "no-such-cc"]), (1, [])])
+def test_guest_compile_failure_recommends_the_default_host_toolchain(
+    wired, source, capsys, fmt, code, override
+):
+    install, _ = wired
+    install(run_results=[(code, "", "build failed")])
+    assert cli.main([
+        "--format", fmt, "compile", "--vm", "hostcc-vm", *override, "--run", str(source),
+    ]) == 1
+    failure = json.loads(capsys.readouterr().out)
+    assert failure["compile_exit"] == code and failure["compile_stderr"] == "build failed"
+    hint = failure["hint"]
+    assert "compile_stderr" in hint and "without --cc" in hint
+    assert "no-such-cc" not in hint
+    host_flag = next(word for word in shlex.split(hint) if word.startswith("--host"))
+    retry = cli.build_parser().parse_args([
+        "compile", "--vm", "hostcc-vm", host_flag, "--run", str(source),
+    ])
+    assert retry.host_build and retry.cc is None
+
+
 # --- failure paths ---------------------------------------------------------
 
 @pytest.mark.parametrize("host", [False, True])

@@ -819,7 +819,7 @@ def test_json_envelope_identifies_the_vm_and_its_fate(harness, capsys):
 def test_run_reports_dropped_boot_params_once(harness, tmp_path, capsys, ready, keep):
     install, state = harness
     install(ready=ready, run_result=(0, "out", "err"))
-    cfg = tmp_path / "qmu.toml"
+    cfg = tmp_path / "custom.toml"
     cfg.write_text('[boot]\ncmdline = "console=ttyS0 root=/dev/sda quiet loglevel=4"\n')
 
     rc = cli.main(_argv(
@@ -832,7 +832,8 @@ def test_run_reports_dropped_boot_params_once(harness, tmp_path, capsys, ready, 
     assert payload["ok"] is ready
     assert state["kills"] == ([] if keep else [ready])
     (warning,) = payload["warnings"]
-    assert "--profile exploit-dev overrides" in warning
+    origin = f"--profile exploit-dev overrides the [boot] cmdline from --config {cfg.resolve()}"
+    assert origin in warning and origin in captured.err
     assert "dropped: quiet loglevel=4" in warning
     assert captured.err.count("dropped: quiet loglevel=4") == 1
     if ready:
