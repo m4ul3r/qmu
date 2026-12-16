@@ -39,10 +39,10 @@ from typing import Any
 # `serial.has_terminal_panic`, using the same serial-text discriminator as
 # `lifecycle._guest_state` and `wait --pattern`.
 
-from ..instance import VMInstance, instance_alive, vm_selector
+from ..instance import QMUError, VMInstance, instance_alive, owns_instance, vm_selector
 from ..serial import extract_crash, has_terminal_panic
 from ..ssh import PROBE_AUTH_FAILED, SSHAuthError, SSHClient, probe_refused_auth
-from ..vm import launch_vm
+from ..vm import _lock_vm_name, launch_vm
 from .._cliutil import (
     Result,
     _add_common_opts,
@@ -141,13 +141,11 @@ def _wait_for_guest(ssh: SSHClient, inst: VMInstance, timeout: float) -> str:
     deadline = time.monotonic() + timeout
     refused_since: float | None = None
     while True:
-        if ssh.is_ready(timeout=2):
-            return "ready"
         if not instance_alive(inst):
-            # One last probe: the guest can answer and the VM exit between the
-            # two checks, and reporting 'died' for a VM that did come up would
-            # send the agent chasing a boot failure that did not happen.
-            return "ready" if ssh.is_ready(timeout=2) else "died"
+            return "died"
+        if ssh.is_ready(timeout=2):
+            # A positive answer on a recycled port is not our guest.
+            return "ready" if instance_alive(inst) else "died"
         now = time.monotonic()
         if probe_refused_auth(ssh):
             if refused_since is None:
@@ -324,6 +322,29 @@ def _offline_recovery(
     return f"{reason} VM stopped. Inspect: {inspect}", text
 
 
+_LOST_OWNERSHIP_HINT = "Use this run's captured output; the VM name may now refer to another launch."
+
+
+def _reap_run(inst: VMInstance, *, clean: bool, ssh: SSHClient | None) -> bool:
+    """Exclude name handoff while closing the original guest's endpoints."""
+    try:
+        with _lock_vm_name(inst.vm_id, wait=True):
+            if not owns_instance(inst):
+                return False
+            try:
+                if ssh is not None and instance_alive(inst):
+                    ssh.close_control_master()
+            finally:
+                _kill_vm(inst, clean=clean)
+            return True
+    except (OSError, KeyboardInterrupt):
+        # A full cache can prevent even mkdir for the name lock. Only the
+        # original process identity is safe here, not QMP or named files.
+        if inst.pid_start is not None and instance_alive(inst):
+            _kill_vm(inst, force=True, clean=False)
+        raise
+
+
 def _handle_run(args: argparse.Namespace) -> Result:
     config, inst, prep = _boot_vm(args, launch_vm, report_retention=False)
 
@@ -332,10 +353,16 @@ def _handle_run(args: argparse.Namespace) -> Result:
     # holding the rootfs, which is the failure `launch --no-replace` was fixed
     # for. State is preserved rather than cleaned, because an unexpected error is
     # exactly when the serial log is worth keeping.
+    active_ssh = None
     try:
         prep.report_startup()
         ssh = _make_ssh(inst)
         outcome = _wait_for_guest(ssh, inst, float(args.ssh_timeout))
+        if not owns_instance(inst):
+            raise QMUError(
+                f"VM '{inst.vm_id}' was removed or replaced before command dispatch.",
+                vm_id=inst.vm_id, hint=_LOST_OWNERSHIP_HINT,
+            )
         boot_params = _boot_param_fields(args, inst, config, ready=outcome == "ready")
         command = _join_exec_command(args.command)
         sink = _stream_sink(args, stem="run")
@@ -346,19 +373,19 @@ def _handle_run(args: argparse.Namespace) -> Result:
             stdout = ""
             notes: list[str | bytes] = []
         else:
+            active_ssh = ssh
             status, data, stdout, text, notes = _run_guest_command(
                 ssh, command, inst, timeout=args.timeout, sink=sink,
                 user=args.user,
             )
-            # The ssh ControlMaster (`ControlPersist=60`) outlives the command;
-            # the VM is about to be stopped under it, so close it now rather
-            # than leaving a master that times out on its own.
-            if not args.keep:
-                ssh.close_control_master()
     except BaseException as exc:
-        _kill_vm(inst, clean=False)
+        if not args.keep:
+            _reap_run(inst, clean=False, ssh=active_ssh)
         if isinstance(exc, SSHAuthError):
-            exc.hint = _auth_refused_hint(inst, running=False)
+            if args.keep and not owns_instance(inst):
+                exc.hint = _LOST_OWNERSHIP_HINT
+            else:
+                exc.hint = _auth_refused_hint(inst, running=args.keep and instance_alive(inst))
         raise
 
     # Preserve whenever something is still worth reading. An ordinary non-zero
@@ -373,14 +400,17 @@ def _handle_run(args: argparse.Namespace) -> Result:
         outcome != "ready"
         or status not in (0, 1)
         or data.get("crash_detected") is True
+        or (sink is not None and sink.delivery_error is not None)
     )
-    running = args.keep and instance_alive(inst)
-    if args.keep:
+    owned = owns_instance(inst) if args.keep else _reap_run(inst, clean=not preserve, ssh=active_ssh)
+    running = args.keep and owned and instance_alive(inst)
+    if not owned:
+        vm_state = "no longer owned"
+    elif args.keep:
         # --keep means "do not kill it", which is not the same as "it is up":
         # a VM that died on boot is kept in the sense that qmu did not stop it.
         vm_state = "running" if running else "exited on its own"
     else:
-        _kill_vm(inst, clean=not preserve)
         vm_state = "stopped (state preserved)" if preserve else "reaped"
 
     data = {
@@ -391,15 +421,26 @@ def _handle_run(args: argparse.Namespace) -> Result:
         "arch": config.arch,
         "kernel": inst.kernel,
         "profile": inst.profile,
-        "serial_log": inst.serial_log,
+        "serial_log": inst.serial_log if owned else None,
         "command": command,
         "vm_state": vm_state,
-        "vm_kept": bool(args.keep),
-        "state_preserved": bool(args.keep or preserve),
+        "vm_kept": bool(args.keep and owned),
+        "state_preserved": bool(owned and (args.keep or preserve)),
     }
     if prep.warnings:
         data["warnings"] = prep.warnings
-    if not running and not data["ok"]:
+    if not owned:
+        # The guest's result still belongs to this run. A follow-up by name
+        # (especially prune) or by serial path would act on a different VM.
+        warning = (
+            f"VM '{inst.vm_id}' is no longer owned by this run (pid {inst.pid}); "
+            "its record was removed or replaced. No cleanup performed."
+        )
+        data["warnings"] = [*prep.warnings, warning]
+        if not data["ok"]:
+            data["hint"] = _LOST_OWNERSHIP_HINT
+        text = [warning]
+    elif not running and not data["ok"]:
         data["hint"], text = _offline_recovery(inst, data, text)
 
     followups: list[str] = []

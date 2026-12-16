@@ -148,6 +148,11 @@ never modified. Precedence of `--append`/`--cmdline`/config/profile:
 
 ## Auto-replace
 
+Use a non-empty VM name, not a path: `demo` works; `./demo` does not.
+`kill` and `run` teardown reserve the name against a new launch. A stale
+selection cannot stop a replacement. `cleaned: true` means this `kill`
+actually removed the record, not that a concurrent waiter removed it.
+
 An explicit `--name` matching a running VM **replaces** it, and `replaced`
 names the old VM. With `--no-replace` a collision exits 1, reports the
 conflicting `vm_id` and leaves the original VM untouched. Pick a different
@@ -162,8 +167,9 @@ old record and logs are restored. An SSH timeout is **not** a rollback.
 
 ## Multiple VMs and auto-selection
 
-Each VM gets its own SSH port (from 10021; ports are recycled across agents
-as soon as a VM dies), QMP socket and serial log. Concurrent workers may
+Each VM gets its own SSH port (reusable as soon as a VM dies), QMP socket
+and serial log. SSH multiplexing is scoped to the launch: a new guest on
+the same port gets a different control socket. Concurrent workers may
 launch at once: port allocation holds `flock` on `<cache>/instances/ports.lock`
 from the free-port probe until QEMU has bound (first QMP answer), so eight
 netted launches get eight distinct ports (24/24, wave 6); a wait ≥ 1 s on

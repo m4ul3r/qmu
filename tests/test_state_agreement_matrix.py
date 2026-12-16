@@ -1349,6 +1349,7 @@ def _fake_kill(monkeypatch):
         calls.append(clean)
         if clean:
             instance_mod.remove_instance(inst.vm_id)
+        return clean
 
     monkeypatch.setattr(lifecycle, "_kill_vm", kill)
     return calls
@@ -1363,6 +1364,7 @@ def test_kill_keeps_the_report_status_told_the_reader_to_pull(
     body, guest, output_format, cache, monkeypatch, capsys
 ):
     inst = _vm_with_log(cache, "ev", body)
+    save_instance(inst)
     _qmp(monkeypatch, True)
     _register_running(monkeypatch, inst)
     calls = _fake_kill(monkeypatch)
@@ -1392,6 +1394,7 @@ def test_kill_of_a_healthy_guest_still_cleans_and_returns_no_dead_path(
     output_format, cache, monkeypatch, capsys
 ):
     inst = _vm_with_log(cache, "hv", "[ 0.0] Linux version 6.12.0\n")
+    save_instance(inst)
     _qmp(monkeypatch, True)
     _register_running(monkeypatch, inst)
     calls = _fake_kill(monkeypatch)
@@ -1420,6 +1423,7 @@ def test_kill_no_clean_on_a_panicked_guest_names_the_report(
 ):
     """--no-clean and evidence preservation must not contradict each other."""
     inst = _vm_with_log(cache, "nc", TERMINAL_PANIC)
+    save_instance(inst)
     _qmp(monkeypatch, True)
     _register_running(monkeypatch, inst)
     _fake_kill(monkeypatch)
@@ -1431,6 +1435,48 @@ def test_kill_no_clean_on_a_panicked_guest_names_the_report(
     assert payload["logs_preserved"] is True
     assert payload["serial_log"] == inst.serial_log
     assert Path(inst.serial_log).exists()
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_kill_rechecks_identity_before_using_any_endpoint(
+    cache, monkeypatch, capsys, force, explicit
+):
+    inst = _vm_with_log(cache, VM, "first boot\n")
+    save_instance(inst)
+    _register_running(monkeypatch, inst)
+    successor = _vm_with_log(cache, VM, "replacement\n")
+    successor.started_at = "second launch"
+
+    def switch_owner(selected):
+        save_instance(successor)
+        return "serving"
+
+    monkeypatch.setattr(lifecycle, "_guest_state", switch_owner)
+    monkeypatch.setattr(lifecycle, "_close_ssh_master", lambda _: pytest.fail("closed new master"))
+    calls = _fake_kill(monkeypatch)
+    flags = ["--vm", VM] if explicit else []
+    if force:
+        flags.append("--force")
+    assert cli.main(["kill", "--format", "json", *flags]) == 1
+    refusal = json.loads(capsys.readouterr().out)
+    assert not refusal["cleaned"] and "replaced" in refusal["error"]
+    assert not calls and instance_mod.load_instance(VM) == successor
+    assert Path(successor.serial_log).read_text() == "replacement\n"
+
+
+def test_kill_does_not_claim_cleanup_by_a_harness_wait(cache, monkeypatch, capsys):
+    inst = _vm_with_log(cache, VM, "finishing\n")
+    save_instance(inst)
+    _register_running(monkeypatch, inst)
+    _qmp(monkeypatch, True)
+    from qmu import _cliutil
+    monkeypatch.setattr(_cliutil, "instance_alive", lambda selected: False)
+    monkeypatch.setattr(lifecycle, "_close_ssh_master", lambda selected: instance_mod.remove_instance(VM))
+    assert cli.main(["kill", "--vm", VM, "--force", "--format", "json"]) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert not receipt["cleaned"] and not receipt["logs_preserved"]
+    assert receipt["serial_log"] is None
 
 
 def test_orphan_guest_state_can_reach_serving(cache, monkeypatch):

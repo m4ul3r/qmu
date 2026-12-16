@@ -56,6 +56,21 @@ def reader_gone(stream: Any) -> bool:
     return any(mask & (select.POLLERR | select.POLLHUP) for _, mask in events)
 
 
+def release_stream(stream: Any) -> bool:
+    """Discard buffered bytes on a failed stream, including at Python shutdown."""
+    try:
+        fd = stream.fileno()
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        if devnull != fd:
+            try:
+                os.dup2(devnull, fd)
+            finally:
+                os.close(devnull)
+    except (AttributeError, OSError, ValueError):
+        return False
+    return True
+
+
 def release_closed_streams() -> bool:
     """Point stdout/stderr whose reader left at /dev/null; True when any had.
 
@@ -67,17 +82,8 @@ def release_closed_streams() -> bool:
     """
     released = False
     for stream in (sys.stdout, sys.stderr):
-        if not reader_gone(stream):
-            continue
-        try:
-            devnull = os.open(os.devnull, os.O_WRONLY)
-            try:
-                os.dup2(devnull, stream.fileno())
-            finally:
-                os.close(devnull)
-        except (OSError, ValueError):
-            continue
-        released = True
+        if reader_gone(stream) and release_stream(stream):
+            released = True
     return released
 
 
@@ -123,7 +129,12 @@ def _spill_path(stem: str, suffix: str) -> Path:
     fd, name = tempfile.mkstemp(
         dir=directory, prefix=f"{stem}-{now.strftime('%H%M%S')}-", suffix=suffix
     )
-    os.close(fd)
+    try:
+        os.close(fd)
+    except OSError:
+        # No caller has the name yet to roll back this automatic spill.
+        Path(name).unlink(missing_ok=True)
+        raise
     return Path(name)
 
 

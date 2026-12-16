@@ -23,11 +23,16 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
+import os
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from qmu import output
 from qmu.output import (
     TOKEN_ESTIMATOR,
     OutputWriteResult,
@@ -516,6 +521,17 @@ def test_explicit_out_preserves_marker_replaced_after_validation(monkeypatch):
     assert marker.read_bytes() == replacement_marker
 
 
+def test_failed_spill_creation_close_removes_unpublished_file(monkeypatch):
+    def close_then_fail(fd):
+        os.close(fd)
+        raise OSError("spill close failed")
+
+    monkeypatch.setattr(output, "os", SimpleNamespace(close=close_then_fail))
+    with pytest.raises(OSError, match="spill close failed"):
+        write_bytes_result(b"output", stem="exec", out_path=None, spill_token_limit=0)
+    assert not any(path.is_file() for path in spill_root().rglob("*"))
+
+
 def test_marker_failure_removes_partial_auto_spill_transaction(monkeypatch):
 
     def write_partial_then_raise(path, *_args, **_kwargs):
@@ -690,6 +706,45 @@ def _emit(args, *, data, text, stem):
     from qmu._cliutil import Result, render
 
     return render(args, Result(data=data, text=text, stem=stem))
+
+
+@pytest.mark.parametrize("stage", ["preparation", "pointer"])
+def test_text_delivery_failure_keeps_diagnostics_for_empty_stdout(
+    stage, tmp_path, monkeypatch, capsysbinary
+):
+    from qmu._cliutil import Result, render
+
+    out = tmp_path if stage == "preparation" else tmp_path / "output"
+    result = Result(
+        data={"ok": False}, raw=b"", notes=(b"compiler: bad \xff", "build failed"), exit_code=1,
+    )
+    args = argparse.Namespace(format="text", out=str(out))
+    if stage == "pointer":
+        if not Path("/dev/full").exists():
+            pytest.skip("requires /dev/full")
+        with open("/dev/full", "w") as full, monkeypatch.context() as patch:
+            patch.setattr(sys, "stdout", full)
+            assert render(args, result) == 4
+        assert out.read_bytes() == b""
+    else:
+        assert render(args, result) == 4
+    captured = capsysbinary.readouterr()
+    assert captured.out == b""
+    assert captured.err.startswith(b"compiler: bad \xff\nbuild failed\n")
+    assert captured.err.count(b"[qmu] Error:") == 1 and os.fsencode(out) in captured.err
+    assert (b"result saved to" in captured.err) == (stage == "pointer")
+
+
+def test_text_preparation_failure_reports_to_text_only_stderr(tmp_path, monkeypatch, capsys):
+    from qmu._cliutil import Result, render
+
+    args = argparse.Namespace(format="text", out=str(tmp_path))
+    err = io.StringIO()
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stderr", err)
+        assert render(args, Result(data={"ok": True}, text="report")) == 4
+    assert capsys.readouterr().out == ""
+    assert err.getvalue().startswith(f"[qmu] Error: Cannot write {tmp_path}:")
 
 
 def test_emit_text_renders_list_of_dicts_one_json_object_per_line(capsys):

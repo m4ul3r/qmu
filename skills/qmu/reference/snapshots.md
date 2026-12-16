@@ -56,7 +56,10 @@ loaded; a 4 GiB save into a 19 GB qcow2 that already held five snapshots
 took ≈60 s. The default budget is therefore **60 s + 20 s per GiB of guest
 RAM** (`-m 4G` → 140 s, `1G` → 80 s; unreadable size → 140 s), ≥ 3× the
 loaded measurement; `qmu snapshot save X --vm V --timeout SECONDS` overrides
-it.
+it. For both `snapshot save` and `snapshot list`, `--timeout` must be a
+positive, finite number of seconds within the host's timeout range. Fractions
+such as `0.5` work. Invalid budgets are usage errors (exit **2**) before
+qmu contacts QEMU, interrupts a debugger or cuts any SSH sessions.
 
 When the budget expires the save has **not failed — its result is unknown**:
 QEMU is still inside `savevm`, the tag usually lands later, and every QMP
@@ -64,7 +67,7 @@ command queues behind it until then. qmu reports exactly that: exit **124**
 (the `wait` timeout code; not 4, the transport did not break), `ok: false`,
 `error_type: "SnapshotError"`, `vm_id`, `may_have_landed: true`, `timeout`, and a
 `hint` naming the one command that settles it: `qmu snapshot list --vm V
---timeout 300` (twice the budget, ≥ 300 s), which waits for QEMU to answer
+--timeout 300` (twice the budget, at least 300 s, capped at the host limit), which waits for QEMU to answer
 instead of dying at the 30 s `list` default while QEMU is still writing.
 Text mode says the same on stderr (`[qmu] Error: snapshot save 'X' … did not
 finish within Ns …`, `may_have_landed: true`, the hint). Do not retry the

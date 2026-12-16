@@ -24,6 +24,7 @@ handlers (see CLAUDE.md on the command-package DAG).
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import signal
@@ -34,10 +35,10 @@ from pathlib import Path
 
 import pytest
 
-from qmu import cli
+from qmu import cli, output
 from qmu._cliutil import _wait_pid_exit
 from qmu.commands import guest
-from qmu.instance import VMInstance
+from qmu.instance import QMUError, VMInstance
 from qmu.ssh import GuestText, SSHAborted, SSHError
 
 PANIC = (
@@ -1046,6 +1047,159 @@ CHUNKS = [
     ("stderr", b"warn"),
     ("stdout", b"\n2\n"),
 ]
+
+
+@pytest.mark.skipif(not Path("/dev/full").exists(), reason="requires /dev/full")
+@pytest.mark.parametrize("fmt", ["text", "ndjson"])
+@pytest.mark.parametrize("guest_rc", [0, 7])
+def test_failed_stream_stdout_keeps_the_completed_artifact(
+    streaming, monkeypatch, tmp_path, capsys, fmt, guest_rc
+):
+    out = tmp_path / "result"
+    ssh = streaming(CHUNKS, rc=guest_rc)
+    with open("/dev/full", "w") as full, monkeypatch.context() as patch:
+        patch.setattr(sys, "stdout", full)
+        assert cli.main(["--format", fmt, "--out", str(out), "exec", "--vm", "exec-vm", "cmd"]) == 4
+    assert ssh.chunk_order == CHUNKS
+    err = capsys.readouterr().err
+    assert err.count("Cannot write stdout") == 1 and "Traceback" not in err
+    assert err.count(str(out)) == 1 and f"; result saved to {out}" in err
+    if fmt == "ndjson":
+        data = json.loads(out.read_text())
+        assert data["stdout"] == "a\x00b\n2\n" and data["stderr"] == "warn"
+        assert data["exit_code"] == guest_rc and data["ok"] is (guest_rc == 0)
+        assert "warnings" not in data
+    else:
+        assert out.read_bytes() == b"a\x00b\n2\n"
+        assert err.startswith("warn\n")
+        assert ("[exit code: 7]" in err) == bool(guest_rc)
+
+
+@pytest.mark.skipif(not Path("/dev/full").exists(), reason="requires /dev/full")
+@pytest.mark.parametrize("fmt", ["text", "ndjson"])
+def test_failed_preview_names_completed_spill_once(streaming, monkeypatch, tmp_path, capsys, fmt):
+    monkeypatch.setenv("QMU_TEMP_DIR", str(tmp_path))
+    monkeypatch.setattr(guest, "_stdout_is_terminal", lambda: True)
+    body = b"A" * (guest.STREAM_SPILL_BYTES + 1)
+    streaming([("stdout", body)])
+    with open("/dev/full", "w") as full, monkeypatch.context() as patch:
+        patch.setattr(sys, "stdout", full)
+        assert cli.main(["--format", fmt, "exec", "--vm", "exec-vm", "cmd"]) == 4
+
+    line, = capsys.readouterr().err.splitlines()
+    assert line.startswith("[qmu] Error: Cannot write stdout:")
+    saved = Path(line.split("; result saved to ")[1])
+    if fmt == "text":
+        assert saved.read_bytes() == body
+    else:
+        assert json.loads(saved.read_text())["stdout"] == body.decode()
+
+
+@pytest.mark.skipif(not Path("/dev/full").exists(), reason="requires /dev/full")
+@pytest.mark.parametrize("writable", [True, False])
+def test_ndjson_handler_exception_after_failed_chunk_preserves_original_error(
+    streaming, monkeypatch, tmp_path, capsys, writable
+):
+    out = tmp_path / "result" if writable else tmp_path
+    streaming([("stdout", b"progress")], raises=QMUError("operation failed"))
+    with open("/dev/full", "w") as full, monkeypatch.context() as patch:
+        patch.setattr(sys, "stdout", full)
+        assert cli.main(["--format", "ndjson", "--out", str(out), "exec", "--vm", "exec-vm", "cmd"]) == 4
+
+    line, = capsys.readouterr().err.splitlines()
+    assert line.startswith("[qmu] Error: Cannot write stdout:")
+    if writable:
+        assert line.endswith(f"; result saved to {out}")
+        stored = json.loads(out.read_text())
+        assert stored["error_type"] == "QMUError" and stored["error"] == "operation failed"
+    else:
+        assert "saved to" not in line
+        assert "--out" in line and "operation exit 1" in line
+
+
+@pytest.mark.parametrize("fmt", ["text", "ndjson"])
+def test_closed_reader_during_stream_keeps_guest_outcome(streaming, monkeypatch, tmp_path, capsys, fmt):
+    out = tmp_path / "result"
+    streaming([("stdout", b"data")], rc=7)
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "w") as pipe, monkeypatch.context() as patch:
+        patch.setattr(sys, "stdout", pipe)
+        assert cli.main(["--format", fmt, "--out", str(out), "exec", "--vm", "exec-vm", "cmd"]) == 1
+
+    if fmt == "text":
+        assert out.read_bytes() == b"data"
+        assert capsys.readouterr().err == "[exit code: 7]\n"
+    else:
+        assert json.loads(out.read_text())["exit_code"] == 7
+        assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["spill", "out"])
+@pytest.mark.parametrize("failure", ["write", "close", "handler"])
+def test_incomplete_stream_keeps_explicit_file_only(
+    streaming, monkeypatch, tmp_path, capsys, explicit, failure
+):
+    monkeypatch.setenv("QMU_TEMP_DIR", str(tmp_path))
+    monkeypatch.setattr(guest, "_stdout_is_terminal", lambda: True)
+    monkeypatch.setattr(guest, "STREAM_SPILL_BYTES", 4)
+    out = tmp_path / "explicit.txt"
+    flags = ["--out", str(out)] if explicit else []
+    chunks = [("stdout", b"payload"), ("stderr", b"diagnostic\n"), ("stdout", b"!")]
+    raised = QMUError("handler failed") if failure == "handler" else None
+    ssh = streaming(chunks, rc=7, raises=raised)
+
+    class Writer(io.BufferedWriter):
+        def write(self, data):
+            if failure == "write" and data:
+                super().write(data[:3])
+                raise OSError("write failed")
+            return super().write(data)
+
+        def close(self):
+            super().close()
+            if failure == "close":
+                raise OSError("close failed")
+
+    original_open = Path.open
+
+    def open_output(path, mode="r", *args, **kwargs):
+        if mode == "wb" and path.suffix == ".txt":
+            return Writer(original_open(path, mode, buffering=0))
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_output)
+    rc = cli.main(["exec", "--vm", "exec-vm", *flags, "cmd"])
+
+    assert ssh.chunk_order == chunks
+    captured = capsys.readouterr()
+    assert captured.out == ("" if explicit else "payl")
+    assert "diagnostic\n" in captured.err and captured.err.count(f"{failure} failed") == 1
+    assert "saved to" not in captured.err and "spilled to" not in captured.err
+    if failure == "handler":
+        assert rc == 1
+    else:
+        assert rc == 4 and "[exit code: 7]" in captured.err
+    assert not any(p.is_file() for p in (tmp_path / "spills").rglob("*"))
+    if explicit:
+        assert out.read_bytes() == (b"pay" if failure == "write" else b"payload!")
+
+
+def test_rejected_stream_marker_removes_spill_and_keeps_guest_failure(
+    streaming, monkeypatch, tmp_path, capsys
+):
+    outside = tmp_path / "outside"
+    monkeypatch.setenv("QMU_TEMP_DIR", str(tmp_path))
+    monkeypatch.setattr(output, "spill_root", lambda: outside)
+    monkeypatch.setattr(guest, "_stdout_is_terminal", lambda: True)
+    monkeypatch.setattr(guest, "STREAM_SPILL_BYTES", 4)
+    streaming([("stdout", b"payload")], rc=7)
+    assert cli.main(["exec", "--vm", "exec-vm", "cmd"]) == 4
+    captured = capsys.readouterr()
+    assert captured.out == "payl"
+    assert "spill artifact must be under" in captured.err and "[exit code: 7]" in captured.err
+    assert "saved to" not in captured.err and "spilled to" not in captured.err
+    assert not any(p.is_file() for p in outside.rglob("*"))
 
 
 def test_text_mode_streams_stdout_and_stderr_as_they_arrive(streaming, capsysbinary):

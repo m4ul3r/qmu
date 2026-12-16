@@ -56,6 +56,7 @@ from ..instance import (
     list_prunable_instance_ids,
     list_stopped_instances,
     load_instance,
+    owns_instance,
     remove_instance,
     save_guest_epoch_serial_offset,
     vm_selector,
@@ -85,6 +86,7 @@ from ..paths import (
 from ..qemu import native_passt_problem, probe_qemu_netdevs
 from ..qmp import QMPBusyError, QMPError
 from .. import daemon_client
+from .. import vm as vm_mod
 from ..serial import (
     SerialTail,
     current_boot_offset,
@@ -511,7 +513,7 @@ def _prepare_boot(
     # box under a name the caller never checked for and left the other name
     # unlaunched with no error.
     vm_alias = getattr(args, "vm", None)
-    if args.name and vm_alias and args.name != vm_alias:
+    if args.name is not None and vm_alias is not None and args.name != vm_alias:
         raise QMUError(
             f"--name {args.name} and --vm {vm_alias} name different VMs; on "
             "launch, --vm is an alias for --name, so pass only one of them."
@@ -564,7 +566,7 @@ def _prepare_boot(
 
     # `--vm` is the instance selector on every other subcommand, so accept it
     # here as an alias for --name rather than silently ignoring it.
-    name = args.name or getattr(args, "vm", None)
+    name = args.name if args.name is not None else vm_alias
 
     _warn_if_cmdline_drops_root(args, config, prep)
     _warn_suspect_dotted_params(config, args.append, prep)
@@ -1443,6 +1445,15 @@ def _watch_in_daemon(inst: Any) -> dict[str, Any] | None:
 
 
 def _handle_kill(args: argparse.Namespace) -> Result:
+    # Reserve an explicit name before resolving it. An implicit selection
+    # must be carried into the lock rather than looking up a second VM.
+    selected = choose_instance(None) if args.vm is None else None
+    name = selected.vm_id if selected is not None else args.vm
+    with vm_mod._lock_vm_name(name, wait=False):
+        return _kill_reserved(args, selected)
+
+
+def _kill_reserved(args: argparse.Namespace, selected: VMInstance | None) -> Result:
     orphan_result = _kill_orphan_if_named(args)
     if orphan_result is not None:
         return orphan_result
@@ -1492,7 +1503,7 @@ def _handle_kill(args: argparse.Namespace) -> Result:
                 + (" Reaped its recorded debugger bridge." if bridge_reaped else ""),
                 stem="kill",
             )
-    inst = choose_instance(args.vm)
+    inst = selected if selected is not None else choose_instance(args.vm)
     # A panicked or crashed guest has a report in its serial log that `status`
     # just told the reader to pull. The default clean deleted it without a
     # word, so the evidence vanished under the one command every cleanup runs.
@@ -1511,6 +1522,14 @@ def _handle_kill(args: argparse.Namespace) -> Result:
     # disconnected while a hand-started one took the stub (#186). Reaping
     # qmu's bridge then leaves that client stranded, so it still gets a note.
     foreign_client = had_bridge and debug_mod.bridge_holds_stub(inst) is False
+    # Never contact a successor's SSH master or QMP socket. Launch and
+    # automatic run teardown respect the same per-name reservation.
+    if not owns_instance(inst):
+        raise QMUError(
+            f"VM '{inst.vm_id}' was removed or replaced; nothing was stopped.",
+            vm_id=inst.vm_id, fields={"cleaned": False, "logs_preserved": False},
+            hint="Check qmu list and verify the launch before stopping any VM.",
+        )
     _close_ssh_master(inst)
     # The daemon keeps its watch through the kill (#118). `_kill_vm`'s
     # graceful `quit` rides the daemon's own QMP connection (`_qmp_ctx`
@@ -1519,9 +1538,13 @@ def _handle_kill(args: argparse.Namespace) -> Result:
     # terminal transition every in-flight `wait` on this VM is owed. Releasing
     # the watch first, as this used to, orphaned those waiters: they burned
     # their whole timeout on a VM that was already dead.
-    _kill_vm(inst, force=args.force, clean=clean)
+    cleaned = _kill_vm(inst, force=args.force, clean=clean)
     bridge_reaped = _reap_recorded_bridge(inst)
-    if preserve_crash:
+    # A harness waiter may have already removed this launch at process exit.
+    preserved = not clean and owns_instance(inst) and Path(inst.serial_log).is_file()
+    if not cleaned and not preserved:
+        msg = f"VM '{inst.vm_id}' stopped. No retained serial log."
+    elif preserve_crash:
         selector = vm_selector(inst.vm_id)
         msg = (
             f"VM '{inst.vm_id}' stopped. Crash report preserved: "
@@ -1537,10 +1560,9 @@ def _handle_kill(args: argparse.Namespace) -> Result:
             "ok": True,
             "vm_id": inst.vm_id,
             "guest": guest,
-            "cleaned": clean,
-            "logs_preserved": not clean,
-            # Never hand back a path the clean just unlinked.
-            "serial_log": inst.serial_log if not clean else None,
+            "cleaned": cleaned,
+            "logs_preserved": preserved,
+            "serial_log": inst.serial_log if preserved else None,
             "bridge_reaped": bridge_reaped,
         },
         text=msg,

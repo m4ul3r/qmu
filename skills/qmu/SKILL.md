@@ -221,7 +221,9 @@ Exit 0 when the guest command exited 0, 1 when it exited non-zero (the guest's
 own code is JSON `exit_code`, never qmu's exit); `3` terminal panic; `124` the
 guest never answered SSH within `--ssh-timeout` or the command outran
 `--timeout` (default 60 s). Unless given `--keep`, `run` stops the VM and
-normally removes its record. A crash (even if survived), timeout or boot failure
+normally removes its record. `--keep` applies even if output delivery fails.
+For `vm_state: "no longer owned"`, don't act on the reused name.
+A crash (even if survived), timeout or boot failure
 preserves metadata and serial logs: `qmu log --vm X --tail 200` or `qmu crash --vm X`.
 Clean up with `qmu prune --vm X`. Raw QEMU args: `--qemu-arg=-M --qemu-arg=virt`.
 `--harness`/`--no-wait-ssh` are exit 2 (`run` needs SSH). ≈7 s end to end.

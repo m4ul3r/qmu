@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import errno
+import hashlib
+import json
 import os
 import re
 import selectors
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,7 +15,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from .instance import QMUError
+from .instance import QMUError, VMInstance, launch_identity
 from .paths import ssh_control_path
 
 
@@ -152,7 +156,7 @@ class SCPFileError(QMUError):
         self.stderr = stderr
 
 
-def _control_opts() -> list[str]:
+def _control_opts(control_id: str | None = None) -> list[str]:
     """Return current bounded ControlMaster options, or disable multiplexing."""
     try:
         path = ssh_control_path()
@@ -160,6 +164,8 @@ def _control_opts() -> list[str]:
         return []
     if path is None:
         return []
+    if control_id is not None:
+        path = path.with_name(f"cm-{control_id}")
     return [
         "-o", "ControlMaster=auto",
         "-o", "ControlPersist=60",
@@ -496,6 +502,56 @@ _PROBE_CHATTER = (
 )
 
 
+def _scp_guest_path(path: str) -> str:
+    """Keep the login directory and option-like names usable under quoting."""
+    if path == "~" or path.startswith("~/"):
+        return "." + path[1:]
+    if path.startswith("-"):
+        return "./" + path
+    return path
+
+
+def _scp_pull_source(path: str) -> str:
+    """Quote one pathname for both scp protocols, not a glob or shell word.
+
+    SFTP runs glob(3) on the source. Legacy scp passes the same string to
+    the remote shell and checks the returned basename with brace expansion
+    and fnmatch(3). All three understand backslash escapes; shell quotes
+    would become part of the expected filename. A backslash-newline would
+    disappear in the shell and legacy scp cannot frame that name.
+    """
+    if "\n" in path:
+        raise SCPFileError(
+            "pull cannot transfer a guest path containing a newline",
+            hint="Rename the guest file or archive it under a single-line name.",
+        )
+    return re.sub(r"[^\w@%+=:,./-]", r"\\\g<0>", _scp_guest_path(path))
+
+
+def _install_legacy_pull(stage: str, name: str, local: str) -> None:
+    """Install only the exact guest basename, never its escaped spelling."""
+    source = Path(stage) / name
+    if os.listdir(stage) != [name] or source.is_symlink() or not source.is_file():
+        raise SCPFileError(
+            f"SCP pull failed: returned filename does not match request for {name!r}",
+            hint="Check the literal guest filename and the guest scp implementation.",
+        )
+    dest = os.path.join(local, name) if os.path.isdir(local) or local.endswith("/") else local
+    try:
+        # Publish a new file without copying or replacing any existing link.
+        os.link(source, dest)
+    except OSError as exc:
+        if exc.errno not in (errno.EEXIST, errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP, errno.EACCES):
+            raise
+        # Like scp, follow a destination symlink and update a hard-linked
+        # file in place. Use the staged mode only when creating a new file.
+        mode = source.stat().st_mode & 0o777
+        with source.open("rb") as src, open(
+            dest, "wb", opener=lambda path, flags: os.open(path, flags, mode)
+        ) as dst:
+            shutil.copyfileobj(src, dst)
+
+
 class SSHClient:
     """Wraps system ssh/scp for guest communication."""
 
@@ -506,6 +562,7 @@ class SSHClient:
     # ssh's stderr from it, which names the refused methods on auth-failed.
     last_probe: str | None = None
     last_probe_stderr: str = ""
+    _control_id: str | None = None
     # What the ssh client itself logged during the last `run` (`-E`), kept
     # apart from the remote command's stderr; None before any run.
     last_client_log: str | None = None
@@ -529,6 +586,19 @@ class SSHClient:
         # legacy protocol worked, so a second transfer in the same command
         # goes straight to `scp -O` (#148).
         self.scp_legacy = False
+
+    @classmethod
+    def for_instance(cls, inst: VMInstance) -> SSHClient:
+        """Share a master across commands for one launch, never across port reuse."""
+        client = cls(
+            port=inst.ssh_port, key_path=inst.ssh_key, user=inst.ssh_user,
+            emulated=inst.kvm is False,
+        )
+        # Keep the same 40-byte socket budget as OpenSSH's %C, which by
+        # itself hashes the endpoint, not the VM that owns it.
+        identity = json.dumps([launch_identity(inst), inst.ssh_port, inst.ssh_user])
+        client._control_id = hashlib.sha256(identity.encode()).hexdigest()[:40]
+        return client
 
     def _ssh_base(
         self,
@@ -554,7 +624,7 @@ class SSHClient:
             "-o", f"LogLevel={log_level}",
         ]
         if multiplex:
-            return base + _control_opts()
+            return base + _control_opts(self._control_id)
         return base + ["-o", "ControlMaster=no"]
 
     def _scp_base(self) -> list[str]:
@@ -569,7 +639,7 @@ class SSHClient:
             *_KEEPALIVE_OPTS,
             *_BATCH_OPTS,
             "-o", "LogLevel=ERROR",
-        ] + _control_opts()
+        ] + _control_opts(self._control_id)
 
     def _target(self) -> str:
         return f"{self.user}@{self.host}"
@@ -665,7 +735,7 @@ class SSHClient:
         open a fresh connection. Returns True when a master was closed; False
         when multiplexing is off or no master was alive — never raises.
         """
-        if not _control_opts():
+        if not _control_opts(self._control_id):
             return False
         cmd = self._ssh_base() + ["-O", "exit", self._target()]
         try:
@@ -780,6 +850,7 @@ class SSHClient:
         self._transfer(
             [str(local), f"{self._target()}:{remote_path}"],
             operation="push",
+            remote_path=remote_path,
             direction=f"{local_path} -> {remote_path}",
             abort_when=abort_when,
         )
@@ -791,10 +862,17 @@ class SSHClient:
         *,
         abort_when: Callable[[], bool] | None = None,
     ) -> None:
-        """Copy a file from the guest. `abort_when` as in :meth:`run`."""
+        """Copy one literal file from the guest. `abort_when` as in :meth:`run`."""
+        source = _scp_pull_source(remote_path)
+        # A colon before the first slash denotes another host to scp; a
+        # leading dash can become an option. Keep the destination local.
+        destination = local_path
+        if local_path.startswith("-") or ":" in local_path.partition("/")[0]:
+            destination = "./" + local_path
         self._transfer(
-            [f"{self._target()}:{remote_path}", local_path],
+            [f"{self._target()}:{source}", destination],
             operation="pull",
+            remote_path=remote_path,
             direction=f"{remote_path} -> {local_path}",
             abort_when=abort_when,
         )
@@ -804,6 +882,7 @@ class SSHClient:
         paths: list[str],
         *,
         operation: str,
+        remote_path: str,
         direction: str,
         abort_when: Callable[[], bool] | None,
     ) -> None:
@@ -815,23 +894,40 @@ class SSHClient:
         (`sh: /usr/libexec/sftp-server: No such file or directory`) on a
         perfectly healthy transport. `-O` is what the guest does speak.
         """
-        result = self._scp(
-            self._scp_base() + paths,
-            operation=operation, direction=direction, abort_when=abort_when,
-        )
-        sftp_refusal: str | None = None
-        if (
-            result.returncode != 0
-            and not self.scp_legacy
-            and sftp_unavailable(result.returncode, result.stderr)
-        ):
-            sftp_refusal = result.stderr
-            self.scp_legacy = True
-            result = self._scp(
-                self._scp_base() + paths,
+        def attempt(operands: list[str]) -> subprocess.CompletedProcess:
+            return self._scp(
+                self._scp_base() + operands,
                 operation=operation, direction=direction, abort_when=abort_when,
             )
-        self._raise_scp_failure(operation, result, sftp_refusal=sftp_refusal)
+
+        sftp_refusal = None
+        if not self.scp_legacy:
+            result = attempt(paths)
+            if result.returncode == 0 or not sftp_unavailable(result.returncode, result.stderr):
+                self._raise_scp_failure(operation, result)
+                return
+            sftp_refusal = result.stderr
+            self.scp_legacy = True
+
+        if operation == "push":
+            # Only -O passes the destination through the guest shell. SFTP
+            # above would treat the quotes themselves as filename bytes.
+            dest = shlex.quote(_scp_guest_path(remote_path))
+            result = attempt([paths[0], f"{self._target()}:{dest}"])
+            self._raise_scp_failure(operation, result, sftp_refusal=sftp_refusal)
+            return
+
+        # OpenSSH's strict legacy check accepts BOTH the escaped request
+        # verbatim and a fnmatch against it. Receive into an empty directory
+        # so a peer returning the former cannot overwrite the requested file.
+        with tempfile.TemporaryDirectory(prefix="qmu-scp-") as stage:
+            result = attempt([paths[0], stage])
+            self._raise_scp_failure(operation, result, sftp_refusal=sftp_refusal)
+            try:
+                _install_legacy_pull(stage, os.path.basename(remote_path.rstrip("/")), paths[1])
+            except OSError as exc:
+                reason = f"open local {paths[1]!r}: {exc}"
+                raise SCPFileError(f"SCP pull failed: {reason}", stderr=reason) from exc
 
     def _scp(
         self,
