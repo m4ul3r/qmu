@@ -29,7 +29,9 @@ from qmu.ssh import (
     SSHClient,
     SSHError,
 )
-from qmu.vm import _bind_forward_ports, build_qemu_command, launch_vm
+from qmu.vm import (
+    _allocate_forward_ports, _reserve_forward_ports, build_qemu_command, launch_vm,
+)
 
 
 def _instance(serial_log: str, *, ssh_user: str = "root") -> VMInstance:
@@ -344,7 +346,7 @@ def test_auto_forward_ports_skip_the_ports_this_launch_picked():
         start = probe.getsockname()[1]
     taken.add(start)
 
-    resolved = _bind_forward_ports(
+    resolved = _allocate_forward_ports(
         [{"host": "127.0.0.1", "host_port": None, "guest_port": 2345}],
         start=start, taken=taken,
     )
@@ -359,9 +361,9 @@ def test_a_pinned_forward_port_in_use_is_named():
         busy = listener.getsockname()[1]
 
         with pytest.raises(QMUError) as exc:
-            _bind_forward_ports(
+            _reserve_forward_ports(
                 [{"host": "127.0.0.1", "host_port": busy, "guest_port": 80}],
-                start=10021, taken=set(),
+                taken=set(),
             )
 
     assert str(busy) in str(exc.value)

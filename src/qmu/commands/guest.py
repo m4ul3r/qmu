@@ -1704,10 +1704,23 @@ def _compile_on_host(
     if chmod_rc != 0:
         result["compile_exit"] = chmod_rc
         result["compile_stderr"] = (
-            f"pushed {remote_bin} but could not make it executable: {chmod_err.strip()}"
+            (stderr + "\n" if stderr and not stderr.endswith("\n") else stderr)
+            + f"pushed {remote_bin} but could not make it executable: {chmod_err.strip()}"
         )
         return chmod_rc, result
     return 0, result
+
+
+def _compiler_notes(stdout: str, stderr: str) -> list[str | bytes]:
+    """Both compiler streams are diagnostics, never the program's stdout."""
+    notes: list[str | bytes] = []
+    if stdout:
+        notes.append(guest_bytes(stdout))
+        if stderr and not stdout.endswith("\n"):
+            notes.append(b"\n")
+    if stderr:
+        notes.append(guest_bytes(stderr))
+    return notes
 
 
 def _handle_compile(args: argparse.Namespace) -> Result:
@@ -1765,36 +1778,29 @@ def _handle_compile(args: argparse.Namespace) -> Result:
     remote_src = f"{remote_dir}/{source.name}"
     remote_bin = f"{remote_dir}/{name}"
 
-    if args.host_build:
-        delivery_offset = serial_log_offset(inst.serial_log)
-        try:
+    # The host path delivers a binary (including chmod); the guest path
+    # delivers the source. Neither has program output if delivery fails.
+    delivery_offset = serial_log_offset(inst.serial_log)
+    try:
+        if args.host_build:
             rc, result = _compile_on_host(args, inst, ssh, source, remote_bin)
-        except SSHError as exc:
-            # Delivering the host-built binary lost the transport (or the
-            # watcher stopped it): classified exactly as push/pull. The
-            # transferred file is the host-built binary, not the source, and
-            # the loss may have happened in the chmod that follows it.
-            return _classify_transfer_failure(
-                exc, inst=inst, start_offset=delivery_offset, operation="push",
-                local=f"{source.name} (host-built binary)", remote=remote_bin,
-                stem="compile",
-            )
-    else:
-        # Push source, watched like every transfer: a halted vCPU under scp
-        # is the paused envelope, a panic appended under it the crash class.
-        push_offset = serial_log_offset(inst.serial_log)
-        try:
+        else:
             ssh.push(
-                str(source),
+                args.source,
                 remote_src,
-                abort_when=_guest_abort_watcher(inst, start_offset=push_offset),
+                abort_when=_guest_abort_watcher(inst, start_offset=delivery_offset),
             )
-        except SSHError as exc:
-            return _classify_transfer_failure(
-                exc, inst=inst, start_offset=push_offset, operation="push",
-                local=str(source), remote=remote_src, stem="compile",
-            )
+    except SSHError as exc:
+        failure = _classify_transfer_failure(
+            exc, inst=inst, start_offset=delivery_offset, operation="push",
+            local=f"{source.name} (host-built binary)" if args.host_build else str(source),
+            remote=remote_bin if args.host_build else remote_src, stem="compile",
+        )
+        return _guest_result(
+            data=failure.data, text=failure.text, stem="compile", exit_code=failure.exit_code,
+        )
 
+    if not args.host_build:
         # Compile. The remote paths are quoted (a source name with a space or shell
         # metacharacter must not detonate the root shell); --cflags and --cc are
         # intentionally left unquoted — they are shell command words.
@@ -1821,12 +1827,11 @@ def _handle_compile(args: argparse.Namespace) -> Result:
             )
             if explained is None:
                 raise
-            status, data, stdout, text, notes = _with_guest_output(
-                explained, exc.stdout, exc.stderr
-            )
+            status, data, text = explained
+            data.update(_stream_fields(exc.stdout, exc.stderr))
             return _guest_result(
-                data=data, stdout=stdout, text=text, notes=notes, stem="compile",
-                exit_code=status,
+                data=data, text=text, notes=_compiler_notes(exc.stdout, exc.stderr),
+                stem="compile", exit_code=status,
             )
 
         result = {
@@ -1857,9 +1862,12 @@ def _handle_compile(args: argparse.Namespace) -> Result:
                 else f", or --host-build to compile on the host and push the binary"
             )
         )
-        return Result(
+        return _guest_result(
             data=result,
-            text=f"Compilation failed {where}:\n{str(result['compile_stderr']).strip()}",
+            notes=[
+                f"Compilation failed {where}:",
+                *_compiler_notes(result["compile_stdout"], result["compile_stderr"]),
+            ],
             stem="compile",
             exit_code=1,
         )

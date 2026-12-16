@@ -104,6 +104,8 @@ class _QMUArgumentParser(argparse.ArgumentParser):
         parsed, extras = self.parse_known_args(args, namespace)
         if extras:
             _absorb_trailing_positionals(self, parsed, extras)
+        if validate := getattr(parsed, "validate_args", None):
+            validate(parsed)
         return parsed
 
 

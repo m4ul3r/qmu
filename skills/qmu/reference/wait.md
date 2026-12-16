@@ -188,8 +188,10 @@ commands, use `kill --no-clean`.
   crash --vm X` then `qmu kill --vm X`; a `--pattern` crash → `qmu crash
   --vm X` then `qmu kill --vm X` while QEMU runs, `qmu prune --vm X` once it
   has stopped; after a `--pattern` `process_exited`, use `qmu log --vm X --tail 100`
-  then `qmu prune --vm X` **only if logs were kept**. Use `qmu kill --vm X --no-clean`
-  to keep them for later. A `--pattern` `debugger_stop` → `pry wait` and
+  then `qmu prune --vm X` **only if logs were kept under the original name**.
+  If the log disappeared or another VM took the name, use the wait's own
+  result instead. Use `qmu kill --no-clean --vm X` to keep logs for later.
+  A `--pattern` `debugger_stop` → `pry wait` and
   the debugger's resume, then the wait again.
 - No command prints the profile-sourced unknown-parameter note; `launch`
   keeps it in JSON only. Operator-param warnings still appear on `launch`.

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -10,7 +11,7 @@ import pytest
 
 from qmu import cli
 from qmu.commands import lifecycle
-from qmu.config import QMUConfig
+from qmu.config import QMUConfig, resolve_config
 from qmu.qemu import QEMUNetdevCapabilities, native_passt_problem
 
 
@@ -272,6 +273,50 @@ def test_doctor_user_backend_skips_native_passt_probe_and_external_requirement(
         "hint": "",
     }
     probe.assert_not_called()
+
+
+def test_doctor_blocks_duplicate_pinned_forwards_with_a_fix(
+    doctor_env, tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(lifecycle, "resolve_config", resolve_config)
+    config = tmp_path / "case.toml"
+    config.write_text(
+        '[machine]\narch = "aarch64"\n'
+        'forwards = ["26455:80", "81", "0.0.0.0:26455:82"]\n'
+        '[drive]\nrootfs = "rootfs.img"\n[ssh]\nkey = "id_ed25519"\n'
+    )
+    argv = ["doctor", "--config", str(config)]
+    assert cli.main(["--format", "json", *argv]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    row = _check(payload, "forwards")
+    assert not payload["ok"] and row["blocking"] and row["status"] == "fail"
+    assert "[machine] forwards" in row["detail"] and str(config) in row["detail"]
+    assert "26455" in row["detail"] and "bare GPORT" in row["hint"]
+    assert row["hint"] in payload["hint"]
+
+    assert cli.main(argv) == 1
+    text = capsys.readouterr().out
+    assert "[!] forwards:" in text and "26455" in text and row["hint"] in text
+
+
+def test_doctor_checks_forward_specs_without_probing_ports(doctor_env, monkeypatch, capsys):
+    doctor_env.config.net_backend = "user"
+    doctor_env.config.forwards = ["80", "26455:80", "80", "26456:81"]
+    monkeypatch.setattr(
+        socket.socket, "bind", lambda *args: pytest.fail("doctor tried to bind a port")
+    )
+    rc, payload = _run_json_doctor(capsys)
+    assert rc == 0 and payload["ok"]
+    assert _check(payload, "forwards")["status"] == "ok"
+
+
+def test_doctor_refuses_configured_forwards_on_passt(doctor_env, monkeypatch, capsys):
+    _passt_ok(monkeypatch)
+    doctor_env.config.forwards = ["80"]
+    rc, payload = _run_json_doctor(capsys)
+    row = _check(payload, "forwards")
+    assert rc == 1 and row["blocking"]
+    assert "net_backend=passt" in row["detail"] and "--net-backend user" in row["hint"]
 
 
 def test_doctor_text_matches_structured_unsupported_passt_message(

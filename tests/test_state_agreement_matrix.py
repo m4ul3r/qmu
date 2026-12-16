@@ -4230,6 +4230,35 @@ def _wait_owner(monkeypatch, owner):
     monkeypatch.setattr(lifecycle, "_daemon_wait_request", exited)
 
 
+@pytest.mark.parametrize("fmt", ["text", "json", "ndjson"])
+def test_wait_advice_does_not_point_to_the_successor_that_prune_sees(
+    cache, monkeypatch, capsys, fmt
+):
+    first = _vm_with_log(cache, VM, "first boot\n")
+    instance_mod.save_instance(first)
+    _decoy_running(monkeypatch)
+    monkeypatch.setattr(lifecycle, "find_orphan_qemus", lambda: [])
+    monkeypatch.setattr(instance_mod, "find_orphan_qemus", lambda: [])
+    monkeypatch.setattr(lifecycle, "_daemon_state", lambda inst: {})
+
+    def handoff(*args, **kwargs):
+        instance_mod.remove_instance(VM)
+        successor = _vm_with_log(cache, VM, "SECOND\n")
+        successor.pid = 0
+        instance_mod.save_instance(successor)
+        return {"reason": "process_exited", "exited": True}
+
+    monkeypatch.setattr(lifecycle, "_daemon_wait_request", handoff)
+    assert cli.main(["--format", fmt, "wait", "--vm", VM, "--pattern", "SECOND"]) == 1
+    out = capsys.readouterr().out
+    advice = out if fmt == "text" else json.loads(out)["hint"]
+    assert "original" in advice and "qmu prune" not in advice and "qmu log" not in advice
+    assert cli.main(["log", "--vm", VM]) == 0
+    assert capsys.readouterr().out.strip() == "SECOND"
+    assert cli.main(["--format", "json", "prune", "--vm", VM, "--dry-run"]) == 0
+    assert json.loads(capsys.readouterr().out)["would_prune"] == [VM]
+
+
 @pytest.mark.parametrize("fmt", ["json", "text"])
 @pytest.mark.parametrize("owner", ["standalone", "daemon", "released"])
 def test_bare_and_pattern_wait_agree_that_a_killed_vm_exited(

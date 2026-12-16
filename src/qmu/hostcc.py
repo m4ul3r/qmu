@@ -206,7 +206,11 @@ def host_compile(
         flags = shlex.split(cflags)
     except ValueError as exc:
         raise QMUError(f"--cflags is not parseable: {exc}") from exc
-    argv = [*cc, *flags, "-o", str(output), str(source)]
+    # Path strips a leading ./, and GCC does not accept -- to end options.
+    operand = str(source)
+    if operand.startswith("-"):
+        operand = "./" + operand
+    argv = [*cc, *flags, "-o", str(output), operand]
     try:
         proc = subprocess.run(
             argv,

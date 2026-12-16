@@ -1082,7 +1082,31 @@ def test_timeout_text_distinguishes_last_probe_from_retained_logs(harness, capsy
     assert "stopped (state preserved)" in captured.err and "qmu log --vm run-vm" in captured.err
 
 
-def test_no_net_is_accepted_and_forwarded(harness):
+@pytest.mark.parametrize("fmt", ["text", "json", "ndjson"])
+@pytest.mark.parametrize("argv", [["--no-net", "--", "id"], ["id", "--no-net", "--keep"]])
+def test_no_net_requires_an_endpoint_before_boot(harness, capsys, fmt, argv):
+    install, state = harness
+    ssh = install()
+    with pytest.raises(SystemExit) as error:
+        cli.main(_argv("--format", fmt, "--name", "run-vm", *argv))
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    if fmt == "text":
+        assert not captured.out
+        message = captured.err
+    else:
+        payload = json.loads(captured.out)
+        assert payload["error_type"] == "UsageError" and not payload["ok"]
+        message = payload["error"]
+    assert "--no-net requires --ssh-port" in message
+    assert not state["launched"] and not state["kills"] and not ssh.probes
+
+
+@pytest.mark.parametrize("options", [
+    ["--no-net", "--ssh-port", "10099"],
+    ["--ssh-port=10099", "--no-net"],
+])
+def test_no_net_is_accepted_and_forwarded(harness, options):
     """--no-net is NOT an SSH-less mode: it suppresses qmu's own NIC so a
     manually supplied one can take over, which is the documented arm32/MMIO
     topology (--no-net + --qemu-arg=-netdev ...hostfwd + a matching --ssh-port).
@@ -1091,7 +1115,7 @@ def test_no_net_is_accepted_and_forwarded(harness):
     install(run_result=(0, "", ""))
 
     rc = cli.main(_argv(
-        "--no-net", "--ssh-port", "10099",
+        *options,
         "--qemu-arg=-netdev", "--qemu-arg=user,id=n0,hostfwd=tcp::10099-:22",
         "id",
     ))

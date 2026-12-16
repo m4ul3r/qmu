@@ -213,10 +213,9 @@ def _resolve_config_from_args(args: argparse.Namespace) -> QMUConfig:
     elif getattr(args, "reboot", False):
         cli_overrides["no_reboot"] = False
 
-    config_path = getattr(args, "config", None)
     return resolve_config(
         cli_overrides=cli_overrides or None,
-        config_path_override=Path(config_path) if config_path else None,
+        config_path_override=getattr(args, "config", None),
     )
 
 
@@ -1059,9 +1058,8 @@ def _add_launch_opts(parser: argparse.ArgumentParser, *, run_mode: bool = False)
     # --ssh-port). Rejecting it would make that valid configuration unreachable
     # from `run`.
     parser.add_argument("--no-net", action="store_true",
-                        help="Disable qmu's own NIC (-nic none). On `run`, supply a "
-                             "replacement via --qemu-arg and a matching --ssh-port, "
-                             "or the guest will be unreachable.")
+                        help="Disable qmu's own NIC (-nic none). `run` requires --ssh-port "
+                             "matching the host forward on your replacement NIC.")
     parser.add_argument("--net-backend", default=None, dest="net_backend",
                         choices=["user", "passt"],
                         help="Network backend: 'user' (slirp, default) or 'passt' "

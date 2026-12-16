@@ -355,6 +355,55 @@ def test_integer_tool_arguments_accept_whole_numbers_without_rounding():
     run(exercise)
 
 
+def test_empty_config_is_not_omission_on_typed_or_raw_tools(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "qmu.toml").write_text("[machine]\ncpus = 3\n")
+    assert _call("qmu_config_show").structured_content["machine"]["cpus"] == 3
+    for name, arguments in (
+        ("qmu_config_show", {"config": ""}),
+        ("qmu_argv", {"argv": ["config", "show", "--config", ""]}),
+    ):
+        result = _call(name, arguments)
+        failure = result.structured_content
+        assert result.is_error and failure["qmu_exit"] == 1
+        assert failure["error_type"] == "ConfigError" and "empty" in failure["error"]
+
+
+def test_boolean_tool_arguments_require_json_booleans():
+    paths.instances_dir().mkdir(exist_ok=True)
+    paths.serial_log_path("colors").write_text("red\nblue\n")
+
+    async def exercise(client):
+        args = {"vm": "colors", "tail": 1.0}
+        for flags, expected in (({}, "blue\n"), ({"full": False}, "blue\n"), ({"full": True}, "red\nblue\n")):
+            result = await client.call_tool("qmu_log", {**args, **flags})
+            assert result.structured_content["qmu_exit"] == 0
+            assert result.structured_content["log"] == expected
+
+        for value in ("false", "true", "", 0, 1, 1.0, [], [False], {}, None):
+            result = await client.call_tool("qmu_log", {**args, "full": value})
+            env = result.structured_content
+            assert result.is_error and env["ok"] is False, value
+            assert env["qmu_exit"] == 2 and env["error_type"] == "UsageError"
+            assert "--full" in env["error"] and env["usage"].startswith("usage: qmu log")
+            assert env["hint"] == "qmu log --help"
+        raw = await client.call_tool("qmu_argv", {"argv": ["log", "--vm", "colors", "--full=false"]})
+        assert raw.structured_content["qmu_exit"] == 2
+
+    run(exercise)
+
+
+def test_invalid_prune_flags_are_refused_before_removing_logs():
+    _retain_logs("retained")
+    for flags, flag in (({"dry_run": True, "keep_logs": "false"}, "--keep-logs"),
+                        ({"dry_run": None}, "--dry-run")):
+        result = _call("qmu_prune", {"vm": "retained", **flags})
+        env = result.structured_content
+        assert result.is_error and env["qmu_exit"] == 2 and env["error_type"] == "UsageError"
+        assert flag in env["error"] and env["hint"] == "qmu prune --help"
+        assert paths.serial_log_path("retained").read_text() == "boot: retained\n"
+
+
 def test_list_tool_filters_retained_vms_by_exact_id():
     _retain_logs("daily", "daily check")
     all_vms = _call("qmu_list").structured_content

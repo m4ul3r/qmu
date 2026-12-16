@@ -36,7 +36,10 @@ qmu launch --name X --no-replace -- -no-shutdown           # raw QEMU args only 
   127.0.0.1:2345 …`, an HTTP service under test — instead of an `ssh -L` qmu
   does not manage or a `--no-net` manual NIC. HOST defaults to `127.0.0.1`; a
   bare `GPORT` auto-allocates the host port under the same port lock as SSH.
-  The mapping is recorded on the VM: `forwards: [{"host", "host_port",
+  Automatic SSH, GDB and guest forwards skip all pinned host ports regardless
+  of flag or list order. `qmu doctor` flags duplicate host ports in `[machine]
+  forwards` without binding them; use distinct host ports or bare `GPORT`s.
+  Mappings are recorded in input order: `forwards: [{"host", "host_port",
   "guest_port"}]` in `launch`/`status`/`list` JSON, `Forward: 127.0.0.1:10022
   -> guest:2345` in text. A pinned port already in use is exit 1 naming it;
   `--forward` with `--no-net`/`--harness` (no qmu NIC) or `net_backend=passt`

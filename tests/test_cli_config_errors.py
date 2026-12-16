@@ -883,6 +883,20 @@ def test_gated_verb_and_config_show_still_refuse_byte_identically(
     assert "before every non-exempt subcommand" in show_err
 
 
+@pytest.mark.parametrize("command", [
+    ["config", "show"], ["doctor"], ["status", "--vm", "v"], ["list"],
+    ["log", "--vm", "v"], ["crash", "--vm", "v"], ["launch", "--harness"], ["run", "id"],
+])
+@pytest.mark.parametrize("option", [["--config", ""], ["--config="]])
+def test_empty_explicit_config_does_not_select_project(config_cli_env, capsys, command, option):
+    config_cli_env["project"].write_text("[machine]\ncpus = 3\n")
+    assert cli.main(["--format", "json", *command, *option]) == 1
+    problem = json.loads(capsys.readouterr().out)
+    assert problem["error_type"] == "ConfigError"
+    assert "--config" in problem["error"] and "empty" in problem["error"]
+    assert "omit --config" in problem["hint"]
+
+
 def test_explicit_config_refusal_points_at_the_flag_not_at_cwd(
     config_cli_env, capsys
 ):

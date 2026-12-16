@@ -857,7 +857,7 @@ def global_config_warnings() -> tuple[str, ...]:
 
 def resolve_config(
     cli_overrides: dict[str, Any] | None = None,
-    config_path_override: Path | None = None,
+    config_path_override: str | Path | None = None,
 ) -> QMUConfig:
     """Build a QMUConfig by layering: defaults < global < project < CLI.
 
@@ -901,6 +901,12 @@ def resolve_config(
     # typo'd --config made `list` report "No VMs." instead of refusing).
     if config_path_override is not None:
         ppath = Path(config_path_override).resolve()
+        if config_path_override == "":
+            raise ConfigError(
+                ppath, "--config was given an empty path",
+                hint="Pass a file path or omit --config to use the project configuration.",
+                recovery=_EXPLICIT_CONFIG_RECOVERY,
+            )
         if not ppath.is_file():
             raise ConfigError(
                 ppath, "file not found", recovery=_EXPLICIT_CONFIG_RECOVERY

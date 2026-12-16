@@ -97,7 +97,10 @@ from ..serial import (
     serial_log_offset,
 )
 from ..ssh import probe_refused_auth
-from ..vm import BootFile, inspect_boot_file, launch_vm, resolve_cmdline, suspect_dotted_params
+from ..vm import (
+    BootFile, inspect_boot_file, launch_vm, resolve_cmdline, resolve_forwards,
+    suspect_dotted_params,
+)
 from .._cliutil import (
     Result,
     _add_common_opts,
@@ -401,8 +404,11 @@ def _profile_params(inst: Any, config: QMUConfig | None = None) -> set[str]:
     # crediting it would misattribute the caller's own params to qmu.
     if getattr(inst, "cmdline_override", False):
         return set()
-    # A fresh boot knows the exact profile, including an explicit --config.
-    # Only a later `wait` has to look it up again.
+    # A wait can run in another project, or after the launch config was
+    # edited. Only pre-#301 records have to look up the profile again.
+    recorded = getattr(inst, "profile_cmdline", None)
+    if recorded is not None:
+        return set(recorded.split())
     if config is None:
         try:
             config = resolve_config()
@@ -3187,6 +3193,20 @@ def _pattern_wait_via_daemon(
     )
 
 
+def _wait_log_retained(inst: VMInstance, tail: SerialTail) -> bool:
+    """A pinned report survives unlink; advice by name must not follow it (#296)."""
+    try:
+        with instance_artifacts_lock():
+            current = load_instance(inst.vm_id)
+            # A log-only remnant can be read and pruned without a record.
+            return tail.still_named() and (
+                current is None or launch_identity(current) == launch_identity(inst)
+            )
+    except (OSError, ValueError, RecursionError):
+        # Metadata failure limits follow-up advice, not the completed scan.
+        return False
+
+
 def _finish_pattern_wait(
     args: argparse.Namespace,
     inst: Any,
@@ -3326,6 +3346,15 @@ def _finish_pattern_wait(
             f"check qmu log {vm_selector(vm)} --tail 50 for the marker (scan started at "
             f"byte {start_offset})"
         )
+    if reason in ("process_exited", "crash") and not _wait_log_retained(inst, tail):
+        # The result and any crash are from the original open file. Neither
+        # log nor prune (nor kill for a panic) can safely target it by name.
+        result["hint"] = (
+            "The original record or console is no longer available under this name. "
+            "Use this wait's captured evidence, not a later command by name. "
+            "For future runs, use kill --no-clean to retain logs."
+        )
+        lines_out.append(result["hint"])
     return Result(data=result, text=lines_out, stem="wait", exit_code=exit_code).warn(*warnings)
 
 
@@ -4181,10 +4210,7 @@ def _invalid_path_detail(config: QMUConfig, field_name: str, file: BootFile) -> 
 
 
 def _handle_doctor(args: argparse.Namespace) -> Result:
-    config_path = getattr(args, "config", None)
-    config = resolve_config(
-        config_path_override=Path(config_path) if config_path else None,
-    )
+    config = resolve_config(config_path_override=getattr(args, "config", None))
     checks: list[dict[str, Any]] = []
 
     # Config sources — distinguish "loaded a file" from "defaults only", and
@@ -4268,6 +4294,19 @@ def _handle_doctor(args: argparse.Namespace) -> Result:
             hint="" if passt_problem is None else
                  "set [machine] net_backend = \"user\" or install a QEMU built with -netdev passt",
         ))
+
+    if config.forwards:
+        try:
+            resolve_forwards(config)
+        except QMUError as exc:
+            checks.append(_doctor_row(
+                "forwards", "fail", str(exc), hint=exc.hint,
+                summary=f"{exc} Fix: {exc.hint}",
+            ))
+        else:
+            checks.append(_doctor_row(
+                "forwards", "ok", "valid configuration; host ports checked at launch",
+            ))
 
     # Cross toolchain: only meaningful when the configured guest arch is not
     # the host's. `compile --host` and `qmu gdb` pick these by guest arch.

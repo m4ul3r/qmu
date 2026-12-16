@@ -268,6 +268,15 @@ class SerialTail:
             finally:
                 self._pinned = None
 
+    def still_named(self) -> bool:
+        """Can a new reader at the log path still see this wait's evidence?"""
+        if self._pinned is None:
+            return False
+        try:
+            return os.path.samefile(self._pinned[0].fileno(), self.path)
+        except OSError:
+            return False
+
     def read_lines(self) -> list[str]:
         """Complete lines appended since the last call.
 

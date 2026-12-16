@@ -9,12 +9,13 @@ hang the caller forever.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
 
 from qmu import cli
 from qmu.commands import lifecycle
-from qmu.instance import VMInstance
+from qmu.instance import VMInstance, load_instance, remove_instance, save_instance
 from qmu.serial import SerialTail
 
 
@@ -297,6 +298,48 @@ def test_clean_kill_preserves_the_final_scan(wait_env, monkeypatch, capsys, last
         assert payload["reason"] == "process_exited"
         assert "kill --no-clean" in payload["hint"]
         assert "read the retained log" not in payload["hint"]
+
+
+@pytest.mark.parametrize("backend", ["standalone", "daemon", "released"])
+@pytest.mark.parametrize("successor", ["stopped", "same-log", "log-only"])
+@pytest.mark.parametrize("panic", [False, True])
+def test_delayed_pattern_wait_does_not_target_a_successor(
+    wait_env, monkeypatch, capsys, backend, successor, panic
+):
+    first = _instance(str(wait_env))
+    save_instance(first)
+    other = replace(first, started_at="next launch")
+    alive = True
+
+    def handoff(*args, **kwargs):
+        nonlocal alive
+        alive = False
+        if panic:
+            wait_env.write_text(TERMINAL_PANIC_LOG)
+        remove_instance(first.vm_id)
+        if successor != "same-log":
+            wait_env.unlink()
+            wait_env.write_text("SECOND\n")
+        if successor != "log-only":
+            save_instance(other)
+        if backend == "released":
+            raise lifecycle._WaitReleased("released")
+        return {"reason": "process_exited", "terminal_panic_seen": panic}
+
+    monkeypatch.setattr(lifecycle, "instance_alive", lambda inst: alive)
+    if backend == "standalone":
+        monkeypatch.setattr(lifecycle.time, "sleep", handoff)
+    else:
+        monkeypatch.setattr(lifecycle, "_daemon_state", lambda inst: {})
+        monkeypatch.setattr(lifecycle, "_daemon_wait_request", handoff)
+    rc, result = _run_json(capsys, "--pattern", "SECOND", "--ignore-crash", "--timeout", "5")
+    assert rc == (3 if panic else 1)
+    assert result["reason"] == "process_exited" and not result["matched"]
+    if panic:
+        assert "Kernel panic" in result["crash"]
+    assert "original" in result["hint"] and "--vm" not in result["hint"]
+    assert "qmu prune" not in result["hint"] and "qmu log" not in result["hint"]
+    assert load_instance(first.vm_id) == (None if successor == "log-only" else other)
 
 
 def test_unlink_during_live_wait_is_inconclusive(wait_env, monkeypatch, capsys):
