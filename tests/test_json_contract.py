@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 
-from qmu import cli
+from qmu import cli, output
 from qmu.commands import lifecycle
 from qmu.instance import QMUError
 
@@ -233,6 +233,37 @@ def test_transient_write_failure_does_not_overwrite_report_with_error(
     assert "write failed" in failure["error"]
     assert failure["operation_exit"] == 0
     assert out.read_text() == "last good report"
+
+
+@pytest.mark.parametrize("fmt", ["json", "ndjson"])
+@pytest.mark.parametrize("command, operation_exit", [("version", 0), ("status", 1)])
+def test_rejected_spill_marker_keeps_original_outcome(
+    fmt, command, operation_exit, monkeypatch, tmp_path, capsys
+):
+    # Force both small results to spill outside the marker's allowed root,
+    # as when a date directory points elsewhere.
+    monkeypatch.setenv("QMU_TEMP_DIR", str(tmp_path))
+    outside = tmp_path / "outside"
+    monkeypatch.setattr(output, "spill_root", lambda: outside)
+    monkeypatch.setattr(output, "_estimate_tokens", lambda rendered: 50000)
+
+    rc = cli.main(["--format", fmt, command])
+
+    captured = capsys.readouterr()
+    assert rc == 4
+    assert "Traceback" not in captured.err
+    if fmt == "ndjson":
+        assert len(captured.out.splitlines()) == 1
+    failure = json.loads(captured.out)
+    assert failure["ok"] is False
+    assert failure["error_type"] == "OutputDeliveryError"
+    assert "spill artifact must be under" in failure["error"]
+    assert failure["operation_exit"] == operation_exit
+    assert "artifact_path" not in failure
+    assert not any(path.is_file() for path in outside.rglob("*"))
+    if operation_exit:
+        assert failure["operation_error_type"] == "QMUError"
+        assert "No running VMs" in failure["operation_error"]
 
 
 def test_failed_automatic_spill_bounds_error_and_keeps_warnings(monkeypatch, tmp_path, capsys):

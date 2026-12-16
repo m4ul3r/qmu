@@ -231,4 +231,6 @@ even though qmu exited 4. `dispatched: false` means the config gate stopped
 the command before handler entry. Original errors and hints appear as
 `operation_error_type`, `operation_error`, `operation_hint`. This receipt
 omits bulky output and clips long strings and warning lists (`warnings_omitted`
-counts extra entries). NDJSON chunks already sent stay before the receipt.
+counts extra entries). If a debugger stop left the guest command running,
+`detached_output` gives the full path to its further output even when the
+hint is clipped. NDJSON chunks already sent stay before the receipt.

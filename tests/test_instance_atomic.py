@@ -9,6 +9,7 @@ QMU_CACHE_DIR at a per-test tmp dir, so instances_dir() is disposable here.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -133,6 +134,54 @@ def test_failed_epoch_replace_preserves_old_record_and_caller(monkeypatch):
     assert original.guest_epoch_serial_offset == 7
     assert load_instance("vm-10022") == original
     assert list(instances_dir().glob("*.tmp")) == []
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+def test_late_writers_cannot_recreate_or_modify_a_reused_record(replacement, monkeypatch):
+    from qmu import debug
+    from qmu.commands import qmp_cmds
+
+    original = _make("old-vm", gdb_port=1234)
+    save_instance(original)
+    remove_instance(original.vm_id)
+    current = replace(original, started_at="later", gdb_bridge_pid=777) if replacement else None
+    if current is not None:
+        save_instance(current)
+
+    def wrong_guest(*args, **kwargs):
+        pytest.fail("touched a different launch")
+
+    monkeypatch.setattr(qmp_cmds.daemon_client, "adopt_epoch", wrong_guest)
+    monkeypatch.setattr(qmp_cmds, "_drop_ssh_master", wrong_guest)
+    monkeypatch.setattr(debug, "reap_bridge", wrong_guest)
+    qmp_cmds._persist_epoch(original, 90)
+    qmp_cmds._sever_sessions(original, "system_reset")
+    debug.mark_debugger_epoch(original, 90)
+    assert not debug.reap_bridge_on_exit(original)
+    assert load_instance(original.vm_id) == current
+
+
+def test_epoch_write_holds_ownership_until_publication(monkeypatch):
+    import fcntl
+    import os
+    from qmu import instance
+
+    original = _make("same-vm")
+    save_instance(replace(original, gdb_bridge_pid=77))
+    publish = os.replace
+    flock = fcntl.flock
+
+    def publish_while_locked(src, dst):
+        with monkeypatch.context() as probe:
+            probe.setattr(fcntl, "flock", lambda fd, op: flock(fd, op | fcntl.LOCK_NB))
+            with pytest.raises(BlockingIOError), instance.instance_artifacts_lock():
+                pytest.fail("handoff overlapped publication")
+        publish(src, dst)
+
+    monkeypatch.setattr(os, "replace", publish_while_locked)
+    save_guest_epoch_serial_offset(original, 19)
+    updated = load_instance(original.vm_id)
+    assert updated.gdb_bridge_pid == 77 and updated.guest_epoch_serial_offset == 19
 
 
 def test_no_leftover_temp_files():

@@ -26,8 +26,8 @@ from ..instance import (
     choose_instance,
     proc_pid_start,
     save_guest_epoch_serial_offset,
-    save_instance,
     save_ssh_severed,
+    update_instance,
     vm_selector,
 )
 from ..snapshot import (
@@ -360,7 +360,10 @@ def _sever_sessions(inst: VMInstance, cause: str) -> VMInstance:
     if inst.ssh_port is None:
         return inst  # no SSH endpoint, no session to sever
     try:
-        inst = save_ssh_severed(inst, cause)
+        updated = save_ssh_severed(inst, cause)
+        if updated is None:
+            return inst  # A replacement may already be using this port.
+        inst = updated
     except OSError:
         pass  # best-effort, like the teardown: the severed command keeps the old wording
     _drop_ssh_master(inst)
@@ -646,8 +649,7 @@ def _handle_snapshot_save(args: argparse.Namespace) -> Result:
     # stop is clean (GDB lifts them while stopped), so the warning only fires
     # when qmu could not confirm one, and names the save-at-a-stop recovery.
     # Gated on the STUB, not a live client: bytes an uncleanly-detached bridge
-    # left behind (the #40 case) are captured too. Only a successful save
-    # wrote an image.
+    # left behind (the #40 case) are captured too. Classify verified saves only.
     state, line = stop.coherence
     if state is not None:
         res = replace(res, data={**res.data, **stop.image_keys()})
@@ -668,13 +670,18 @@ def _persist_epoch(inst: VMInstance, offset: int) -> VMInstance:
     QMP RESET, so without the hand-off `status`/`list` kept scoping the guest
     axis to the pre-load generation while `qmu crash` used the record (#135).
     """
-    inst = save_guest_epoch_serial_offset(inst, offset)
-    daemon_client.adopt_epoch(inst.vm_id, offset)
-    return inst
+    updated = save_guest_epoch_serial_offset(inst, offset)
+    if updated is None:
+        return inst  # The named VM disappeared or changed during the mutation.
+    daemon_client.adopt_epoch(updated, offset)
+    return updated
 
 
 def _handle_snapshot_load(args: argparse.Namespace) -> Result:
     inst = _choose_running(args.vm, "snapshot load")
+    refusal = snapshot_name_error(args.name, "load")
+    if refusal is not None:
+        return _snapshot_result(args, "load", inst, refusal)
     epoch_offset = serial_log_offset(inst.serial_log)
 
     def sever() -> None:
@@ -764,6 +771,9 @@ def _handle_snapshot_list(args: argparse.Namespace) -> Result:
 
 def _handle_snapshot_delete(args: argparse.Namespace) -> Result:
     inst = _choose_running(args.vm, "snapshot delete")
+    refusal = snapshot_name_error(args.name, "delete")
+    if refusal is not None:
+        return _snapshot_result(args, "delete", inst, refusal)
     with _qmp_ctx(inst) as qmp:
         result = delete_snapshot(qmp, args.name)
     return _snapshot_result(args, "delete", inst, result)
@@ -1110,7 +1120,15 @@ def _handle_gdb(args: argparse.Namespace) -> Result:
         gdb_bridge_pid=bridge_pid,
         gdb_bridge_pid_start=proc_pid_start(bridge_pid) if bridge_pid else None,
     )
-    save_instance(inst)
+    if update_instance(
+        inst, gdb_bridge_pid=bridge_pid, gdb_bridge_pid_start=inst.gdb_bridge_pid_start
+    ) is None:
+        reap_bridge(inst)
+        raise QMUError(
+            f"VM '{inst.vm_id}' was removed or replaced during debugger attachment.",
+            hint=f"Check the current launch: qmu status {vm_selector(inst.vm_id)}",
+            vm_id=inst.vm_id,
+        )
     # The new client sees the guest as it is now; only a reboot after this
     # is news to it (#184).
     inst = mark_debugger_attached(inst)

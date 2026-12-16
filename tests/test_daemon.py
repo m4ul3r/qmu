@@ -289,6 +289,27 @@ def test_only_a_guest_requested_reset_stamps_the_sessions_it_cut(daemon_env, vm)
     assert load_instance("fake-vm").ssh_severed_at >= before
 
 
+def test_delayed_guest_reset_cannot_stamp_a_replacement(daemon_env, vm, monkeypatch):
+    from qmu.daemon import VMWatch
+    from qmu.ssh import SSHClient
+
+    first = replace(vm["inst"], harness=False, ssh_port=10099, ssh_key="key")
+    old_watch = VMWatch(vm_id=first.vm_id, inst=first)
+    second = replace(first, started_at="later")
+    save_instance(second)
+    monkeypatch.setattr(SSHClient, "close_control_master", lambda self: pytest.fail("cut successor SSH"))
+    daemon_env._persist_reset(old_watch, 42, guest_reset=True)
+    assert load_instance(first.vm_id) == second
+    assert old_watch.inst == first
+
+    # A notification sent after a successful record write can itself arrive late.
+    daemon_client.watch(first.vm_id)
+    daemon_client.adopt_epoch(first, 10)
+    assert daemon_env.vm_state(first.vm_id)["epoch_offset"] == 0
+    daemon_client.adopt_epoch(second, 10)
+    assert daemon_env.vm_state(first.vm_id)["epoch_offset"] == 10
+
+
 def test_stop_and_resume_events_update_running(daemon_env, vm):
     daemon_client.watch("fake-vm")
     vm["server"].replies["query-status"] = {"status": "debug", "running": False}
@@ -307,7 +328,7 @@ def test_qmp_eof_marks_exited_once_the_process_is_gone(daemon_env, vm, monkeypat
     alive = {"v": True}
     monkeypatch.setattr(daemon_mod, "instance_alive", lambda inst: alive["v"])
     reaped: list[str] = []
-    monkeypatch.setattr(daemon_mod.debug_mod, "reap_bridge_on_exit", lambda vm_id: reaped.append(vm_id))
+    monkeypatch.setattr(daemon_mod.debug_mod, "reap_bridge_on_exit", lambda inst: reaped.append(inst.vm_id))
     alive["v"] = False
     vm["server"].drop_client()
     _wait_until(lambda: daemon_env.vm_state("fake-vm").get("exited") is True, what="exit")
@@ -810,7 +831,7 @@ def test_wait_reset_warning_rides_the_result_once(daemon_env, vm, monkeypatch, c
 
 
 def test_pattern_wait_returns_on_append_without_client_polling(daemon_env, vm):
-    daemon_client.watch("fake-vm")
+    state = daemon_client.watch("fake-vm")
     conn = daemon_client.connect()
     assert conn is not None
     got: dict = {}
@@ -819,7 +840,7 @@ def test_pattern_wait_returns_on_append_without_client_polling(daemon_env, vm):
         with conn:
             got.update(conn.request(
                 "wait", budget=15.0, vm_id="fake-vm", pattern="MARKER", timeout=10.0,
-                start_offset=0,
+                launch_id=state["launch_id"], start_offset=0,
             ))
 
     t = threading.Thread(target=waiter)
@@ -842,13 +863,14 @@ def test_wait_deadline_is_enforced_by_the_daemon(daemon_env, vm):
     """The `timeout` request field is the wait's deadline — distinct from the
     client's socket budget. A deadline that never reached the daemon made a
     `wait --timeout 12` hang until the socket budget tripped (exit 4)."""
-    daemon_client.watch("fake-vm")
+    state = daemon_client.watch("fake-vm")
     conn = daemon_client.connect()
     assert conn is not None
     started = time.monotonic()
     with conn:
         reply = conn.request(
             "wait", budget=10.0, vm_id="fake-vm", pattern="NEVER", timeout=0.4, start_offset=0,
+            launch_id=state["launch_id"],
         )
     assert reply["reason"] == "timeout"
     assert 0.3 < time.monotonic() - started < 3.0
@@ -1085,6 +1107,38 @@ def test_bare_wait_ends_on_observed_exit(daemon_env, vm, monkeypatch, capsys):
     assert payload["reason"] == "process_exited"
     assert payload["last_event"] == "SHUTDOWN"
     assert payload["qmp"] == "daemon"
+
+
+@pytest.mark.parametrize("pattern", [False, True])
+def test_name_reused_between_log_pin_and_subscription(daemon_env, vm, monkeypatch, pattern):
+    """The socket request, not just the preceding state lookup, must identify A."""
+    first = vm["inst"]
+    name = first.vm_id
+    second = replace(first, started_at="later")
+    daemon_client.watch(name)
+    subscribe = lifecycle._daemon_wait_request
+
+    def reuse(*args, **kwargs):
+        assert daemon_env.unwatch(name)
+        vm["log"].unlink()
+        vm["log"].write_text(BANNER + "successor\nKernel panic - not syncing: test\n")
+        save_instance(second)
+        assert daemon_env.watch(name)["panicked"]
+        monkeypatch.setattr(lifecycle, "instance_alive", lambda inst: inst.started_at == "later")
+        return subscribe(*args, **kwargs)
+
+    monkeypatch.setattr(lifecycle, "_daemon_wait_request", reuse)
+    extra = ["--pattern", "successor"] if pattern else []
+    result = cli.invoke(["wait", "--vm", name, "--timeout", "1", *extra])
+    assert result.exit_code == (1 if pattern else 0)
+    assert result.data["reason"] == "process_exited" and not result.data["crash"]
+    if pattern:
+        assert not result.data["matched"]
+    else:
+        assert not result.data["cleaned"]
+        assert result.data["console_tail"] == [BANNER.rstrip(), "booting"]
+    assert load_instance(name) == second
+    assert lifecycle._daemon_state(second)["panicked"]
 
 
 @pytest.mark.parametrize("successor", [None, "stopped", "running"])

@@ -127,6 +127,15 @@ def _spill_path(stem: str, suffix: str) -> Path:
     return Path(name)
 
 
+def _mark_spill(path: Path) -> None:
+    # A rejected artifact (e.g. a date directory symlinked outside the
+    # spill root) is a delivery failure, not a failure of the handler.
+    try:
+        mark_spill_artifact(path)
+    except ValueError as exc:
+        raise OSError(str(exc)) from exc
+
+
 def _estimate_tokens(rendered: str) -> int:
     return math.ceil(len(rendered) / _CHARS_PER_TOKEN)
 
@@ -208,6 +217,10 @@ def delivery_failure(
         payload[key] = _bounded(item) if isinstance(item, str) else item
     if isinstance(value.get("error"), str):
         payload["operation_error"] = _bounded(value["error"])
+    # This is a path qmu already created (bounded by the filesystem), not
+    # guest output. Clipping it would lose access to the still-running command.
+    if isinstance(value.get("detached_output"), str):
+        payload["detached_output"] = value["detached_output"]
     for key in ("autoselected", "guest_mutated"):
         if isinstance(value.get(key), bool):
             payload[key] = value[key]
@@ -348,7 +361,7 @@ def write_output_result(
     spill_path = _spill_path(stem, suffix)
     try:
         spill_path.write_bytes(encoded)
-        mark_spill_artifact(spill_path)
+        _mark_spill(spill_path)
     except BaseException:
         spill_path.unlink(missing_ok=True)
         raise
@@ -410,7 +423,7 @@ def write_bytes_result(
     try:
         out_path.write_bytes(raw)
         if spilled:
-            mark_spill_artifact(out_path)
+            _mark_spill(out_path)
     except BaseException:
         if spilled:
             out_path.unlink(missing_ok=True)

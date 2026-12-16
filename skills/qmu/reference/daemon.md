@@ -47,7 +47,12 @@ client (`reference/mcp.md`).
 
 The daemon keeps a VM's watch until its recorded process is **positively
 gone** (PID + start-time, the same identity every command uses). A QMP
-`SHUTDOWN` event alone is never treated as death. Two consequences:
+`SHUTDOWN` event alone is never treated as death.
+
+Reusing a VM name does not transfer an in-flight wait to the next launch.
+If the original guest exits before the daemon can subscribe, the client
+finishes against the original process and open serial log. Late reset
+events from the old VM cannot change the new VM's recorded boot boundary.
 
 - **`kill` quits *through* the daemon** (the `quit` rides the daemon's own
   connection; `--force` skips `quit` and the socket EOF does the same job),

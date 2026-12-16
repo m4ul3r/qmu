@@ -119,7 +119,7 @@ class FakeQMP:
     of successive answers) and records `cont`.
     """
 
-    def __init__(self, response: str, *, listing: str = "", running=None, stopped="paused"):
+    def __init__(self, response: str, *, listing: str | Exception = "", running=None, stopped="paused"):
         self._response = response
         self._listing = listing
         self._running = list(running or [])
@@ -130,6 +130,8 @@ class FakeQMP:
     def execute_hmp(self, command_line: str, timeout: float = 30.0) -> str:
         self.calls.append(command_line)
         if command_line == "info snapshots":
+            if isinstance(self._listing, Exception):
+                raise self._listing
             return self._listing
         return self._response
 

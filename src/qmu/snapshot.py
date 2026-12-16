@@ -209,12 +209,19 @@ def save_snapshot(qmp: QMPClient, name: str, timeout: float = SAVEVM_BASE_SECOND
     result = qmp.execute_hmp(f"savevm {name}", timeout=timeout).strip()
     if hmp_failed(result):
         return SnapshotResult(False, result, reason=_classify_hmp_failure(result))
-    if name not in snapshot_tags(qmp):
+    # Only a timeout of savevm itself can mean QEMU is still writing.
+    # A failed read-back must not keep the debugger stopped for that write.
+    try:
+        tags = snapshot_tags(qmp)
+    except (QMPError, OSError) as exc:
+        message = f"'info snapshots' failed after savevm for '{name}': {exc}"
+    else:
+        if name in tags:
+            return SnapshotResult(True, result or f"Snapshot '{name}' saved.")
         message = f"Snapshot '{name}' is not listed by 'info snapshots' after savevm"
-        if result:
-            message += f": {result}"
-        return SnapshotResult(False, message, reason="unverified")
-    return SnapshotResult(True, result or f"Snapshot '{name}' saved.")
+    if result:
+        message += f": {result}"
+    return SnapshotResult(False, message, reason="unverified")
 
 
 # What QEMU's `load_snapshot()` prints when it refuses BEFORE touching the

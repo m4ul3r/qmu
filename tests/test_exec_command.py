@@ -1173,6 +1173,24 @@ def test_failed_out_after_exec_keeps_final_receipt(
     assert "stdout" not in failure
 
 
+@pytest.mark.parametrize("fmt", ["json", "ndjson"])
+def test_failed_out_keeps_exact_detached_output_when_hint_is_clipped(
+    streaming, capsys, tmp_path, fmt
+):
+    detached = tmp_path.joinpath(*(["d" * 200] * 3), "exec-detached.txt")
+    streaming([], raises=SSHAborted("halted", detached_output=detached, stdout="", stderr=""))
+
+    rc = cli.main(["exec", "--vm", "exec-vm", "--format", fmt, "--out", str(tmp_path), "cmd"])
+
+    assert rc == 4
+    failure = json.loads(capsys.readouterr().out)
+    assert failure["error_type"] == "OutputDeliveryError"
+    assert failure["operation_exit"] == 1
+    assert failure["exit_code"] is None
+    assert str(detached) not in failure["operation_hint"]
+    assert failure["detached_output"] == str(detached)
+
+
 def test_text_out_directory_fails_before_guest_command(streaming, capsys, tmp_path):
     ssh = streaming([("stdout", b"ran")])
     rc = cli.main(["exec", "--vm", "exec-vm", "--out", str(tmp_path), "cmd"])

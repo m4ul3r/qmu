@@ -37,7 +37,9 @@ from qmu.instance import (
     save_instance,
     save_ssh_severed,
 )
+from qmu.qmp import QMPBusyError, QMPError, QMPTimeoutError
 from qmu.ssh import GuestText, SSHAborted, SSHError
+from tests.test_bridge_drive import pry  # noqa: F401 — fixture
 from tests.test_daemon import FakeQMPServer, daemon_env  # noqa: F401 — fixture
 
 
@@ -3197,15 +3199,17 @@ def test_every_hmp_route_agrees_an_hmp_error_form_is_a_failure(
 def test_unsafe_snapshot_selector_preserves_sessions_and_guest_state(
     cache, monkeypatch, capsys, fmt, op, tag
 ):
-    import contextlib
-    from tests.test_snapshot import FakeQMP, QEMU11_SINGLE
+    contacts = []
+
+    def busy(inst):
+        contacts.append(inst.vm_id)
+        raise QMPBusyError("another client holds the QMP slot")
 
     inst = _ssh_capable_instance(cache, "daily check")
     save_instance(inst)
     decoy = _decoy_running(monkeypatch)
     monkeypatch.setattr(instance_mod, "list_instances", lambda: [decoy, inst])
-    qmp = FakeQMP("", listing=QEMU11_SINGLE + QEMU11_SINGLE.replace("clean", tag))
-    monkeypatch.setattr(qmp_cmds, "_qmp_ctx", lambda i: contextlib.nullcontext(qmp))
+    monkeypatch.setattr(qmp_cmds, "_qmp_ctx", busy)
     monkeypatch.setattr(qmp_cmds, "_drop_ssh_master", lambda i: pytest.fail("cut live SSH"))
     argv = ["--format", fmt, "snapshot", op, "--vm", inst.vm_id, "--", tag]
     assert cli.main(argv) == 1
@@ -3222,8 +3226,23 @@ def test_unsafe_snapshot_selector_preserves_sessions_and_guest_state(
             assert not result["guest_paused"] and not result["resumed"]
         if op == "save":
             assert result["may_have_landed"] is False
-    assert all(cmd == "info snapshots" for cmd in qmp.calls)
+    assert not contacts
     assert instance_mod.load_instance(inst.vm_id) == inst
+
+
+def test_numeric_snapshot_delete_still_selects_the_exact_tag(cache, monkeypatch, capsys):
+    import contextlib
+    from tests.test_snapshot import FakeQMP, QEMU11_SINGLE
+
+    inst = _ssh_capable_instance(cache)
+    decoy = _decoy_running(monkeypatch)
+    monkeypatch.setattr(instance_mod, "list_instances", lambda: [decoy, inst])
+    qmp = FakeQMP("", listing=QEMU11_SINGLE.replace("clean", "1"))
+    monkeypatch.setattr(qmp_cmds, "_qmp_ctx", lambda i: contextlib.nullcontext(qmp))
+    assert cli.main(["--format", "json", "snapshot", "delete", "1", "--vm", VM]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] and result["name"] == "1" and result["vm_id"] == VM
+    assert qmp.calls == ["info snapshots", "delvm 1"]
 
 
 # ---------------------------------------------------------------------------
@@ -3309,6 +3328,7 @@ def test_every_qmu_issued_reset_advances_the_guest_epoch(
     import contextlib
 
     inst = _vm_with_log(cache, VM, "[ 0.0] Linux version 7.0.0\nlocalhost login:\n")
+    save_instance(inst)
     before = Path(inst.serial_log).stat().st_size
     assert inst.guest_epoch_serial_offset == 0
     decoy = _decoy_running(monkeypatch)
@@ -3405,6 +3425,7 @@ def test_raw_reset_with_unwritable_metadata_emits_exactly_one_envelope(
     import contextlib
 
     inst = _vm_with_log(cache, VM, "[ 0.0] Linux version 7.0.0\nlocalhost login:\n")
+    save_instance(inst)
     decoy = _decoy_running(monkeypatch)
     for mod in (lifecycle, instance_mod):
         monkeypatch.setattr(mod, "list_instances", lambda: [decoy, inst])
@@ -3427,7 +3448,7 @@ def test_raw_reset_with_unwritable_metadata_emits_exactly_one_envelope(
     # The mutation itself landed (the fake grew the log, as a real reset
     # prints a new banner) and nothing was persisted.
     assert Path(inst.serial_log).stat().st_size > before
-    assert instance_mod.load_instance(VM) is None
+    assert instance_mod.load_instance(VM) == inst
     if fmt == "text":
         assert captured.out == "", f"`qmu {command}` wrote a failure to stdout"
         assert captured.err.startswith("[qmu] Error:"), captured.err
@@ -4492,6 +4513,38 @@ def test_unverified_save_does_not_claim_the_checkpoint_was_not_written(
         assert data["may_have_landed"] is True and "timeout" not in data
         assert "could not be verified" in data["error"]
         assert "info snapshots" in data["hint"]
+
+
+@pytest.mark.parametrize("error", [
+    QMPTimeoutError("info snapshots", 30),
+    QMPError("QMP connection closed unexpectedly"),
+    ConnectionResetError("Connection reset by peer"),
+])
+def test_snapshot_verification_failure_releases_the_owned_bridge(
+    error, cache, monkeypatch, capsys, pry
+):
+    """savevm answered; only its read-back failed. No write is in flight."""
+    import contextlib
+    from qmu import debug
+    from tests.test_snapshot import FakeQMP
+
+    inst, _ = _savevm_subject(cache, monkeypatch)
+    inst.gdb_port = 1234
+    inst.gdb_bridge_pid = 5678
+    monkeypatch.setattr(debug, "qmu_bridge_attached", lambda inst: True)
+    warning = "warning: Slirp: Save of field failed"
+    qmp = FakeQMP(warning, listing=error, running=[True, False])
+    monkeypatch.setattr(qmp_cmds, "_qmp_ctx", lambda i: contextlib.nullcontext(qmp))
+    assert cli.main(["--format", "json", "snapshot", "save", "clean", "--vm", VM]) == 1
+    data = json.loads(capsys.readouterr().out)
+    assert not data["ok"] and data["error_type"] == "SnapshotError"
+    assert data["may_have_landed"] is True and "timeout" not in data
+    assert "could not be verified" in data["error"]
+    assert str(error) in data["error"] and warning in data["error"]
+    assert f"qmu monitor 'info snapshots' --vm {VM}" in data["hint"]
+    assert qmp.calls == ["savevm clean", "info snapshots"]
+    assert data["debugger"]["held"] and data["debugger"]["resumed"]
+    assert not pry.held() and not pry.stopped()
 
 
 @pytest.mark.parametrize("fmt", ["json", "ndjson"])

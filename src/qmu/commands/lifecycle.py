@@ -24,9 +24,8 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -40,7 +39,6 @@ from ..instance import (
     HELD_MALFORMED_METADATA,
     HELD_QMP_BUSY,
     QMUError,
-    VMInstance,
     VM_HELD_BACK,
     VM_ORPHANED,
     VM_RUNNING,
@@ -52,6 +50,7 @@ from ..instance import (
     instance_alive,
     instance_artifacts_lock,
     is_pid_alive,
+    launch_identity,
     list_instances,
     list_prunable_instance_ids,
     list_stopped_instances,
@@ -958,7 +957,7 @@ def _daemon_state(inst: Any, *, adopt: bool = True) -> dict[str, Any] | None:
     if not daemon_client.enabled() or not getattr(inst, "qmp_socket", None):
         return None
     state = daemon_client.vm_state(inst.vm_id, adopt=adopt)
-    if state is None or state.get("exited"):
+    if state is None or state.get("exited") or state.get("launch_id") != launch_identity(inst):
         return None
     return state
 
@@ -2303,27 +2302,6 @@ def _add_wait(sub: argparse._SubParsersAction) -> None:
 _PATTERN_POLL_INTERVAL = 0.25
 
 
-@contextmanager
-def _wait_record(inst: VMInstance) -> Iterator[VMInstance | None]:
-    """Only mutate the launch this wait selected, through the last unlink.
-
-    The process may have exited and the name been reused even between a
-    console scan and its epoch write. Never republish a vanished record or
-    overwrite a successor's. A reboot changes the epoch, not the launch;
-    started_at distinguishes recycled pids even on hosts without /proc.
-    """
-    with instance_artifacts_lock():
-        current = load_instance(inst.vm_id)
-        if (
-            current is not None and current.vm_id == inst.vm_id
-            and current.pid == inst.pid and current.pid_start == inst.pid_start
-            and current.started_at == inst.started_at and current.harness == inst.harness
-        ):
-            yield current
-        else:
-            yield None
-
-
 def _handle_wait(args: argparse.Namespace) -> Result:
     if getattr(args, "pattern", None) is not None:
         return _wait_for_pattern(args)
@@ -2337,11 +2315,7 @@ def _handle_wait(args: argparse.Namespace) -> Result:
             return _wait_already_stopped(args, info["instance"])
         if info["state"] == VM_ORPHANED:
             _require_running(args.vm, "wait")
-    inst = choose_instance(args.vm)
-    if inst.gdb_port is not None:
-        with _wait_record(inst) as current:
-            if current is not None:
-                inst = debug_mod.check_unwarned_reboot(current)
+    inst = debug_mod.check_unwarned_reboot(choose_instance(args.vm))
     start = time.monotonic()
     deadline: float | None = (
         start + args.timeout if args.timeout is not None else None
@@ -2412,12 +2386,12 @@ def _wait_standalone(
             boot_offset = banner
             last_event = "RESET"
             event_data = {"source": source, "offset": banner}
-            with _wait_record(inst) as current:
-                if current is not None:
-                    inst = save_guest_epoch_serial_offset(current, banner)
-                    if inst.gdb_port is not None:
-                        # The next command must not announce the same reboot (#184).
-                        inst = debug_mod.mark_debugger_epoch(inst, banner, banners=1)
+            updated = save_guest_epoch_serial_offset(inst, banner)
+            if updated is not None:
+                inst = updated
+                if inst.gdb_port is not None:
+                    # The next command must not announce the same reboot (#184).
+                    inst = debug_mod.mark_debugger_epoch(inst, banner, banners=1)
             # #46: a reset overwrites the software breakpoints' int3s without
             # telling the client. A reset qmu did not issue is seen here mid-wait (between
             # commands, `debug.check_unwarned_reboot` catches it, #184).
@@ -2586,9 +2560,7 @@ def _daemon_wait_request(
             # about here, not to a later unannounced reboot (#184).
             offset = event.get("boot_offset")
             if inst.gdb_port is not None and isinstance(offset, int):
-                with _wait_record(inst) as current:
-                    if current is not None:
-                        debug_mod.mark_debugger_epoch(current, offset, banners=1)
+                debug_mod.mark_debugger_epoch(inst, offset, banners=1)
             if (
                 warnings is not None and reset_warning not in warnings
                 and debug_session_present(inst)
@@ -2608,18 +2580,27 @@ def _daemon_wait_request(
                 budget=None if deadline is None else deadline + 5.0,
                 on_event=on_event,
                 vm_id=inst.vm_id,
+                launch_id=launch_identity(inst),
                 pattern=pattern,
                 timeout=deadline,
                 start_offset=start_offset,
                 ignore_crash=bool(getattr(args, "ignore_crash", False)),
             )
         except daemon_client.DaemonUnavailable as exc:
+            daemon_client.mark_released(inst.vm_id)
             raise _WaitReleased(
                 f"[qmu] Note: the daemon connection was lost during the wait on "
                 f"'{inst.vm_id}' ({exc}); the wait finished standalone on PID "
                 "liveness.\n"
             ) from exc
+    if reply.get("reason") == "replaced":
+        # Don't mark the successor unwatchable for future MCP requests.
+        raise _WaitReleased(
+            f"[qmu] Note: the daemon no longer watches the selected launch of "
+            f"'{inst.vm_id}'; the wait finished standalone on its original log.\n"
+        )
     if reply.get("reason") == "released":
+        daemon_client.mark_released(inst.vm_id)
         raise _WaitReleased(
             f"[qmu] Note: the daemon released VM '{inst.vm_id}' mid-wait (an "
             "explicit unwatch or a daemon shutdown); the wait finished standalone "
@@ -2648,7 +2629,6 @@ def _wait_via_daemon(
     except daemon_client.DaemonError as exc:
         raise QMPError(str(exc)) from exc
     except _WaitReleased as released:
-        daemon_client.mark_released(inst.vm_id)
         warnings.append(released.note)
         return _wait_standalone(
             args, inst, tail=tail, start=start, deadline=deadline, warnings=warnings,
@@ -2757,8 +2737,10 @@ def _finish_wait(
 
     cleaned = False
     if stopped and reason == "process_exited" and inst.harness and not args.no_clean:
-        with _wait_record(inst) as current:
-            if current is not None and not instance_alive(current):
+        with instance_artifacts_lock():
+            current = load_instance(inst.vm_id)
+            if (current is not None and launch_identity(current) == launch_identity(inst)
+                    and not instance_alive(current)):
                 # Never pass a potentially recycled PID to _kill_vm.
                 remove_instance(current.vm_id)
                 cleaned = True
@@ -2905,20 +2887,18 @@ def _wait_for_pattern(args: argparse.Namespace) -> Result:
     # `scan_scope`) so a marker that fell outside it is never a silent miss:
     # a `dmesg` replay echoed to the console reproduces the banner and moves
     # this boundary.
-    daemon = _daemon_state(inst)
-    epoch_offset = inst.guest_epoch_serial_offset or 0
-    if daemon is not None and isinstance(daemon.get("epoch_offset"), int):
-        epoch_offset = daemon["epoch_offset"]
-    banner_offset = last_boot_offset(inst.serial_log, start_offset=epoch_offset)
-    start_offset = max(epoch_offset, banner_offset)
-    scan_scope = "boot-banner" if banner_offset > epoch_offset else "epoch"
-
-    wait = _pattern_wait_via_daemon if daemon is not None else _pattern_wait_standalone
-    # Pin the original log even if a daemon later hands the wait back to
-    # us. A concurrent clean kill may unlink it before our final scan.
-    tail = SerialTail(inst.serial_log, offset=start_offset)
+    tail = SerialTail(inst.serial_log)
     try:
         with tail.follow(lambda: instance_alive(inst)):
+            daemon = _daemon_state(inst)
+            epoch_offset = inst.guest_epoch_serial_offset or 0
+            if daemon is not None and isinstance(daemon.get("epoch_offset"), int):
+                epoch_offset = daemon["epoch_offset"]
+            banner_offset = last_boot_offset(tail, start_offset=epoch_offset)
+            start_offset = max(epoch_offset, banner_offset)
+            scan_scope = "boot-banner" if banner_offset > epoch_offset else "epoch"
+            tail.offset = start_offset
+            wait = _pattern_wait_via_daemon if daemon is not None else _pattern_wait_standalone
             return wait(
                 args, inst, matcher, tail=tail, start=start, deadline=deadline,
                 start_offset=start_offset, scan_scope=scan_scope,
@@ -3030,7 +3010,7 @@ def _pattern_wait_standalone(
         crash = tail.crash(start_offset)
 
     return _finish_pattern_wait(
-        args, inst,
+        args, inst, tail=tail,
         matched_line=matched_line, reason=reason, crash=crash,
         terminal_panic_seen=terminal_panic_seen, start_offset=start_offset,
         scan_scope=scan_scope, elapsed=time.monotonic() - start,
@@ -3153,7 +3133,6 @@ def _pattern_wait_via_daemon(
             return _pattern_inconclusive(args, inst, str(exc), exc.error_type)
         raise QMPError(str(exc)) from exc
     except _WaitReleased as released:
-        daemon_client.mark_released(inst.vm_id)
         return _pattern_wait_standalone(
             args, inst, matcher, tail=tail, start=start, deadline=deadline,
             start_offset=start_offset, scan_scope=scan_scope, warnings=(released.note,),
@@ -3176,7 +3155,7 @@ def _pattern_wait_via_daemon(
     elif reason == "timeout" and not reply.get("qmp_lost"):
         halt = _observed_halt(_probe_from_daemon(reply))
     return _finish_pattern_wait(
-        args, inst,
+        args, inst, tail=tail,
         matched_line=matched_line, reason=reason, crash=crash,
         terminal_panic_seen=terminal_panic_seen, start_offset=start_offset,
         scan_scope=scan_scope, elapsed=float(reply.get("elapsed", 0.0)), halt=halt,
@@ -3187,6 +3166,7 @@ def _finish_pattern_wait(
     args: argparse.Namespace,
     inst: Any,
     *,
+    tail: SerialTail,
     matched_line: str | None,
     reason: str,
     crash: str | None,
@@ -3206,7 +3186,7 @@ def _finish_pattern_wait(
     console until the guest is resumed.
     """
     matched = matched_line is not None
-    _unknown_params = _warn_unknown_kernel_params(inst)
+    _unknown_params = _warn_unknown_kernel_params(inst, tail=tail)
     result = {
         "ok": matched,
         "vm_id": inst.vm_id,

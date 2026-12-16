@@ -42,8 +42,9 @@ Use `step-1`, not `1`. QEMU can restore by disk ID **before** checking
 the tag, and `info snapshots` may hide those IDs as `--`. `snapshot save`
 and `load` refuse all-ASCII-digit names, including existing tags on load.
 `list` still shows them and `delete` uses the exact tag. Invalid names
-return `SnapshotError` (1) without cutting SSH, stopping the guest or
-modifying checkpoints. Raw monitor commands still use QEMU's own syntax.
+return `SnapshotError` (1) before connecting to QMP, even if another client
+holds the slot. They do not cut SSH, stop the guest or modify checkpoints.
+Raw monitor commands still use QEMU's own syntax.
 
 ## `snapshot save --timeout` and the unknown result
 
@@ -70,7 +71,9 @@ finish within Ns …`, `may_have_landed: true`, the hint). Do not retry the
 save until the list answers; pass the longer `--timeout` next time. A proven
 HMP refusal (exit 1) carries `may_have_landed: false`. If QEMU answered
 `savevm` without an error but `info snapshots` did not confirm the tag,
-the save is **unverified** (exit 1, `may_have_landed: true`). Inspect
+the save is **unverified** (exit 1, `may_have_landed: true`). This includes
+a timeout or disconnect during `info snapshots`: the error names the failed
+check, and qmu releases any debugger hold it took for the save. Inspect
 `qmu monitor 'info snapshots' --vm X` before retrying.
 
 The qmu-side mechanics that make the follow-up safe: a client whose command
