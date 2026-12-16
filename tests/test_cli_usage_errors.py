@@ -249,6 +249,18 @@ def test_version_flag_honors_preceding_output_like_subcommand(tmp_path, capsys, 
         assert json.loads(out)["artifact_path"] == str(dest)
 
 
+@pytest.mark.parametrize("fmt", ["json", "ndjson"])
+def test_version_flag_reports_failed_output_inline(fmt, tmp_path, capsys):
+    # --version exits inside argparse, but still owes the same receipt as
+    # the version subcommand when the artifact destination is a directory.
+    code, out, err = _run(["--format", fmt, "--out", str(tmp_path), "--version"], capsys)
+    assert code == 4 and not err
+    failure = json.loads(out)
+    assert failure["error_type"] == "OutputDeliveryError" and not failure["ok"]
+    assert failure["operation_exit"] == 0 and failure["dispatched"]
+    assert failure["hint"] and "artifact_path" not in failure
+
+
 def test_launch_help_documents_no_reboot_and_ssh_timeout_expiry(capsys):
     with pytest.raises(SystemExit) as exc:
         cli.main(["--help"])
