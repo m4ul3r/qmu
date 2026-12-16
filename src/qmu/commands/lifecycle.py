@@ -49,7 +49,9 @@ from ..instance import (
     find_orphan_qemus,
     held_back_vms,
     instance_alive,
+    instance_artifacts_lock,
     is_pid_alive,
+    launch_identity,
     list_instances,
     list_prunable_instance_ids,
     list_stopped_instances,
@@ -166,7 +168,7 @@ def _note(prep: _BootPrep, message: str, *, prefix: str | None = None) -> None:
 
 
 def _replace_existing_named_vm(name: str | None, no_replace: bool) -> Any:
-    """Clear the way for a named launch: kill a live namesake, reap a stale one.
+    """Handle a live namesake; launch_vm retires stale state at path handoff.
 
     Shared with ``qmu run`` (``commands.run``) so both boot paths treat a
     same-named VM identically; a second copy would let one of them orphan a QEMU
@@ -200,9 +202,6 @@ def _replace_existing_named_vm(name: str | None, no_replace: bool) -> Any:
         _release_from_daemon(existing)
         _kill_vm(existing)
         return existing
-    elif existing is not None:
-        # Stale metadata from dead process — just clean up
-        remove_instance(existing.vm_id)
     return None
 
 
@@ -413,7 +412,7 @@ def _profile_params(inst: Any, config: QMUConfig | None = None) -> set[str]:
 
 
 def _unknown_kernel_params(
-    inst: Any, config: QMUConfig | None = None
+    inst: Any, config: QMUConfig | None = None, *, tail: SerialTail | None = None
 ) -> dict[str, list[str]]:
     """Rank boot params the kernel did not claim by who supplied them.
 
@@ -425,7 +424,7 @@ def _unknown_kernel_params(
     returned `profile` bucket so the JSON envelope keeps the split.
     """
     unknown = extract_unknown_params(
-        inst.serial_log,
+        tail if tail is not None else inst.serial_log,
         start_offset=inst.guest_epoch_serial_offset or 0,
         arch=getattr(inst, "arch", None),
     )
@@ -449,9 +448,11 @@ def _warn_unclaimed_params(operator: list[str]) -> None:
         )
 
 
-def _warn_unknown_kernel_params(inst: Any) -> dict[str, list[str]]:
+def _warn_unknown_kernel_params(
+    inst: Any, *, tail: SerialTail | None = None
+) -> dict[str, list[str]]:
     """A later `wait` reads the boot parameters from the retained log."""
-    params = _unknown_kernel_params(inst)
+    params = _unknown_kernel_params(inst, tail=tail)
     _warn_unclaimed_params(params["operator"])
     return params
 
@@ -463,7 +464,7 @@ def _boot_param_fields(
     if not ready:
         return {"unknown_kernel_params": None, "unknown_kernel_params_by_source": None}
     params = _unknown_kernel_params(inst, config)
-    # Keep the checked split for _write_error even if reporting or the guest
+    # Keep the checked split for _emit_error even if reporting or the guest
     # command fails. Re-reading later could include the guest command's output.
     args._boot_params = {
         "unknown_kernel_params": params["all"],
@@ -724,7 +725,7 @@ def _boot_vm(
 ) -> tuple[QMUConfig, VMInstance, _BootPrep]:
     """One launch transaction for `launch` and `run`, including its diagnostics."""
     prep = _BootPrep()
-    # `_write_error` needs the already-emitted lints if a later step raises
+    # `_emit_error` needs the already-emitted lints if a later step raises
     # instead of returning a Result (including after SSH readiness).
     args._boot_warnings = prep.warnings
     config, name, before_start = _prepare_boot(args, prep)
@@ -981,7 +982,7 @@ def _daemon_state(inst: Any, *, adopt: bool = True) -> dict[str, Any] | None:
     if not daemon_client.enabled() or not getattr(inst, "qmp_socket", None):
         return None
     state = daemon_client.vm_state(inst.vm_id, adopt=adopt)
-    if state is None or state.get("exited"):
+    if state is None or state.get("exited") or state.get("launch_id") != launch_identity(inst):
         return None
     return state
 
@@ -2382,7 +2383,7 @@ def _wait_standalone(
     probe: _QMPProbe | None = None
     qemu_status = "unknown"
     last_status: str | None = None
-    boot_offset = current_boot_offset(inst.serial_log, inst.guest_epoch_serial_offset)
+    boot_offset = current_boot_offset(tail, inst.guest_epoch_serial_offset)
     # Line-aligned high-water mark of the console bytes already examined.
     # Rescanning from `boot_offset` every tick made a 20 s wait on a chatty
     # guest burn half a core (r2-shared: 10 s user CPU); each tick now reads
@@ -2403,18 +2404,19 @@ def _wait_standalone(
         """
         nonlocal scanned, boot_offset, last_event, event_data, inst
         scanned, banner, panicked = scan_console_growth(
-            inst.serial_log, scanned=scanned, boot_offset=boot_offset
+            tail, scanned=scanned, boot_offset=boot_offset
         )
         if banner != boot_offset:
             source = "boot-banner" if banner > boot_offset else "log-replaced"
             boot_offset = banner
             last_event = "RESET"
             event_data = {"source": source, "offset": banner}
-            inst = save_guest_epoch_serial_offset(inst, banner)
-            if inst.gdb_port is not None:
-                # This wait is what tells the debugger (#184): the next
-                # command must not announce the same reboot again.
-                inst = debug_mod.mark_debugger_epoch(inst, banner, banners=1)
+            updated = save_guest_epoch_serial_offset(inst, banner)
+            if updated is not None:
+                inst = updated
+                if inst.gdb_port is not None:
+                    # The next command must not announce the same reboot (#184).
+                    inst = debug_mod.mark_debugger_epoch(inst, banner, banners=1)
             # #46: a reset overwrites the software breakpoints' int3s without
             # telling the client. A reset qmu did not issue is seen here mid-wait (between
             # commands, `debug.check_unwarned_reboot` catches it, #184).
@@ -2603,18 +2605,27 @@ def _daemon_wait_request(
                 budget=None if deadline is None else deadline + 5.0,
                 on_event=on_event,
                 vm_id=inst.vm_id,
+                launch_id=launch_identity(inst),
                 pattern=pattern,
                 timeout=deadline,
                 start_offset=start_offset,
                 ignore_crash=bool(getattr(args, "ignore_crash", False)),
             )
         except daemon_client.DaemonUnavailable as exc:
+            daemon_client.mark_released(inst.vm_id)
             raise _WaitReleased(
                 f"[qmu] Note: the daemon connection was lost during the wait on "
                 f"'{inst.vm_id}' ({exc}); the wait finished standalone on PID "
                 "liveness.\n"
             ) from exc
+    if reply.get("reason") == "replaced":
+        # Don't mark the successor unwatchable for future MCP requests.
+        raise _WaitReleased(
+            f"[qmu] Note: the daemon no longer watches the selected launch of "
+            f"'{inst.vm_id}'; the wait finished standalone on its original log.\n"
+        )
     if reply.get("reason") == "released":
+        daemon_client.mark_released(inst.vm_id)
         raise _WaitReleased(
             f"[qmu] Note: the daemon released VM '{inst.vm_id}' mid-wait (an "
             "explicit unwatch or a daemon shutdown); the wait finished standalone "
@@ -2643,7 +2654,6 @@ def _wait_via_daemon(
     except daemon_client.DaemonError as exc:
         raise QMPError(str(exc)) from exc
     except _WaitReleased as released:
-        daemon_client.mark_released(inst.vm_id)
         warnings.append(released.note)
         return _wait_standalone(
             args, inst, tail=tail, start=start, deadline=deadline, warnings=warnings,
@@ -2654,7 +2664,7 @@ def _wait_via_daemon(
     elapsed = float(reply.get("elapsed", 0.0))
     boot_offset = reply.get("boot_offset")
     if not isinstance(boot_offset, int):
-        boot_offset = current_boot_offset(inst.serial_log, inst.guest_epoch_serial_offset)
+        boot_offset = current_boot_offset(tail, inst.guest_epoch_serial_offset)
     qemu_status = reply.get("qemu_status")
     qemu_status = qemu_status if isinstance(qemu_status, str) else "unknown"
     last_event = reply.get("last_event")
@@ -2748,17 +2758,17 @@ def _finish_wait(
     )
     # Operator typos are still worth a line here; the profile bucket is never
     # printed by any command.
-    _unknown_params = _warn_unknown_kernel_params(inst)
+    _unknown_params = _warn_unknown_kernel_params(inst, tail=tail)
 
     cleaned = False
-    if (
-        stopped and reason != _WAIT_REASON_ALREADY_STOPPED and inst.harness
-        and not args.no_clean and not instance_alive(inst)
-    ):
-        # Identity death is proven. Remove owned state directly; do not pass a
-        # potentially recycled PID to _kill_vm's pid-only signaling.
-        remove_instance(inst.vm_id)
-        cleaned = True
+    if stopped and reason == "process_exited" and inst.harness and not args.no_clean:
+        with instance_artifacts_lock():
+            current = load_instance(inst.vm_id)
+            if (current is not None and launch_identity(current) == launch_identity(inst)
+                    and not instance_alive(current)):
+                # Never pass a potentially recycled PID to _kill_vm.
+                remove_instance(current.vm_id)
+                cleaned = True
 
     result = {
         "ok": stopped,
@@ -2902,20 +2912,18 @@ def _wait_for_pattern(args: argparse.Namespace) -> Result:
     # `scan_scope`) so a marker that fell outside it is never a silent miss:
     # a `dmesg` replay echoed to the console reproduces the banner and moves
     # this boundary.
-    daemon = _daemon_state(inst)
-    epoch_offset = inst.guest_epoch_serial_offset or 0
-    if daemon is not None and isinstance(daemon.get("epoch_offset"), int):
-        epoch_offset = daemon["epoch_offset"]
-    banner_offset = last_boot_offset(inst.serial_log, start_offset=epoch_offset)
-    start_offset = max(epoch_offset, banner_offset)
-    scan_scope = "boot-banner" if banner_offset > epoch_offset else "epoch"
-
-    wait = _pattern_wait_via_daemon if daemon is not None else _pattern_wait_standalone
-    # Pin the original log even if a daemon later hands the wait back to
-    # us. A concurrent clean kill may unlink it before our final scan.
-    tail = SerialTail(inst.serial_log, offset=start_offset)
+    tail = SerialTail(inst.serial_log)
     try:
         with tail.follow(lambda: instance_alive(inst)):
+            daemon = _daemon_state(inst)
+            epoch_offset = inst.guest_epoch_serial_offset or 0
+            if daemon is not None and isinstance(daemon.get("epoch_offset"), int):
+                epoch_offset = daemon["epoch_offset"]
+            banner_offset = last_boot_offset(tail, start_offset=epoch_offset)
+            start_offset = max(epoch_offset, banner_offset)
+            scan_scope = "boot-banner" if banner_offset > epoch_offset else "epoch"
+            tail.offset = start_offset
+            wait = _pattern_wait_via_daemon if daemon is not None else _pattern_wait_standalone
             return wait(
                 args, inst, matcher, tail=tail, start=start, deadline=deadline,
                 start_offset=start_offset, scan_scope=scan_scope,
@@ -3027,7 +3035,7 @@ def _pattern_wait_standalone(
         crash = tail.crash(start_offset)
 
     return _finish_pattern_wait(
-        args, inst,
+        args, inst, tail=tail,
         matched_line=matched_line, reason=reason, crash=crash,
         terminal_panic_seen=terminal_panic_seen, start_offset=start_offset,
         scan_scope=scan_scope, elapsed=time.monotonic() - start,
@@ -3150,7 +3158,6 @@ def _pattern_wait_via_daemon(
             return _pattern_inconclusive(args, inst, str(exc), exc.error_type)
         raise QMPError(str(exc)) from exc
     except _WaitReleased as released:
-        daemon_client.mark_released(inst.vm_id)
         return _pattern_wait_standalone(
             args, inst, matcher, tail=tail, start=start, deadline=deadline,
             start_offset=start_offset, scan_scope=scan_scope, warnings=(released.note,),
@@ -3173,7 +3180,7 @@ def _pattern_wait_via_daemon(
     elif reason == "timeout" and not reply.get("qmp_lost"):
         halt = _observed_halt(_probe_from_daemon(reply))
     return _finish_pattern_wait(
-        args, inst,
+        args, inst, tail=tail,
         matched_line=matched_line, reason=reason, crash=crash,
         terminal_panic_seen=terminal_panic_seen, start_offset=start_offset,
         scan_scope=scan_scope, elapsed=float(reply.get("elapsed", 0.0)), halt=halt,
@@ -3184,6 +3191,7 @@ def _finish_pattern_wait(
     args: argparse.Namespace,
     inst: Any,
     *,
+    tail: SerialTail,
     matched_line: str | None,
     reason: str,
     crash: str | None,
@@ -3203,7 +3211,7 @@ def _finish_pattern_wait(
     console until the guest is resumed.
     """
     matched = matched_line is not None
-    _unknown_params = _warn_unknown_kernel_params(inst)
+    _unknown_params = _warn_unknown_kernel_params(inst, tail=tail)
     result = {
         "ok": matched,
         "vm_id": inst.vm_id,

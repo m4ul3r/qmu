@@ -48,11 +48,11 @@ from typing import Any
 
 from .instance import (
     instance_alive,
-    instance_json_path,
+    launch_identity,
     is_pid_alive,
     load_instance,
     proc_pid_start,
-    save_instance,
+    update_instance,
     vm_selector,
 )
 from .serial import (
@@ -263,15 +263,14 @@ def reap_bridge(inst: Any) -> bool:
     inst.gdb_bridge_pid = None
     inst.gdb_bridge_pid_start = None
     try:
-        if instance_json_path(inst.vm_id).exists():
-            save_instance(inst)
+        update_instance(inst, gdb_bridge_pid=None, gdb_bridge_pid_start=None)
     except (OSError, TypeError, ValueError):
         pass
     return killed
 
 
-def reap_bridge_on_exit(vm_id: str) -> bool:
-    """Reap the bridge recorded for `vm_id` once its QEMU is observed gone.
+def reap_bridge_on_exit(exited: Any) -> bool:
+    """Reap the bridge for the observed launch only, never a successor's.
 
     The daemon's per-VM supervisor calls this on SHUTDOWN/POWERDOWN/QMP EOF:
     the stub died with QEMU, so a bridge parked on it can only strand the
@@ -279,8 +278,8 @@ def reap_bridge_on_exit(vm_id: str) -> bool:
     because the supervisor's copy may predate a `qmu gdb` that recorded the
     bridge after the watch began. False when there is no record or no bridge.
     """
-    inst = load_instance(vm_id)
-    if inst is None or inst.gdb_bridge_pid is None:
+    inst = load_instance(exited.vm_id)
+    if inst is None or inst.gdb_bridge_pid is None or launch_identity(inst) != launch_identity(exited):
         return False
     return reap_bridge(inst)
 
@@ -459,11 +458,10 @@ def _release_resume(inst: Any, hold: dict[str, Any]) -> tuple[str, str]:
 def _record_hold(inst: Any, event: str, why: str, *, resumes: bool) -> None:
     """Persist that qmu kept its hold (`VMInstance.bridge_hold`); best-effort."""
     try:
-        current = load_instance(inst.vm_id) or inst
-        save_instance(replace(current, bridge_hold={
+        update_instance(inst, bridge_hold={
             "bridge_pid": inst.gdb_bridge_pid, "event": event, "why": why,
             "resumes": resumes,
-        }))
+        })
     except OSError:
         pass
 
@@ -471,9 +469,7 @@ def _record_hold(inst: Any, event: str, why: str, *, resumes: bool) -> None:
 def _clear_hold(inst: Any) -> None:
     """qmu's kept hold is over (qmu took or released a hold since)."""
     try:
-        current = load_instance(inst.vm_id)
-        if current is not None and getattr(current, "bridge_hold", None) is not None:
-            save_instance(replace(current, bridge_hold=None))
+        update_instance(inst, bridge_hold=None)
     except OSError:
         pass
 
@@ -2005,10 +2001,8 @@ def mark_debugger_epoch(inst: Any, offset: int, *, banners: int = 0) -> Any:
     print). The record is re-read first so a concurrent writer (the daemon's
     epoch) is not clobbered. Returns `inst` with the fields set.
     """
-    current = load_instance(inst.vm_id) or inst
-    saved = replace(current, debugger_epoch_offset=offset, debugger_epoch_banners=banners)
     try:
-        save_instance(saved)
+        update_instance(inst, debugger_epoch_offset=offset, debugger_epoch_banners=banners)
     except OSError:
         pass
     return replace(inst, debugger_epoch_offset=offset, debugger_epoch_banners=banners)

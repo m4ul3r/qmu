@@ -27,7 +27,7 @@ import pytest
 from qmu import cli, debug
 from qmu.commands import qmp_cmds
 from qmu.config import ConfigError, QMUConfig, load_config_file
-from qmu.instance import QMUError, VMInstance
+from qmu.instance import QMUError, VMInstance, save_instance
 from qmu.snapshot import SnapshotResult
 from qmu.vm import build_qemu_command
 from qmu._cliutil import render
@@ -560,6 +560,7 @@ def _gdb_vm(tmp_path, *, kvm):
 
 
 def _install_gdb_seams(monkeypatch, inst):
+    save_instance(inst)
     monkeypatch.setattr(qmp_cmds, "choose_instance", lambda vm: inst)
     monkeypatch.setattr(
         qmp_cmds.shutil, "which",
@@ -1080,8 +1081,6 @@ _BANNER = b"[    0.000000] Linux version 6.1.11 (qmu@kbuild) (gcc 11.4.0) #1 SMP
 
 
 def _rebooting_vm(tmp_path, monkeypatch, *, attached=True):
-    from qmu.instance import save_instance
-
     log = tmp_path / "rb.serial.log"
     log.write_bytes(b"SeaBIOS\n" + _BANNER + b"localhost login: \n")
     inst = VMInstance(

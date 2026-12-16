@@ -9,7 +9,8 @@ import stat
 import subprocess
 import time
 import uuid
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from difflib import get_close_matches
@@ -17,8 +18,13 @@ from pathlib import Path
 from typing import Any
 
 from .config import FORWARD_SPEC_HINT, MAX_PORT, QMUConfig, parse_forward_spec
-from .instance import QMUError, VMInstance, list_instances, proc_pid_start, save_instance, vm_selector
-from .paths import instances_dir, qmp_socket_path, qemu_log_path, serial_log_path
+from .instance import (
+    QMUError, VMInstance, instance_alive, instance_artifacts_lock, list_instances,
+    load_instance, proc_pid_start, remove_instance, save_instance, vm_selector,
+)
+from .paths import (
+    instance_json_path, instances_dir, qmp_socket_path, qemu_log_path, serial_log_path,
+)
 from .qemu import native_passt_problem, probe_qemu_netdevs
 from .qmp import QMPBusyError, QMPClient, QMPError
 
@@ -88,11 +94,6 @@ def _terminate_and_reap(
     proc.wait(timeout=kill_timeout)
 
 
-def _remove_attempt_artifacts(*paths: Path) -> None:
-    for path in paths:
-        path.unlink(missing_ok=True)
-
-
 def _validate_qmp(socket_path: Path) -> None:
     qmp = QMPClient(socket_path)
     try:
@@ -125,7 +126,7 @@ QMP_STARTUP_SECONDS = 30.0
 # A post-spawn launch failure rolls the attempt back, so the generic
 # "qmu status --vm <vm_id>" default would point at a VM that no longer exists.
 _ROLLED_BACK_HINT = (
-    "VM '{vm}' was rolled back (nothing left to inspect): the QEMU output in "
+    "VM '{vm}' was rolled back (nothing left of this attempt to inspect): the QEMU output in "
     "the error is the evidence. Relaunch with the same flags; if it repeats, "
     "qmu doctor checks the host"
 )
@@ -240,23 +241,123 @@ def _exits_within(proc: subprocess.Popen, grace: float) -> bool:
         time.sleep(0.05)
 
 
+def _check_launch_owner(vm_id: str, *, may_replace: bool = False) -> None:
+    """Under instance_artifacts_lock, distinguish absent from unreadable."""
+    record = instance_json_path(vm_id)
+    try:
+        mode = record.lstat().st_mode
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise QMUError(
+            f"Cannot inspect VM '{vm_id}' metadata at {record}: {exc}",
+            hint="Check access to the instance directory or choose a different --name.",
+            vm_id=vm_id,
+        ) from exc
+    try:
+        owner = load_instance(vm_id) if stat.S_ISREG(mode) else None
+    except (OSError, ValueError, RecursionError):
+        owner = None
+    if owner is None:
+        raise QMUError(
+            f"Cannot launch VM '{vm_id}': unreadable or malformed metadata at {record}.",
+            hint="Repair the instance record before reusing this name, or choose a different --name.",
+            vm_id=vm_id,
+        )
+    if not may_replace and instance_alive(owner):
+        raise QMUError(
+            f"VM '{vm_id}' is already running (pid={owner.pid}); "
+            "it was left alone and nothing was launched.",
+            hint=f"Inspect it with qmu status {vm_selector(vm_id)}; choose a different --name.",
+            vm_id=vm_id,
+        )
+
+
+@contextmanager
+def _reserve_launch_name(vm_id: str, *, may_replace: bool) -> Iterator[Path]:
+    """Keep this name through the callback, retries and final publication.
+
+    Never queue a second replacement behind the first: it would kill the
+    VM that just won. The lock lives outside instances/ so a rejected boot
+    preflight creates no instance state. After a launcher dies an empty
+    directory is reusable; never overwrite retained files it left behind.
+    """
+    home = instances_dir()
+    directory = home.parent / "launch-locks" / f"{instance_json_path(vm_id).stem}.lock"
+    with ExitStack() as cleanup:
+        try:
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            cleanup.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # The previous holder may have removed this inode between our
+            # open and flock. Only the holder of the named inode may proceed.
+            current = os.path.samefile(fd, directory)
+        except (BlockingIOError, FileNotFoundError):
+            current = False
+        if not current:
+            raise QMUError(
+                f"A launch of VM '{vm_id}' is already in progress.",
+                hint="Wait for that launch to finish or choose a different --name.",
+                vm_id=vm_id,
+            )
+        if any(directory.iterdir()):
+            raise QMUError(
+                f"An interrupted launch of VM '{vm_id}' left retained files in {directory}.",
+                hint="Recover those files before reusing this name, or choose a different --name.",
+                vm_id=vm_id,
+            )
+        cleanup.callback(directory.rmdir)
+        if home.exists():
+            with instance_artifacts_lock():
+                _check_launch_owner(vm_id, may_replace=may_replace)
+        yield directory
+
+
 @dataclass
 class _LaunchAttempt:
-    proc: subprocess.Popen
+    directory: Path
     vm_id: str
     qmp_socket: Path
     serial_log: Path
     qemu_log: Path
-    committed: bool = False
-    _primary_error: BaseException | None = field(default=None, repr=False)
+    proc: subprocess.Popen | None = None
+    _saved: dict[Path, Path] = field(default_factory=dict)
+    _finished: bool = False
+
+    def stage(self) -> None:
+        # Retire the old record first (#270). A late waiter can still read
+        # its pinned log inode, but cannot clean or rewrite our generation.
+        with instance_artifacts_lock():
+            _check_launch_owner(self.vm_id)
+            try:
+                for path in (instance_json_path(self.vm_id), self.qmp_socket,
+                             self.serial_log, self.qemu_log):
+                    try:
+                        mode = path.lstat().st_mode
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISDIR(mode):
+                        raise QMUError(f"Expected a VM file, found directory: {path}", vm_id=self.vm_id)
+                    self._saved[path] = path.rename(self.directory / path.name)
+            except BaseException:
+                self._restore()
+                raise
+
+    def _restore(self) -> None:
+        # Re-publish the old record only after its logs are back in place.
+        for path, saved in reversed(self._saved.items()):
+            saved.replace(path)
 
     def rollback(self, *, capture_output: bool = False) -> str:
-        if self.committed:
+        if self._finished:
             return ""
+        self._finished = True
         output = ""
         cleanup_error: BaseException | None = None
         try:
-            _terminate_and_reap(self.proc)
+            if self.proc is not None:
+                _terminate_and_reap(self.proc)
         except BaseException as exc:
             cleanup_error = exc
         finally:
@@ -269,22 +370,28 @@ class _LaunchAttempt:
                 except OSError:
                     pass
             try:
-                _remove_attempt_artifacts(
-                    self.qmp_socket, self.serial_log, self.qemu_log
-                )
+                with instance_artifacts_lock():
+                    try:
+                        remove_instance(self.vm_id)
+                    finally:
+                        self._restore()
             except BaseException as unlink_exc:
                 if cleanup_error is None:
                     cleanup_error = unlink_exc
         if cleanup_error is not None:
             pid = getattr(self.proc, "pid", "?")
-            message = f"Launch cleanup failed for pid {pid}: could not reap child"
+            message = f"Launch cleanup failed for pid {pid}: {cleanup_error}"
             if output:
                 message += f"\nQEMU output:\n{output}"
-            raise QMUError(message) from cleanup_error
+            raise QMUError(message, vm_id=self.vm_id) from cleanup_error
         return output
 
-    def commit(self) -> None:
-        self.committed = True
+    def commit(self, inst: VMInstance) -> None:
+        with instance_artifacts_lock():
+            save_instance(inst)
+            self._finished = True
+            for saved in self._saved.values():
+                saved.unlink()
 
 
 PORT_LOCK_NAME = "ports.lock"
@@ -790,8 +897,8 @@ def launch_vm(
     CLI mirrors it into `warnings[]`. One-shot callers set `report_retention`
     false: their own cleanup decides whether a pending VM will still exist.
     `before_start` receives the resolved implicit disk, if any. Run the
-    caller's replacement/injection exactly once after preflight, before
-    allocating ports or touching any of the named VM's artifacts.
+    caller's replacement/injection exactly once after preflight, under
+    the name reservation but before handing off the old VM's artifacts.
     """
     # Validate files. Provenance only applies when the value is the one the
     # config layer resolved; a caller passing its own string gets no suffix.
@@ -855,11 +962,7 @@ def launch_vm(
         harness=harness,
     )
 
-    if before_start is not None:
-        before_start(rootfs_path)
-
     idir = instances_dir()
-    idir.mkdir(parents=True, exist_ok=True)
 
     # Resolved NIC recorded on the instance.
     resolved_nic = nic_model or config.nic_model
@@ -882,13 +985,34 @@ def launch_vm(
     auto_fwd = any(f["host_port"] is None for f in forwards)
     bind_markers = ("Address already in use", "Could not set up host forwarding", "Failed to bind")
 
-    attempt: _LaunchAttempt | None = None
-    pid_start: str | None = None
-    cmd: list[str] = []
     port_lock = PortAllocationLock(idir)
-    for attempt_idx in range(3):
-        qmp_pending = False
-        try:
+    with ExitStack() as launch:
+        launch.callback(port_lock.release)
+        reservations: dict[str, Path] = {}
+
+        def reserve(vm_id: str) -> None:
+            if vm_id in reservations:
+                return
+            reservations[vm_id] = launch.enter_context(
+                _reserve_launch_name(vm_id, may_replace=bool(name and before_start))
+            )
+            if len(reservations) == 1 and before_start is not None:
+                before_start(rootfs_path)
+
+        # A named replacement must free its ports before allocation. Only
+        # an auto-SSH name depends on allocation and can change on retry.
+        fixed_id = name
+        if not fixed_id and not auto_ssh:
+            if ssh_port is not None:
+                fixed_id = f"vm-{ssh_port}"
+            else:
+                fixed_id = f"vm-{'h' if harness else 'n'}{uuid.uuid4().hex[:8]}"
+        if fixed_id:
+            reserve(fixed_id)
+        idir.mkdir(parents=True, exist_ok=True)
+
+        for attempt_idx in range(3):
+            qmp_pending = False
             if auto_ssh or auto_gdb or forwards:
                 port_lock.acquire()
                 # Rebuild the claims on every retry: only pinned ports carry
@@ -908,19 +1032,12 @@ def launch_vm(
             else:
                 resolved_forwards = []
 
-            if name:
-                vm_id = name
-            elif ssh_port is not None:
-                vm_id = f"vm-{ssh_port}"
-            else:
-                # uuid suffix: timestamp-based ids collide when two harness VMs
-                # launch within the same second (parallel agent workflows).
-                # 'h' = harness, 'n' = --no-net without a pinned SSH port.
-                vm_id = f"vm-{'h' if harness else 'n'}{uuid.uuid4().hex[:8]}"
+            vm_id = fixed_id or f"vm-{ssh_port}"
+            if not fixed_id:
+                reserve(vm_id)
             qmp_path = qmp_socket_path(vm_id)
             serial_path = serial_log_path(vm_id)
             qemu_log = qemu_log_path(vm_id)
-            qmp_path.unlink(missing_ok=True)  # remove stale socket if present
 
             cmd = build_qemu_command(
                 config=config,
@@ -941,26 +1058,23 @@ def launch_vm(
                 forwards=resolved_forwards,
             )
 
-            try:
-                with qemu_log.open("w") as log_fd:
-                    proc = subprocess.Popen(
-                        cmd,
-                        stdout=log_fd,
-                        stderr=subprocess.STDOUT,
-                        stdin=subprocess.DEVNULL,
-                        start_new_session=True,
-                    )
-            except BaseException:
-                qemu_log.unlink(missing_ok=True)
-                raise
-
             attempt = _LaunchAttempt(
-                proc=proc,
+                directory=reservations[vm_id],
                 vm_id=vm_id,
                 qmp_socket=qmp_path,
                 serial_log=serial_path,
                 qemu_log=qemu_log,
             )
+            attempt.stage()
+            launch.callback(attempt.rollback)
+            with qemu_log.open("w") as log_fd:
+                proc = attempt.proc = subprocess.Popen(
+                    cmd,
+                    stdout=log_fd,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
             # Record the kernel start-time of the child immediately so liveness
             # checks can detect PID recycling across host reboots. None on
             # platforms without /proc (pid-only fallback applies there).
@@ -1000,83 +1114,72 @@ def launch_vm(
                 )
                 if qmp_note is not None and notes is not None:
                     notes.append(qmp_note)
-        finally:
             # QEMU has bound its ports (QMP answered) or is gone: either way a
             # sibling's probe now sees the truth, so stop serialising it. A
             # pending handshake proves neither, so its lock is held until the
             # VM's record claims the ports (released after save below).
             if not qmp_pending:
                 port_lock.release()
-        if port_lock.waited >= PORT_LOCK_WAIT_NOTE_SECONDS and notes is not None:
-            notes.append(
-                f"Waited {port_lock.waited:.1f}s for the port-allocation lock "
-                f"({port_lock.path}) held by a concurrent launch"
-            )
-            port_lock.waited = 0.0
-
-        if exited:
-            # Reap before reading diagnostics so the log is fully flushed.
-            try:
-                proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                pass
-            log_text = ""
-            try:
-                log_text = qemu_log.read_text(errors="replace")
-            except OSError:
-                log_text = ""
-            bind_failed = any(m in log_text for m in bind_markers)
-            auto_ports = auto_ssh or auto_gdb or auto_fwd
-            retryable = bind_failed and auto_ports and attempt_idx < 2
-            if retryable:
-                attempt.rollback()
-                attempt = None
-                continue  # lost a port race — retry with freshly allocated ports
-            lock_note = ""
-            if bind_failed and auto_ports:
-                # Three allocations under the lock all lost: concurrent qmu
-                # launches are excluded, so something outside qmu owns the port.
-                lock_note = (
-                    f"\nPort bind failed on all 3 attempts while holding "
-                    f"{port_lock.path}; concurrent qmu launches are serialised by "
-                    "that lock, so a foreign listener (not qmu) holds the port. "
-                    "Check `ss -ltnp` or pass --ssh-port/--gdb-port/--forward "
-                    "HPORT:GPORT."
+            if port_lock.waited >= PORT_LOCK_WAIT_NOTE_SECONDS and notes is not None:
+                notes.append(
+                    f"Waited {port_lock.waited:.1f}s for the port-allocation lock "
+                    f"({port_lock.path}) held by a concurrent launch"
                 )
-            primary = QMUError(
-                f"QEMU exited immediately (code {proc.returncode})."
-                f"{lock_note}\n"
-                f"Command: {' '.join(cmd)}\n"
-                f"Output:\n{log_text[-2000:]}",
-                vm_id=vm_id,
-                hint=(
-                    "QEMU's own reason is in the Output lines of the error; fix "
-                    "the flag, path or port it names and relaunch"
-                ),
-            )
-            try:
-                attempt.rollback()
-            except QMUError as cleanup_exc:
-                raise cleanup_exc from primary
-            raise primary
+                port_lock.waited = 0.0
 
-        if qmp_error is not None:
-            primary = QMUError(f"QMP connection failed after launch: {qmp_error}")
-            primary.__cause__ = qmp_error
-            try:
-                log_text = attempt.rollback(capture_output=True)
-            except QMUError as cleanup_exc:
-                raise cleanup_exc from primary
-            if log_text:
-                primary = QMUError(
-                    f"{primary}\nCommand: {' '.join(cmd)}\nQEMU output:\n{log_text}"
+            if exited:
+                # Reap before reading diagnostics so the log is fully flushed.
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+                try:
+                    log_text = qemu_log.read_text(errors="replace")
+                except OSError:
+                    log_text = ""
+                bind_failed = any(m in log_text for m in bind_markers)
+                auto_ports = auto_ssh or auto_gdb or auto_fwd
+                if bind_failed and auto_ports and attempt_idx < 2:
+                    attempt.rollback()
+                    continue  # lost a port race — retry with freshly allocated ports
+                lock_note = ""
+                if bind_failed and auto_ports:
+                    # Three allocations under the lock all lost: concurrent qmu
+                    # launches are excluded, so something outside qmu owns the port.
+                    lock_note = (
+                        f"\nPort bind failed on all 3 attempts while holding "
+                        f"{port_lock.path}; concurrent qmu launches are serialised by "
+                        "that lock, so a foreign listener (not qmu) holds the port. "
+                        "Check `ss -ltnp` or pass --ssh-port/--gdb-port/--forward "
+                        "HPORT:GPORT."
+                    )
+                raise QMUError(
+                    f"QEMU exited immediately (code {proc.returncode})."
+                    f"{lock_note}\n"
+                    f"Command: {' '.join(cmd)}\n"
+                    f"Output:\n{log_text[-2000:]}",
+                    vm_id=vm_id,
+                    hint=(
+                        "QEMU's own reason is in the Output lines of the error; fix "
+                        "the flag, path or port it names and relaunch"
+                    ),
                 )
-            primary.vm_id = vm_id
-            primary.hint = _ROLLED_BACK_HINT.format(vm=vm_id)
-            raise primary from qmp_error
 
+            if qmp_error is not None:
+                primary = QMUError(f"QMP connection failed after launch: {qmp_error}")
+                primary.__cause__ = qmp_error
+                try:
+                    log_text = attempt.rollback(capture_output=True)
+                except QMUError as cleanup_exc:
+                    raise cleanup_exc from primary
+                if log_text:
+                    primary = QMUError(
+                        f"{primary}\nCommand: {' '.join(cmd)}\nQEMU output:\n{log_text}"
+                    )
+                primary.vm_id = vm_id
+                primary.hint = _ROLLED_BACK_HINT.format(vm=vm_id)
+                raise primary from qmp_error
 
-        try:
             if qmp_pending and notes is not None:
                 note = (
                     "QMP did not complete its handshake within "
@@ -1121,24 +1224,8 @@ def launch_vm(
                 kvm=config.use_kvm(),
                 forwards=resolved_forwards,
             )
-            try:
-                save_instance(inst)
-            except BaseException as primary:
-                try:
-                    attempt.rollback()
-                except QMUError as cleanup_exc:
-                    raise cleanup_exc from primary
-                raise
-            attempt.commit()
+            attempt.commit(inst)
             return inst
-        finally:
-            # A pending VM kept the lock this far: nothing proves its QEMU has
-            # bound the hostfwd/gdb ports yet, so until its record exists a
-            # sibling's probe would see them free and take them — then report
-            # `ssh_status: ready` from the other VM's sshd while this QEMU died
-            # on `Could not set up host forwarding rule` (#157 review). Once
-            # saved, `_recorded_ports` makes every later allocation skip them.
-            port_lock.release()
 
     # Unreachable: the loop always returns or raises. Keep mypy happy.
     raise QMUError("VM launch failed after retries")

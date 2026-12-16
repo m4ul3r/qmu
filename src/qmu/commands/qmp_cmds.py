@@ -26,8 +26,8 @@ from ..instance import (
     choose_instance,
     proc_pid_start,
     save_guest_epoch_serial_offset,
-    save_instance,
     save_ssh_severed,
+    update_instance,
     vm_selector,
 )
 from ..snapshot import (
@@ -43,6 +43,7 @@ from ..snapshot import (
     save_snapshot,
     savevm_timeout,
     settle_loadvm,
+    snapshot_name_error,
 )
 from ..serial import serial_log_offset
 from ..qmp import QMPCommandError, QMPError, QMPTimeoutError, hmp_failed
@@ -277,9 +278,11 @@ def _add_snapshot(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser("snapshot", help="VM snapshot management")
     p.set_defaults(group_parser=p)
     sp = p.add_subparsers(dest="snapshot_cmd")
+    tag_help = "One printable token, no whitespace or double quotes, up to 255 UTF-8 bytes"
+    restorable = f"{tag_help}; use a non-numeric tag such as step-1"
 
     s = sp.add_parser("save", help="Save a snapshot")
-    s.add_argument("name", help="Snapshot name")
+    s.add_argument("name", help=restorable)
     s.add_argument(
         "--timeout", type=float, default=None, metavar="SECONDS",
         help=(
@@ -293,7 +296,7 @@ def _add_snapshot(sub: argparse._SubParsersAction) -> None:
     s.set_defaults(handler=_handle_snapshot_save)
 
     s = sp.add_parser("load", help="Load a snapshot")
-    s.add_argument("name", help="Snapshot name")
+    s.add_argument("name", help=restorable)
     _add_common_opts(s)
     s.set_defaults(handler=_handle_snapshot_load)
 
@@ -310,7 +313,7 @@ def _add_snapshot(sub: argparse._SubParsersAction) -> None:
     s.set_defaults(handler=_handle_snapshot_list)
 
     s = sp.add_parser("delete", help="Delete a snapshot")
-    s.add_argument("name", help="Snapshot name")
+    s.add_argument("name", help=tag_help)
     _add_common_opts(s)
     s.set_defaults(handler=_handle_snapshot_delete)
 
@@ -356,7 +359,10 @@ def _sever_sessions(inst: VMInstance, cause: str) -> VMInstance:
     if inst.ssh_port is None:
         return inst  # no SSH endpoint, no session to sever
     try:
-        inst = save_ssh_severed(inst, cause)
+        updated = save_ssh_severed(inst, cause)
+        if updated is None:
+            return inst  # A replacement may already be using this port.
+        inst = updated
     except OSError:
         pass  # best-effort, like the teardown: the severed command keeps the old wording
     _drop_ssh_master(inst)
@@ -440,8 +446,18 @@ def _snapshot_failure_hint(name: str, vm_id: str, result: SnapshotResult) -> str
         )
     if reason == "bad_name":
         return (
-            "HMP parses the snapshot name as one token: it cannot contain "
-            f"whitespace. Use e.g. '{'-'.join(name.split())}'."
+            "A snapshot name cannot contain whitespace or double quotes. "
+            "Use one printable token of at most 255 UTF-8 bytes, e.g. 'step-1'."
+        )
+    if reason == "numeric_name":
+        return (
+            "Use a non-numeric tag such as 'step-1'. Check the available names: "
+            f"qmu snapshot list {vm_selector(vm_id)}"
+        )
+    if reason == "unverified":
+        return (
+            "The save may have landed. Check the actual tags before retrying: "
+            f"qmu monitor 'info snapshots' {vm_selector(vm_id)}"
         )
     if reason == "usage":
         # HMP's parser refused the line before the command ran (#239).
@@ -546,7 +562,8 @@ def _snapshot_result(
             if result.resumed:
                 text = f"{text} Guest resumed (it was stopped by a previous failed load)."
         return Result(data=data, text=text, stem=stem)
-    error = f"snapshot {op} failed: {result.message}"
+    outcome = "could not be verified" if result.reason == "unverified" else "failed"
+    error = f"snapshot {op} {outcome}: {result.message}"
     notes: list[str] = []
     if op == "load":
         hint = _loadvm_failure_hint(args.name, inst.vm_id, result)
@@ -570,15 +587,17 @@ def _snapshot_result(
         data["guest_paused"] = result.guest_paused
         data["restore_state"] = result.restore_state
     elif op == "save":
-        # Proven: `save_snapshot` cross-checks `info snapshots`. The one save
-        # outcome that is NOT proven — the budget expired — is exit 124 with
-        # `may_have_landed: true` (`_snapshot_save_timeout`).
-        data["may_have_landed"] = False
+        data["may_have_landed"] = result.reason == "unverified"
     return _refusal(data=data, text=[error, *notes, hint], stem=stem)
 
 
 def _handle_snapshot_save(args: argparse.Namespace) -> Result:
     inst = _choose_running(args.vm, "snapshot save")
+    # The domain operation guards the HMP write. Refuse here too, before
+    # any SSH session is cut or the debugger is interrupted (#272, #274).
+    refusal = snapshot_name_error(args.name, "save")
+    if refusal is not None:
+        return _snapshot_result(args, "save", inst, refusal)
     timeout = getattr(args, "timeout", None)
     if timeout is None:
         timeout = savevm_timeout(inst.memory)
@@ -612,7 +631,7 @@ def _handle_snapshot_save(args: argparse.Namespace) -> Result:
     if drive is not None:
         res = _with_drive(res, drive)
     if res.exit_code != 0:
-        if result.reason not in ("bad_name", "drive"):
+        if result.reason not in ("bad_name", "drive", "unverified"):
             res = res.warn(
                 "[qmu] qmu's implicit rootfs uses a temporary snapshot=on overlay; "
                 "that overlay can hold in-session checkpoints with a raw or qcow2 base, "
@@ -629,8 +648,7 @@ def _handle_snapshot_save(args: argparse.Namespace) -> Result:
     # stop is clean (GDB lifts them while stopped), so the warning only fires
     # when qmu could not confirm one, and names the save-at-a-stop recovery.
     # Gated on the STUB, not a live client: bytes an uncleanly-detached bridge
-    # left behind (the #40 case) are captured too. Only a successful save
-    # wrote an image.
+    # left behind (the #40 case) are captured too. Classify verified saves only.
     state, line = stop.coherence
     if state is not None:
         res = replace(res, data={**res.data, **stop.image_keys()})
@@ -651,13 +669,18 @@ def _persist_epoch(inst: VMInstance, offset: int) -> VMInstance:
     QMP RESET, so without the hand-off `status`/`list` kept scoping the guest
     axis to the pre-load generation while `qmu crash` used the record (#135).
     """
-    inst = save_guest_epoch_serial_offset(inst, offset)
-    daemon_client.adopt_epoch(inst.vm_id, offset)
-    return inst
+    updated = save_guest_epoch_serial_offset(inst, offset)
+    if updated is None:
+        return inst  # The named VM disappeared or changed during the mutation.
+    daemon_client.adopt_epoch(updated, offset)
+    return updated
 
 
 def _handle_snapshot_load(args: argparse.Namespace) -> Result:
     inst = _choose_running(args.vm, "snapshot load")
+    refusal = snapshot_name_error(args.name, "load")
+    if refusal is not None:
+        return _snapshot_result(args, "load", inst, refusal)
     epoch_offset = serial_log_offset(inst.serial_log)
 
     def sever() -> None:
@@ -747,6 +770,9 @@ def _handle_snapshot_list(args: argparse.Namespace) -> Result:
 
 def _handle_snapshot_delete(args: argparse.Namespace) -> Result:
     inst = _choose_running(args.vm, "snapshot delete")
+    refusal = snapshot_name_error(args.name, "delete")
+    if refusal is not None:
+        return _snapshot_result(args, "delete", inst, refusal)
     with _qmp_ctx(inst) as qmp:
         result = delete_snapshot(qmp, args.name)
     return _snapshot_result(args, "delete", inst, result)
@@ -1093,7 +1119,15 @@ def _handle_gdb(args: argparse.Namespace) -> Result:
         gdb_bridge_pid=bridge_pid,
         gdb_bridge_pid_start=proc_pid_start(bridge_pid) if bridge_pid else None,
     )
-    save_instance(inst)
+    if update_instance(
+        inst, gdb_bridge_pid=bridge_pid, gdb_bridge_pid_start=inst.gdb_bridge_pid_start
+    ) is None:
+        reap_bridge(inst)
+        raise QMUError(
+            f"VM '{inst.vm_id}' was removed or replaced during debugger attachment.",
+            hint=f"Check the current launch: qmu status {vm_selector(inst.vm_id)}",
+            vm_id=inst.vm_id,
+        )
     # The new client sees the guest as it is now; only a reboot after this
     # is news to it (#184).
     inst = mark_debugger_attached(inst)

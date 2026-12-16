@@ -375,13 +375,12 @@ def test_missing_tag_hint_lists_the_selected_vm(monkeypatch, capsys, tmp_path, v
 
 
 def test_snapshot_save_bad_name_hint_names_the_one_token_rule(monkeypatch, capsys):
-    err = "savevm: extraneous characters at the end of line"
-    _snapshot_seams(monkeypatch, "save", SnapshotResult(False, err, reason="bad_name"))
+    monkeypatch.setattr(qmp_cmds, "choose_instance", lambda vm: _Inst())
     rc = cli.main(["--format", "json", "snapshot", "save", "has space", "--vm", "dev"])
     payload = json.loads(capsys.readouterr().out)
     assert rc == 1
     assert "cannot contain whitespace" in payload["hint"]
-    assert "'has-space'" in payload["hint"]
+    assert "step-1" in payload["hint"] and not payload["may_have_landed"]
 
 
 @pytest.mark.parametrize("op", ["save", "load", "delete"])

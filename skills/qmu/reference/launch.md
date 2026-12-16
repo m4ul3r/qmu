@@ -148,10 +148,17 @@ never modified. Precedence of `--append`/`--cmdline`/config/profile:
 
 ## Auto-replace
 
-A `--name` (or the default) matching a running VM **replaces** it, and
-`replaced` names the old VM. With `--no-replace` a collision exits 1, reports
-the conflicting `vm_id` and leaves the original VM untouched. Pick a different
+An explicit `--name` matching a running VM **replaces** it, and `replaced`
+names the old VM. With `--no-replace` a collision exits 1, reports the
+conflicting `vm_id` and leaves the original VM untouched. Pick a different
 `--name` and keep `--no-replace`; inspect the existing guest with `qmu status --vm X`.
+
+Until the first launch saves the new VM record, a second launch of the same
+name exits 1 even without `--no-replace`. Wait for it or use another name.
+Unreadable or malformed instance metadata also blocks reuse: repair the
+record first. Reusing a stopped VM's name replaces its retained logs only on
+a successful handoff. If QEMU cannot start and the launch rolls back, the
+old record and logs are restored. An SSH timeout is **not** a rollback.
 
 ## Multiple VMs and auto-selection
 
