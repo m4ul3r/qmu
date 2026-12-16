@@ -205,9 +205,12 @@ def build_tools(parser: argparse.ArgumentParser) -> list[ToolSpec]:
     return tools
 
 
-def _tokens(value: Any) -> list[str]:
+def _tokens(value: Any, action: argparse.Action | None = None) -> list[str]:
     if isinstance(value, (list, tuple)):
         return [str(v) for v in value]
+    # JSON Schema integers include 1.0; argparse's int("1.0") rejects it.
+    if action is not None and action.type is int and isinstance(value, float) and value.is_integer():
+        value = int(value)
     return [str(value)]
 
 
@@ -236,7 +239,7 @@ def argv_for(spec: ToolSpec, arguments: dict[str, Any]) -> list[str]:
             if value:
                 argv.append(flag)
         else:
-            argv += [f"{flag}={item}" for item in _tokens(value)]
+            argv.extend(f"{flag}={item}" for item in _tokens(value, action))
     for key, value in arguments.items():
         if key not in known and value is not None:
             flag = "--" + key.replace("_", "-")
@@ -246,7 +249,7 @@ def argv_for(spec: ToolSpec, arguments: dict[str, Any]) -> list[str]:
         value = arguments.get(action.dest)
         if value is None:
             continue
-        tail += _tokens(value)
+        tail.extend(_tokens(value, action))
     if tail:
         argv.append("--")
         argv += tail
@@ -339,8 +342,8 @@ def envelope_from(stdout: str, code: int, argv: list[str]) -> dict[str, Any]:
     Domain keys are never touched: ``exit_code`` stays the guest command's
     code (``exec``/``run``), and is absent where the CLI has none (#122).
 
-    Output that is not an envelope — ``--help`` text, a group's help, a
-    silent handler — is only reachable through ``qmu_argv``. With exit 0 it
+    Output that is not an envelope — explicit `--help` text or a silent
+    handler — is only reachable through ``qmu_argv``. With exit 0 it
     is a success carrying ``stdout`` and no error fields (#126); otherwise
     the error-shaped fallback names the argv and the code.
     """

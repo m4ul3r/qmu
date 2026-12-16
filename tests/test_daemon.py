@@ -896,6 +896,40 @@ def test_cli_pattern_wait_goes_through_the_daemon(daemon_env, vm, monkeypatch, c
     assert via_daemon == ["yes"]
 
 
+@pytest.mark.parametrize("mode", ["daemon", "standalone"])
+@pytest.mark.parametrize("ending", [b"\r\n", b""], ids=["line", "idle-prompt"])
+def test_split_utf8_marker_matches_live_and_on_replay(mode, ending, daemon_env, vm, monkeypatch):
+    """#271: finish the character only after the waiter has idled mid-byte sequence."""
+    from qmu import daemon as daemon_mod
+
+    if mode == "daemon":
+        daemon_client.watch("fake-vm")
+        backend = daemon_mod
+    else:
+        monkeypatch.setenv("QMU_DAEMON", "off")
+        backend = lifecycle
+    log = vm["log"]
+    with log.open("ab") as stream:
+        stream.write(b"QDF_caf\xc3")
+        split = stream.tell()
+    scan = backend.scan_for_pattern
+
+    def finish_on_idle(tail, *args, **kwargs):
+        result = scan(tail, *args, **kwargs)
+        if not result.grew and tail.offset == split:
+            with log.open("ab") as stream:
+                stream.write(b"\xa9-done" + ending)
+        return result
+
+    monkeypatch.setattr(backend, "scan_for_pattern", finish_on_idle)
+    argv = ["wait", "--vm", "fake-vm", "--pattern", "QDF_café-done$", "--timeout", "3"]
+    live = cli.invoke(argv)
+    replay = cli.invoke(argv)
+    assert live.exit_code == replay.exit_code == 0
+    assert live.data["scan_offset"] == replay.data["scan_offset"]
+    assert live.data["matched_line"] == replay.data["matched_line"] == "QDF_café-done"
+
+
 @pytest.mark.parametrize("marker", ["DONE", "DONE\n"])
 def test_daemon_reads_final_marker_even_after_log_cleanup(
     marker, daemon_env, vm, monkeypatch

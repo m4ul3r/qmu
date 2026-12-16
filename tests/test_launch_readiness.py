@@ -126,13 +126,9 @@ def test_unchecked_kernel_params_are_null_not_empty(launch_env, capsys, mode):
     assert payload["unknown_kernel_params_by_source"] is None
 
 
-def test_checked_kernel_params_stay_a_list(launch_env, capsys, monkeypatch):
+def test_checked_kernel_params_stay_a_list(launch_env, capsys):
     _, _, state = launch_env
     state["ready"] = True
-    monkeypatch.setattr(
-        lifecycle, "_warn_unknown_kernel_params",
-        lambda inst: {"all": [], "operator": [], "profile": []},
-    )
 
     cli.main(["launch", "--format", "json"])
     payload = json.loads(capsys.readouterr().out)

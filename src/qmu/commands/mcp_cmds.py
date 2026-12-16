@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import argparse
 
-from .._cliutil import Result, _add_format_opts, _make_group_help_handler
+from .._cliutil import Result, _add_format_opts
 
 
 def _add_mcp(sub: argparse._SubParsersAction) -> None:
@@ -24,7 +24,7 @@ def _add_mcp(sub: argparse._SubParsersAction) -> None:
             "`claude mcp add qmu -- qmu mcp serve`."
         ),
     )
-    p.set_defaults(handler=_make_group_help_handler(p))
+    p.set_defaults(group_parser=p)
     ops = p.add_subparsers(dest="mcp_op")
 
     serve = ops.add_parser("serve", help="Run the MCP server on stdin/stdout until the client closes")

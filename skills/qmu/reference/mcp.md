@@ -48,6 +48,9 @@ argparse name with `-` as `_` and the leading `--` dropped:
 | `--symbols F` (argparse `required=True`) | `symbols: "F"`, listed in the schema's `required` like a positional |
 | `exec`/`run`/`monitor` command | `command: "uname -a"` — **one string is one guest token**, exactly the CLI rule; a list is spread |
 
+For integer arguments, `1` and `1.0` mean the same thing. Fractions and
+booleans are not integers. `qmu_argv` keeps CLI strings literal.
+
 `--format` and `--out` are not arguments: the façade always runs
 `--format json` and returns the result inline. Descriptions are the first
 sentence of each `--help` line (a sentence never ends at `e.g.`/`i.e.` or
@@ -85,11 +88,12 @@ error, because there is none:
   corroborated kernel crash: `3`; a timeout: `124`), the same keys
   `qmu --format json` prints;
 - a bad or missing argument is `error_type: "UsageError"`, `qmu_exit: 2`,
-  with `usage` and the CLI's `hint` (`qmu <sub> --help`);
+  with `usage` and the CLI's `hint` (`qmu <sub> --help`), including a
+  group without an action such as `qmu_argv` with `["config"]`;
 - `warnings[]`, `autoselected`, `crash`, `exit_code`, `stdout`/`stderr` and
   every other domain key are untouched;
-- output that is not an envelope (only reachable via `qmu_argv`: `--help`,
-  a group's help) is `{"ok": true, "qmu_exit": 0, "stdout": "<text>"}`
+- output that is not an envelope (such as explicit `--help` via `qmu_argv`)
+  is `{"ok": true, "qmu_exit": 0, "stdout": "<text>"}`
   when the exit was 0, and `{"ok": false, "error_type": "NoEnvelope"
   (or "UsageError" on 2), "error", "hint", "qmu_exit", "stdout"?}`
   otherwise.

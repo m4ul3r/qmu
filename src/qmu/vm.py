@@ -17,7 +17,7 @@ from difflib import get_close_matches
 from pathlib import Path
 from typing import Any
 
-from .config import FORWARD_SPEC_HINT, QMUConfig, parse_forward_spec
+from .config import FORWARD_SPEC_HINT, MAX_PORT, QMUConfig, parse_forward_spec
 from .instance import (
     QMUError, VMInstance, instance_alive, instance_artifacts_lock, list_instances,
     load_instance, proc_pid_start, remove_instance, save_instance, vm_selector,
@@ -460,20 +460,31 @@ def find_free_port(start: int, max_tries: int = 100, exclude: Collection[int] = 
     *concurrent qmu launches* that window is closed by `PortAllocationLock`,
     which `launch_vm` holds from this probe until QEMU has bound; callers
     outside the lock must be prepared for a launch-time bind failure.
-    `exclude` carries the ports this launch already picked but QEMU has not
-    bound yet, which a probe alone would report free.
+    Recorded reservations are skipped without spending any of the
+    `max_tries` bind attempts. The scan never wraps past port 65535.
     """
-    for offset in range(max_tries):
-        port = start + offset
+    if not 1 <= start <= MAX_PORT:
+        raise QMUError(
+            f"Invalid starting TCP port: {start}",
+            hint=f"choose a port in range 1-{MAX_PORT}",
+        )
+    port = start - 1
+    while port < MAX_PORT and max_tries > 0:
+        port += 1
         if port in exclude:
             continue
+        max_tries -= 1
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             try:
                 s.bind(("127.0.0.1", port))
                 return port
             except OSError:
                 continue
-    raise QMUError(f"No free port found in range {start}-{start + max_tries - 1}")
+    raise QMUError(
+        f"No free port found in range {start}-{port}",
+        hint="check `ss -ltnp` and `qmu list` for claimed ports, or change "
+             "[ssh] port_start (SSH and auto forwards) or [gdb] port_start (GDB)",
+    )
 
 
 def _resolve_forwards(
@@ -534,7 +545,7 @@ def _bind_forward_ports(
     for forward in forwards:
         port = forward["host_port"]
         if port is None:
-            port = find_free_port(start, exclude=taken)
+            port = _allocate_port(start, taken)
         else:
             if port in taken:
                 raise QMUError(
@@ -553,7 +564,7 @@ def _bind_forward_ports(
                         hint="check `ss -ltnp` for the listener, pick another host "
                              "port, or pass a bare GPORT to auto-allocate",
                     ) from exc
-        taken.add(port)
+            taken.add(port)
         resolved.append({**forward, "host_port": port})
     return resolved
 
@@ -576,14 +587,9 @@ def _recorded_ports() -> set[int]:
 
 
 def _allocate_port(start: int, taken: set[int]) -> int:
-    """`find_free_port` from `start`, skipping ports a live record claims."""
-    port = find_free_port(start)
-    for _ in range(len(taken)):
-        if port not in taken:
-            break
-        port = find_free_port(port + 1)
-    if port in taken:
-        raise QMUError(f"No unclaimed free port found from {start}")
+    """Reserve a port for this attempt, skipping live and earlier claims."""
+    port = find_free_port(start, exclude=taken)
+    taken.add(port)
     return port
 
 
@@ -881,13 +887,15 @@ def launch_vm(
     net_backend: str | None = None,
     harness: bool = False,
     notes: list[str] | None = None,
+    report_retention: bool = True,
     before_start: Callable[[Path | None], None] | None = None,
 ) -> VMInstance:
     """Launch a QEMU VM and return the instance.
 
     `notes`, when given, collects what a successful launch wants the caller
     to report alongside the instance (the first-QMP-connect retry note); the
-    CLI mirrors it into `warnings[]`.
+    CLI mirrors it into `warnings[]`. One-shot callers set `report_retention`
+    false: their own cleanup decides whether a pending VM will still exist.
     `before_start` receives the resolved implicit disk, if any. Run the
     caller's replacement/injection exactly once after preflight, under
     the name reservation but before handing off the old VM's artifacts.
@@ -1007,27 +1015,22 @@ def launch_vm(
             qmp_pending = False
             if auto_ssh or auto_gdb or forwards:
                 port_lock.acquire()
-                # Ports a live VM of this cache recorded are taken even when
-                # nothing listens on them yet: a VM retained with its QMP
-                # handshake pending may not have bound its hostfwd (#157).
+                # Rebuild the claims on every retry: only pinned ports carry
+                # over. QEMU has not bound any of this attempt's ports yet.
                 taken = _recorded_ports()
-            if auto_ssh:
-                ssh_port = _allocate_port(config.ssh_port_start, taken)
-            if auto_gdb:
-                gdb_port = _allocate_port(config.gdb_port_start, taken)
-            # Forwards after SSH/GDB: an auto host port must skip the ports
-            # this launch just picked (QEMU has not bound them yet) and every
-            # port a live VM's record claims. Forwards hold the lock, so
-            # `taken` exists whenever there are any.
-            resolved_forwards = (
-                _bind_forward_ports(
-                    forwards,
-                    start=config.ssh_port_start,
-                    taken=taken | {p for p in (ssh_port, gdb_port) if p is not None},
+                if not auto_ssh and ssh_port is not None:
+                    taken.add(ssh_port)
+                if not auto_gdb and gdb_port is not None:
+                    taken.add(gdb_port)
+                if auto_ssh:
+                    ssh_port = _allocate_port(config.ssh_port_start, taken)
+                if auto_gdb:
+                    gdb_port = _allocate_port(config.gdb_port_start, taken)
+                resolved_forwards = _bind_forward_ports(
+                    forwards, start=config.ssh_port_start, taken=taken,
                 )
-                if forwards
-                else []
-            )
+            else:
+                resolved_forwards = []
 
             vm_id = fixed_id or f"vm-{ssh_port}"
             if not fixed_id:
@@ -1178,20 +1181,18 @@ def launch_vm(
                 raise primary from qmp_error
 
             if qmp_pending and notes is not None:
-                # Retained, never rolled back: the process is alive and its
-                # serial and QEMU logs are the only evidence of why it is slow.
-                # The SSH readiness wait that follows decides the launch's
-                # outcome — ready, `no-console-output` (4, only once QMP shows
-                # the vCPUs running, #176) or a timeout (124), the VM kept in
-                # each.
-                notes.append(
-                    f"QMP did not complete its handshake within "
+                note = (
+                    "QMP did not complete its handshake within "
                     f"{QMP_STARTUP_SECONDS:g}s of launch, but QEMU (pid {proc.pid}) "
-                    f"is alive. A fresh VM has no other QMP client, so QEMU is still "
-                    f"initialising (host load or a slow TCG start); VM '{vm_id}' is "
-                    f"retained — `qmu status {vm_selector(vm_id)}` re-checks QMP, "
-                    f"`qmu log {vm_selector(vm_id)}` shows the console"
+                    "was alive at that point. A fresh VM has no other QMP client, "
+                    "so QEMU was still initialising (host load or a slow TCG start)"
                 )
+                if report_retention:
+                    note += (
+                        f"; VM '{vm_id}' is retained — `qmu status {vm_selector(vm_id)}` "
+                        f"re-checks QMP, `qmu log {vm_selector(vm_id)}` shows the console"
+                    )
+                notes.append(note)
 
             # Build and save instance under the attempt transaction.
             inst = VMInstance(

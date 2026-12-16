@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import posixpath
 import re
 import shlex
 import sys
@@ -122,60 +123,69 @@ def _choose_running(vm_id: str | None, command: str) -> VMInstance:
 
 
 def _scp_file_hint(
-    exc: SCPFileError, *, inst: VMInstance, operation: str, remote: str
+    exc: SCPFileError, *, inst: VMInstance, operation: str, local: str, remote: str
 ) -> str:
-    """A recovery hint for a transfer the guest filesystem refused.
+    """Point at the filesystem that refused the transfer, not the transport."""
+    reason = exc.stderr or str(exc)
+    # Match scp's diagnostic, not a guest filename containing "open local".
+    if re.search(r"^(?:scp: )?open local ", reason, re.MULTILINE):
+        if operation == "push":
+            return f"Check the local source is readable: ls -l -- {shlex.quote(local)}"
+        return (
+            "Check the local destination (its directory must exist and be writable): "
+            f"ls -ld -- {shlex.quote(local)}"
+        )
 
-    scp's non-255 exit means the connection was fine and the path was not,
-    so the generic "check the VM" advice sends the reader to the wrong place.
-    Name the guest path to inspect (`qmu exec … ls -ld`) and, for a missing
-    push destination, how to create it.
-    """
-    reason = f"{exc.stderr} {exc}"
-    selector = vm_selector(inst.vm_id)
-    if remote.endswith("/"):
-        remote_dir = remote.rstrip("/") or "/"
-    else:
-        remote_dir = remote.rsplit("/", 1)[0] or "/"
+    # scp treats ~ and ~/... as relative to the login directory, where exec
+    # starts. Use "." so exec can quote every component literally, even "~".
+    if remote == "~" or remote.startswith("~/"):
+        remote = "." + remote[1:]
+
+    # Give exec separate words so it quotes the path again for the guest
+    # shell. The first -- ends qmu options, the second ends ls/mkdir options.
+    prefix = f"qmu exec {vm_selector(inst.vm_id)} --"
     if operation == "push":
+        # A trailing slash names the directory itself; a bare file goes in ".".
+        directory = shlex.quote(posixpath.dirname(remote) or ".")
+        inspect = f"{prefix} ls -ld -- {directory}"
         if "No such file or directory" in reason:
             return (
-                f"The guest directory must exist: qmu exec {selector} "
-                f"'ls -ld {remote_dir}'; create it first with qmu exec "
-                f"{selector} 'mkdir -p {remote_dir}'"
+                f"The guest directory must exist: {inspect}; "
+                f"create it first with {prefix} mkdir -p -- {directory}"
             )
         if "Permission denied" in reason:
-            return (
-                f"Check ownership/mode on the guest path: qmu exec {selector} "
-                f"'ls -ld {remote_dir}'"
-            )
-        return f"Inspect the guest destination: qmu exec {selector} 'ls -ld {remote_dir}'"
+            return f"Check ownership/mode on the guest path: {inspect}"
+        return f"Inspect the guest destination: {inspect}"
+
+    inspect = f"{prefix} ls -l -- {shlex.quote(remote)}"
     if "No such file or directory" in reason:
         return (
-            f"Check the guest file exists: qmu exec {selector} 'ls -l {remote}'; "
-            f"and that the local destination directory exists"
+            f"Check the guest file exists: {inspect}; "
+            "and that the local destination directory exists"
         )
     if "Permission denied" in reason:
         return (
-            f"Check ownership/mode on the guest path: qmu exec {selector} "
-            f"'ls -l {remote}'; and that the local destination is writable"
+            f"Check ownership/mode on the guest path: {inspect}; "
+            "and that the local destination is writable"
         )
-    return f"Inspect the guest file: qmu exec {selector} 'ls -l {remote}'"
+    return f"Inspect the guest file: {inspect}"
 
 
 def _rethrow_scp_file_error(
-    exc: SCPFileError, *, inst: VMInstance, operation: str, remote: str
+    exc: SCPFileError, *, inst: VMInstance, operation: str, local: str, remote: str
 ) -> None:
     """Attach a path-specific hint and the VM to a filesystem refusal; re-raise.
 
     The exit-1 / `error_type: SCPFileError` contract is untouched; only the
-    `hint` gains the guest path and the command that inspects it. A hint the
+    `hint` gains the path and the command that inspects it. A hint the
     raiser already set (a missing local file) is kept. `vm_id` rides in the
     envelope as it does on the success path and every other guest-command
     failure (#159).
     """
     if exc.hint is None:
-        exc.hint = _scp_file_hint(exc, inst=inst, operation=operation, remote=remote)
+        exc.hint = _scp_file_hint(
+            exc, inst=inst, operation=operation, local=local, remote=remote
+        )
     exc.vm_id = inst.vm_id
     raise exc
 
@@ -371,7 +381,9 @@ def _handle_push(args: argparse.Namespace) -> Result:
             abort_when=_guest_abort_watcher(inst, start_offset=start_offset),
         )
     except SCPFileError as exc:
-        _rethrow_scp_file_error(exc, inst=inst, operation="push", remote=args.remote)
+        _rethrow_scp_file_error(
+            exc, inst=inst, operation="push", local=args.local, remote=args.remote
+        )
     except SSHError as exc:
         return _classify_transfer_failure(
             exc, inst=inst, start_offset=start_offset, operation="push",
@@ -406,7 +418,9 @@ def _handle_pull(args: argparse.Namespace) -> Result:
             abort_when=_guest_abort_watcher(inst, start_offset=start_offset),
         )
     except SCPFileError as exc:
-        _rethrow_scp_file_error(exc, inst=inst, operation="pull", remote=args.remote)
+        _rethrow_scp_file_error(
+            exc, inst=inst, operation="pull", local=args.local, remote=args.remote
+        )
     except SSHError as exc:
         return _classify_transfer_failure(
             exc, inst=inst, start_offset=start_offset, operation="pull",

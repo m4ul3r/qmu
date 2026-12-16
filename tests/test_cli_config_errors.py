@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 from pathlib import Path
@@ -201,6 +202,25 @@ def test_config_show_json_preserves_schema_detail(
     captured = capsys.readouterr()
     _assert_error(captured, rc, "json", source, key_path=key_path)
     assert fragment in json.loads(captured.out)["error"]
+
+
+@pytest.mark.parametrize("command", [["config", "show"], ["doctor"], ["launch"], ["run"]])
+def test_invalid_port_starts_are_config_errors(config_cli_env, capsys, command):
+    source, flags = _install_source(
+        config_cli_env, "explicit", "[ssh]\nport_start = 65536\n[gdb]\nport_start = 0\n",
+    )
+    tail = ["--", "true"] if command == ["run"] else []
+    rc = cli.main(["--format", "json", *command, *flags, *tail])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 1 and payload["ok"] is False
+    assert payload["error_type"] == "ConfigError"
+    assert payload["source"] == str(source)
+    assert payload["key"] == "ssh.port_start"
+    assert [e["key"] for e in payload["errors"]] == ["ssh.port_start", "gdb.port_start"]
+    for error in payload["errors"]:
+        assert error["source"] == str(source)
+        assert "1-65535" in error["message"]
+        assert "65535" in error["hint"]
 
 
 # ---------------------------------------------------------------------------
@@ -627,7 +647,7 @@ def _subcommand_names() -> set[str]:
 MINIMAL_ARGV = {
     "launch": ["launch"], "run": ["run", "true"], "kill": ["kill"],
     "prune": ["prune"], "wait": ["wait"], "list": ["list"],
-    "status": ["status"], "show": ["show"], "snapshot": ["snapshot"],
+    "status": ["status"], "show": ["show"], "snapshot": ["snapshot", "list"],
     "push": ["push", "f"], "pull": ["pull", "f"], "exec": ["exec", "true"],
     "compile": ["compile", "x.c"], "dmesg": ["dmesg"], "crash": ["crash"],
     "log": ["log"], "gdb": ["gdb"], "cont": ["cont"],
@@ -710,17 +730,14 @@ EXEMPT_MINIMAL_ARGV = {
     # project config.
     "rootfs": ["rootfs", "ls", "does-not-exist.img"],
     "skill": ["skill", "install"],
-    # `mcp serve` blocks on stdin for its whole life; the group's own help
-    # handler is the leaf that can run here. Per tool call the façade applies
-    # the gate itself, so the error reaches the agent in that call's envelope.
-    "mcp": ["mcp"],
+    "mcp": ["mcp", "serve"],
     "version": ["version"],
 }
 
 
 @pytest.mark.parametrize("verb", sorted(cli._CONFIG_EXEMPT_SUBCOMMANDS))
 def test_every_exempt_verb_never_surfaces_project_config_error(
-    verb, config_cli_env, capsys, real_developer_home
+    verb, config_cli_env, capsys, real_developer_home, monkeypatch
 ):
     """`_CONFIG_EXEMPT_SUBCOMMANDS <= _subcommand_names()` (the existing
     test_exempt_subcommands_are_real_and_stay_usable assertion) is satisfied
@@ -747,6 +764,9 @@ def test_every_exempt_verb_never_surfaces_project_config_error(
             "refusing to run the mutating `skill install` handler against the "
             "developer's real home; conftest's HOME redirect is not in effect"
         )
+    if verb == "mcp":
+        # Exercise the real dispatch gate, then end the stdio session at EOF.
+        monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO()))
     config_cli_env["project"].write_text(f'{UNKNOWN_KEY} = "typo"\n')
 
     cli.main(EXEMPT_MINIMAL_ARGV[verb])

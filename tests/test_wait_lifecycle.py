@@ -584,26 +584,28 @@ def test_wait_text_does_not_call_live_vm_stopped(monkeypatch, capsys, tmp_path):
 
 
 def test_wait_does_not_repeat_the_profile_param_note(monkeypatch, capsys, tmp_path):
-    """`apparmor=0` unclaimed is `launch`'s note; every wait re-printing it was
-    the alarm fatigue the operator/profile split exists to end."""
+    """A wait reports unknown profile params in JSON, not as operator warnings."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "qmu.toml").write_text('[profiles.test]\ncmdline = "console=ttyS0 apparmor=0"\n')
     inst = replace(
         _instance(tmp_path),
         cmdline="console=ttyS0 apparmor=0 panic_on_oopsy=1",
-        profile="exploit-dev",
+        profile="test",
     )
-    monkeypatch.setattr(
-        lifecycle, "extract_unknown_params",
-        lambda *a, **k: ["apparmor=0", "panic_on_oopsy=1"],
+    serial = BOOT + (
+        '[    0.100000] Unknown kernel command line parameters '
+        '"apparmor=0 panic_on_oopsy=1", will be passed to user space.\n'
     )
-    monkeypatch.setattr(lifecycle, "_profile_params", lambda i: {"apparmor=0"})
     rc, payload, captured, _, _, _ = _invoke_wait(
-        monkeypatch, capsys, tmp_path, alive=[True], inst=inst,
+        monkeypatch, capsys, tmp_path, alive=[True], inst=inst, serial=serial,
     )
 
     assert rc == 124
-    assert "Note: unclaimed by this kernel, from profile" not in captured.err
+    assert "apparmor=0" not in captured.err
     assert "panic_on_oopsy=1" in captured.err
-    assert payload["unknown_kernel_params_by_source"]["profile"] == ["apparmor=0"]
+    assert payload["unknown_kernel_params_by_source"] == {
+        "profile": ["apparmor=0"], "operator": ["panic_on_oopsy=1"],
+    }
 
 
 # ---------------------------------------------------------------------------

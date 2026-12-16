@@ -76,6 +76,7 @@ class _UsageError(Exception):
         super().__init__(message)
         self.parser = parser
         self.message = message
+        self.argv: list[str] | None = None
 
 
 class _QMUArgumentParser(argparse.ArgumentParser):
@@ -88,6 +89,17 @@ class _QMUArgumentParser(argparse.ArgumentParser):
 
     def error(self, message: str) -> NoReturn:
         raise _UsageError(self, message)
+
+    def parse_known_args(self, args=None, namespace=None):  # type: ignore[override]
+        try:
+            return super().parse_known_args(args, namespace)
+        except _UsageError as exc:
+            # argparse passes each subparser just its suffix. Recover options
+            # there, not in the parent's already-parsed (possibly abbreviated)
+            # flags, where the same prefix can mean something different.
+            if exc.parser is self:
+                exc.argv = args
+            raise
 
     def parse_args(self, args=None, namespace=None):  # type: ignore[override]
         parsed, extras = self.parse_known_args(args, namespace)
@@ -192,23 +204,29 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _requested_format(argv: list[str]) -> str:
-    """The --format value in argv, scanned without parsing.
+def _requested_format(exc: _UsageError, argv: list[str], fmt: str) -> str:
+    """Recover the requested renderer even if parsing failed before reaching it.
 
-    Usage errors happen before argparse has produced a namespace, so this is
-    the only way to honor `--format json` on that path. Scanning stops at a
-    bare `--`: everything after it is a guest or QEMU argument.
+    Leftovers reported after parsing have already passed argparse's ambiguity
+    checks. For an earlier error, only scan the failing parser's arguments.
     """
-    fmt = "text"
-    tokens = iter(argv)
-    for token in tokens:
+    if exc.argv is not None:
+        argv = exc.argv
+    for i, token in enumerate(argv):
         if token == "--":
             break
-        if token == "--format":
-            fmt = next(tokens, fmt)
-        elif token.startswith("--format="):
-            fmt = token.split("=", 1)[1]
-    return fmt if fmt in ("json", "ndjson") else "text"
+        flag, equals, value = token.partition("=")
+        if not flag.startswith("--f") or not "--format".startswith(flag):
+            continue
+        if flag != "--format":
+            matches = exc.parser._get_option_tuples(flag)
+            if len(matches) != 1 or matches[0][1] != "--format":
+                continue
+        if not equals and i + 1 < len(argv):
+            value = argv[i + 1]
+        if value in ("text", "json", "ndjson"):
+            fmt = value
+    return fmt
 
 
 _GUEST_COMMAND_HINT = (
@@ -217,39 +235,19 @@ _GUEST_COMMAND_HINT = (
 )
 
 
-def _invoked_subcommand(argv: list[str]) -> str | None:
-    """The subcommand token in argv, scanned without parsing.
-
-    Skips the root options that take a value (`--vm X`, `--format json`,
-    `--out F`) and any `--x=y`; the first remaining non-dash token is the
-    subcommand. Stops at a bare `--`.
-    """
-    tokens = iter(argv)
-    for token in tokens:
-        if token == "--":
-            return None
-        if token in ("--vm", "--format", "--out"):
-            next(tokens, None)
-        elif not token.startswith("-"):
-            return token
-    return None
-
-
-def _usage_hint(exc: _UsageError, argv: list[str]) -> str | None:
+def _usage_hint(exc: _UsageError, subcommand: str | None) -> str | None:
     """A follow-up for the usage errors whose fix is not obvious from argparse.
 
     `qmu exec uname -a` is rejected with "unrecognized arguments: -a" because
     the guest command's dash-words are classified as qmu options; the message
     alone sends callers hunting for a qmu flag named `-a`.
     """
-    if exc.message.startswith("unrecognized arguments:") and _invoked_subcommand(
-        argv
-    ) in ("exec", "run"):
+    if exc.message.startswith("unrecognized arguments:") and subcommand in ("exec", "run"):
         return _GUEST_COMMAND_HINT
     return None
 
 
-def _emit_usage_error(exc: _UsageError, argv: list[str], fmt: str) -> NoReturn:
+def _emit_usage_error(exc: _UsageError, subcommand: str | None, fmt: str) -> NoReturn:
     """Report a usage error, then exit 2 exactly as argparse would have.
 
     Text mode reproduces argparse's own output (usage, then
@@ -264,14 +262,13 @@ def _emit_usage_error(exc: _UsageError, argv: list[str], fmt: str) -> NoReturn:
     prints it.
     """
     usage = exc.parser.format_usage()
-    hint = _usage_hint(exc, argv)
+    hint = _usage_hint(exc, subcommand)
     if fmt == "text":
         sys.stderr.write(usage)
         trailer = f"\n{hint}\n" if hint else "\n"
         exc.parser.exit(2, f"{exc.parser.prog}: error: {exc.message}{trailer}")
     if hint is None:
-        sub = _invoked_subcommand(argv)
-        hint = f"qmu {sub} --help" if sub else "qmu --help"
+        hint = f"qmu {subcommand} --help" if subcommand else "qmu --help"
     payload = {
         "ok": False,
         "error": exc.message,
@@ -294,9 +291,9 @@ def _parse(argv: list[str], *, managed_format: str | None = None) -> argparse.Na
 
     A usage error is reported as argparse would and raises ``SystemExit(2)``
     (via :func:`_emit_usage_error`). A missing subcommand under ``--format
-    json|ndjson`` is the same usage-error envelope; in text mode the top-level
-    help is printed and ``None`` is returned so the caller decides how to
-    exit 2 (``main`` returns it, ``invoke`` raises it).
+    json|ndjson`` is the same usage-error envelope; in text mode the current
+    group's help (or root help) is printed and ``None`` returned to let the caller
+    decide how to exit 2 (``main`` returns it, ``invoke`` raises it).
     """
     # Per-command, not per-process: two separate `qmu` invocations must each
     # warn on a broken global config; only resolve_config() calls WITHIN this
@@ -307,17 +304,22 @@ def _parse(argv: list[str], *, managed_format: str | None = None) -> argparse.Na
     parser = build_parser()
     if managed_format is not None:
         parser.set_defaults(_managed_format=managed_format)
+    # argparse records a valid verb before descending into its parser. Keep
+    # that namespace on failure rather than guessing a verb from option values.
+    args = argparse.Namespace()
     try:
-        args = parser.parse_args(argv)
+        parser.parse_args(argv, namespace=args)
     except _UsageError as exc:
-        _emit_usage_error(exc, argv, managed_format or _requested_format(argv))
+        fmt = managed_format or _requested_format(exc, argv, args.format)
+        _emit_usage_error(exc, args.subcommand, fmt)
 
-    if not args.subcommand or getattr(args, "handler", None) is None:
-        fmt = managed_format or _requested_format(argv)
+    if getattr(args, "handler", None) is None:
+        target = getattr(args, "group_parser", parser)
+        fmt = managed_format or args.format
         if fmt == "text":
-            parser.print_help()
+            target.print_help(sys.stderr if args.subcommand else sys.stdout)
             return None
-        _emit_usage_error(_UsageError(parser, "a subcommand is required"), argv, fmt)
+        _emit_usage_error(_UsageError(target, "a subcommand is required"), args.subcommand, fmt)
     return args
 
 

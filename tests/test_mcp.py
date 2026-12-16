@@ -209,6 +209,12 @@ def test_argv_bad_flag_is_a_usage_error_result():
     assert overridden == env
 
 
+def test_argv_ambiguous_prefix_keeps_managed_usage_error():
+    env = _call("qmu_argv", {"argv": ["launch", "--fo", "text", "--format=text"]}).structured_content
+    assert env["qmu_exit"] == 2 and env["error_type"] == "UsageError"
+    assert "ambiguous option" in env["error"]
+
+
 def test_missing_command_keeps_a_managed_usage_error():
     env = _call("qmu_argv", {"argv": ["--format", "text"]}).structured_content
     assert env["qmu_exit"] == 2 and env["error_type"] == "UsageError"
@@ -275,9 +281,22 @@ def test_guest_exit_code_is_never_overwritten(monkeypatch):
 
 
 def test_argv_group_without_subcommand_is_a_usage_error():
-    env = _call("qmu_argv", {"argv": ["snapshot"]}).structured_content
-    assert env["ok"] is False and env["qmu_exit"] == 2
-    assert env["error_type"] == "UsageError"
+    for group in ("config", "snapshot", "rootfs", "cache", "daemon", "mcp", "skill"):
+        env = _call("qmu_argv", {"argv": [group]}).structured_content
+        assert env["ok"] is False and env["qmu_exit"] == 2
+        assert env["error_type"] == "UsageError"
+        assert env["usage"].startswith(f"usage: qmu {group} ")
+        assert env["hint"] == f"qmu {group} --help"
+
+
+def test_argv_usage_errors_keep_managed_format_and_actual_group(tmp_path):
+    path = tmp_path / "result.json"
+    for opts in (["--fo", "ndjson"], ["--fo=text"], ["--ou", str(path)], [f"--ou={path}"]):
+        env = _call("qmu_argv", {"argv": [*opts, "config", "bogus"]}).structured_content
+        assert env["qmu_exit"] == 2 and env["error_type"] == "UsageError"
+        assert env["usage"].startswith("usage: qmu config ")
+        assert env["hint"] == "qmu config --help"
+    assert not path.exists()
 
 
 def test_unknown_tool_is_a_usage_error_result():
@@ -303,6 +322,31 @@ def _retain_logs(*vm_ids):
     paths.instances_dir().mkdir(exist_ok=True)
     for vm_id in vm_ids:
         paths.serial_log_path(vm_id).write_text(f"boot: {vm_id}\n")
+
+
+def test_integer_tool_arguments_accept_whole_numbers_without_rounding():
+    paths.instances_dir().mkdir(exist_ok=True)
+    paths.serial_log_path("colors").write_text("red\nblue\ngreen\n")
+
+    async def exercise(client):
+        spec = next(t for t in (await client.list_tools()).tools if t.name == "qmu_log")
+        for key, extra, expected in (
+            ("tail", {}, "green\n"),
+            ("context", {"grep": "blue"}, "red\nblue\ngreen\n"),
+        ):
+            assert spec.input_schema["properties"][key]["type"] == "integer"
+            for value, code in ((1, 0), (1.0, 0), (1.5, 2), (True, 2), ("1.0", 2)):
+                result = await client.call_tool("qmu_log", {"vm": "colors", key: value, **extra})
+                env = result.structured_content
+                assert env["qmu_exit"] == code
+                if code == 0:
+                    assert env["log"] == expected
+                else:
+                    assert env["error_type"] == "UsageError"
+        raw = await client.call_tool("qmu_argv", {"argv": ["log", "--vm", "colors", "--tail", "1.0"]})
+        assert raw.structured_content["qmu_exit"] == 2
+
+    run(exercise)
 
 
 def test_list_tool_filters_retained_vms_by_exact_id():

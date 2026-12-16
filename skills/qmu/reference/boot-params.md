@@ -34,12 +34,11 @@ Companion to `skill://qmu`.
 
 ## The unknown-parameter lint
 
-`launch` (once SSH is up) and `wait` report any boot
-parameter the kernel did not claim — `unknown_kernel_params` in JSON, a stderr
-warning in text. `status` does **not** (it never reads the guest's parameter
-line); re-check with a fresh `wait --timeout 1` if you need the list later.
-With `--no-wait-ssh` or `--harness` the `launch` key is still emitted but empty
-(`[]`), which is "not checked", not "none unknown".
+`launch` and `run` check boot parameters once SSH is ready. `wait` also
+checks the serial log. JSON reports the parameters the kernel did not claim
+in `unknown_kernel_params`. An empty list means none were found; `null`
+means the check did not run (for example, `launch --no-wait-ssh` or a boot
+timeout). `status` does not check; use `wait --vm X --timeout 1` to check later.
 
 This catches the silent class of bug where a cmdline parameter looks right and
 does nothing — `panic_on_oops=1` is a sysctl, not a boot parameter, so a
@@ -60,11 +59,9 @@ Three deliberate exclusions keep the warning worth reading:
   `nokaslr` there really does nothing and qmu reports it. arm64 never lists it
   (a do-nothing `early_param` claims it). An instance with no recorded arch
   suppresses only `quiet`/`debug`, so an unknown arch never hides a real dud.
-- **Profile-supplied** params are reported on a separate, quieter `[qmu] Note:`
-  line. They come from qmu's own profile rather than from anything you typed,
-  and are usually unfixable by design (`apparmor=0` is unclaimed precisely
-  because AppArmor is not compiled in). Only params *you* supplied get the loud
-  warning.
+- **Profile-supplied** params appear only in JSON under
+  `unknown_kernel_params_by_source.profile`. Only operator-supplied params
+  produce a warning on stderr.
 
 JSON keeps the same split: `unknown_kernel_params_by_source.operator` is the
 key to gate a script on — `unknown_kernel_params` stays as the flat list for
@@ -73,8 +70,8 @@ back-compat, but it includes the perpetual profile noise.
 **Dotted params are a blind spot.** The kernel routes `foo.bar=x` to the
 module-param path, so a dotted param never appears in that unknown-parameter
 line at all — `kasan.faul=panic` is silently ignored at boot and invisible
-afterwards. `launch` spell-checks dotted params against the names qmu knows and
-warns on a near-miss; unrelated dotted params are left alone.
+afterwards. `launch` and `run` spell-check dotted params against the names
+qmu knows and warn on a near-miss; unrelated dotted params are left alone.
 
 **`earlyprintk=serial` on ARM** is reported as unknown because arm64 does not
 implement it; drop it from ARM cmdlines (the x86 profiles carry it because x86

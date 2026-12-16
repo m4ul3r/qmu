@@ -813,6 +813,12 @@ def _emit_error(
     # hint/errors[]) merges it into the envelope; every other error is the
     # three-key shape above.
     payload.update(getattr(exc, "envelope_fields", dict)())
+    # Boot lints have already gone to stderr. Preserve them even when a
+    # later SSH failure (or another exception) has no warnings of its own.
+    if boot_warnings := getattr(args, "_boot_warnings", None):
+        payload["warnings"] = list(dict.fromkeys((*boot_warnings, *payload.get("warnings", ()))))
+    if boot_params := getattr(args, "_boot_params", None):
+        payload.update(boot_params)
     if "vm_id" not in payload and (vm_id := selected_vm_id()) is not None:
         payload["vm_id"] = vm_id
     if payload.get("hint") is None:
@@ -897,22 +903,6 @@ def _kill_vm(inst: VMInstance, force: bool = False, clean: bool = True) -> None:
 
     if clean:
         remove_instance(inst.vm_id)
-
-
-def _make_group_help_handler(group_parser: argparse.ArgumentParser):
-    """Return a handler that prints THIS group's own help and exits 2 (ERG-5).
-
-    Group commands (snapshot/config/rootfs/skill) require a sub-action. When
-    invoked bare (e.g. `qmu snapshot`) argparse leaves no leaf handler, so
-    without this the dispatcher would fall back to TOP-LEVEL help. This handler
-    prints the group's help instead and returns the usage exit code (2).
-    """
-
-    def _handler(args: argparse.Namespace) -> Result:
-        group_parser.print_help(sys.stderr)
-        return Result.silent_exit(2)
-
-    return _handler
 
 
 def _add_top_level_common_opts(parser: argparse.ArgumentParser) -> None:

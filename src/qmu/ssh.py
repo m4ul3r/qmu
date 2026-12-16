@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import selectors
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -768,13 +769,13 @@ class SSHClient:
         if not local.exists():
             raise SCPFileError(
                 f"Local file not found: {local_path}",
-                hint=f"Check the local path: ls -l {local_path}",
+                hint=f"Check the local path: ls -l -- {shlex.quote(local_path)}",
             )
         if local.is_dir():
             raise SCPFileError(
                 f"push transfers single files only; {local_path!r} is a "
                 "directory (archive it first, e.g. tar)",
-                hint=f"tar czf <archive>.tgz -C {local_path} . ; then push the archive",
+                hint=f"tar czf <archive>.tgz -C {shlex.quote(local_path)} . ; then push the archive",
             )
         self._transfer(
             [str(local), f"{self._target()}:{remote_path}"],

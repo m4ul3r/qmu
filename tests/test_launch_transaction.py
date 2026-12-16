@@ -462,7 +462,7 @@ def test_launch_bind_race_retry_rolls_back_before_next_spawn(tmp_path, monkeypat
             qmp_socket_path("vm-22023").write_text("sock")
         return proc
 
-    def fake_find_free_port(start, max_tries=100):
+    def fake_find_free_port(start, max_tries=100, exclude=()):
         return next(ports)
 
     qmp_clients: list[FakeQMP] = []
@@ -509,6 +509,32 @@ def test_launch_bind_race_retry_rolls_back_before_next_spawn(tmp_path, monkeypat
     assert not _lock_held(instances_dir() / "ports.lock")
 
 
+def test_bind_retry_exhausts_last_gdb_port_and_releases_lock(tmp_path, monkeypatch):
+    kernel = _kernel(tmp_path)
+    proc = FakeProcess(pid=203, returncode=1)
+    probes = []
+
+    def bind(sock, address):
+        probes.append(address[1])
+        if len(probes) > 1:
+            raise OSError("Address already in use")
+
+    def fake_popen(cmd, *, stdout, **kwargs):
+        stdout.write("Address already in use\n")
+        return proc
+
+    monkeypatch.setattr(vm_module.socket.socket, "bind", bind)
+    monkeypatch.setattr(vm_module.subprocess, "Popen", fake_popen)
+    with pytest.raises(vm_module.QMUError, match="No free port.*65535-65535"):
+        launch_vm(
+            config=QMUConfig(gdb_port_start=65535), kernel=str(kernel),
+            harness=True, gdb=True, name="last-gdb",
+        )
+    assert probes == [65535, 65535]
+    assert not qemu_log_path("last-gdb").exists()
+    assert not _lock_held(instances_dir() / "ports.lock")
+
+
 def test_launch_bind_retry_exhaustion_reaps_every_child_and_removes_every_attempt(
     tmp_path, monkeypatch
 ):
@@ -532,7 +558,7 @@ def test_launch_bind_retry_exhaustion_reaps_every_child_and_removes_every_attemp
 
     monkeypatch.setattr(vm_module.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(
-        vm_module, "find_free_port", lambda start, max_tries=100: next(ports)
+        vm_module, "find_free_port", lambda start, max_tries=100, exclude=(): next(ports)
     )
     monkeypatch.setattr(vm_module, "proc_pid_start", lambda pid: "1")
 

@@ -43,6 +43,7 @@ from ..instance import (
     VM_ORPHANED,
     VM_RUNNING,
     VM_STOPPED,
+    VMInstance,
     choose_instance,
     classify_vm,
     find_orphan_qemus,
@@ -71,6 +72,7 @@ from ..cache import (
 )
 from ..runtime import prune_runtime_artifacts
 from ..hostcc import candidate_compilers, cross_package, host_arch, normalize_arch
+from ..output import release_closed_streams
 from ..paths import (
     all_skill_source_dirs,
     global_config_path,
@@ -139,11 +141,30 @@ class _BootPrep:
     warnings: list[str] = field(default_factory=list)
     config_sources: list[str] = field(default_factory=list)
     replaced: dict[str, Any] | None = None
+    startup_notes: list[str] = field(default_factory=list)
+
+    def report_startup(self) -> None:
+        """On success the caller must own the VM before doing any reporting."""
+        for note in self.startup_notes:
+            _note(self, note, prefix="")
 
 
-def _note(prep: _BootPrep | None, message: str) -> None:
-    if prep is not None:
-        prep.warnings.append(message)
+def _boot_stderr(message: str) -> None:
+    """Losing a diagnostic reader must not abort a boot or guest command (#208)."""
+    try:
+        sys.stderr.write(message)
+    except BrokenPipeError:
+        if not release_closed_streams():
+            raise
+
+
+def _note(prep: _BootPrep, message: str, *, prefix: str | None = None) -> None:
+    """Mirror a boot diagnostic once. Multi-line summaries already printed."""
+    if message in prep.warnings:
+        return
+    prep.warnings.append(message)
+    if prefix is not None:
+        _boot_stderr(f"[qmu] {prefix}{message}\n")
 
 
 def _replace_existing_named_vm(name: str | None, no_replace: bool) -> Any:
@@ -177,7 +198,7 @@ def _replace_existing_named_vm(name: str | None, no_replace: bool) -> Any:
         return
     existing = load_instance(name)
     if existing is not None and instance_alive(existing):
-        sys.stderr.write(f"[qmu] Replacing existing VM '{name}' (pid={existing.pid})\n")
+        _boot_stderr(f"[qmu] Replacing existing VM '{name}' (pid={existing.pid})\n")
         _release_from_daemon(existing)
         _kill_vm(existing)
         return existing
@@ -185,7 +206,7 @@ def _replace_existing_named_vm(name: str | None, no_replace: bool) -> Any:
 
 
 def _warn_if_cmdline_drops_root(
-    args: argparse.Namespace, config: Any, prep: _BootPrep | None = None
+    args: argparse.Namespace, config: Any, prep: _BootPrep
 ) -> None:
     """Flag the classic `--cmdline` footgun before the guest drops to initramfs.
 
@@ -204,8 +225,7 @@ def _warn_if_cmdline_drops_root(
         "initramfs. Add 'root=/dev/sda' (check `qmu config show` for the profile "
         "cmdline), or use --append to extend the profile instead of replacing it."
     )
-    sys.stderr.write(f"[qmu] Warning: {message}\n")
-    _note(prep, message)
+    _note(prep, message, prefix="Warning: ")
 
 
 # Boot params whose loss silently invalidates work rather than just changing
@@ -225,7 +245,7 @@ _CONSEQUENTIAL_DROPS = {
 
 
 def _warn_profile_override_drops(
-    config: Any, append: str | None, prep: _BootPrep | None = None
+    config: Any, append: str | None, prep: _BootPrep
 ) -> None:
     """Name the params a CLI --profile is about to discard.
 
@@ -244,7 +264,7 @@ def _warn_profile_override_drops(
         if token.split("=", 1)[0] not in kept
     ]
 
-    sys.stderr.write(
+    _boot_stderr(
         f"[qmu] --profile {config.profile} overrides the [boot] cmdline in "
         f"qmu.toml for this launch.\n"
     )
@@ -255,20 +275,20 @@ def _warn_profile_override_drops(
     if not dropped:
         _note(prep, summary)
         return
-    sys.stderr.write(f"[qmu]   dropped: {' '.join(dropped)}\n")
+    _boot_stderr(f"[qmu]   dropped: {' '.join(dropped)}\n")
     summary += f"; dropped: {' '.join(dropped)}"
     for token in dropped:
         name = token.split("=", 1)[0]
         consequence = _CONSEQUENTIAL_DROPS.get(name)
         if consequence:
-            sys.stderr.write(f"[qmu]   note: '{token}' is gone — {consequence}\n")
+            _boot_stderr(f"[qmu]   note: '{token}' is gone — {consequence}\n")
             summary += f"; '{token}' is gone — {consequence}"
-    sys.stderr.write("[qmu]   re-add any you still need with --append.\n")
+    _boot_stderr("[qmu]   re-add any you still need with --append.\n")
     _note(prep, summary + "; re-add any you still need with --append")
 
 
 def _warn_suspect_dotted_params(
-    config: Any, append: str | None, prep: _BootPrep | None = None
+    config: Any, append: str | None, prep: _BootPrep
 ) -> None:
     """Flag a dotted param that near-misses a name qmu knows.
 
@@ -288,8 +308,7 @@ def _warn_suspect_dotted_params(
             "Dotted params are NOT reported by the kernel's unknown-parameter "
             "line, so this would be silently ignored."
         )
-        sys.stderr.write(f"[qmu] Warning: {message}\n")
-        _note(prep, message)
+        _note(prep, message, prefix="Warning: ")
 
 
 # The console device and the implicit rootfs disk differ per machine type, and
@@ -309,7 +328,7 @@ def _expected_console(arch: str | None) -> str | None:
 
 
 def _warn_arch_cmdline_mismatch(
-    args: argparse.Namespace, config: Any, prep: _BootPrep | None = None
+    args: argparse.Namespace, config: Any, prep: _BootPrep
 ) -> None:
     """Lint `console=`/`root=` against the guest arch before a silent boot."""
     arch = config.arch
@@ -360,8 +379,7 @@ def _warn_arch_cmdline_mismatch(
                         "mount root fs'."
                     )
     for message in messages:
-        sys.stderr.write(f"[qmu] Warning: {message}\n")
-        _note(prep, message)
+        _note(prep, message, prefix="Warning: ")
 
 
 def _profile_label(inst: Any) -> str:
@@ -377,24 +395,26 @@ def _profile_label(inst: Any) -> str:
     return name
 
 
-def _profile_params(inst: Any) -> set[str]:
+def _profile_params(inst: Any, config: QMUConfig | None = None) -> set[str]:
     """Return the params qmu's own profile contributed to this boot."""
     # A full cmdline override means the profile contributed nothing, so
     # crediting it would misattribute the caller's own params to qmu.
     if getattr(inst, "cmdline_override", False):
         return set()
-    try:
-        config = resolve_config()
-        profile_cmdline = config.profiles.get(inst.profile or "", "")
-    except QMUError:
-        return set()
-    return {token for token in profile_cmdline.split()}
+    # A fresh boot knows the exact profile, including an explicit --config.
+    # Only a later `wait` has to look it up again.
+    if config is None:
+        try:
+            config = resolve_config()
+        except QMUError:
+            return set()
+    return set(config.profiles.get(inst.profile or "", "").split())
 
 
-def _warn_unknown_kernel_params(
-    inst: Any, *, tail: SerialTail | None = None
+def _unknown_kernel_params(
+    inst: Any, config: QMUConfig | None = None, *, tail: SerialTail | None = None
 ) -> dict[str, list[str]]:
-    """Report boot params the kernel did not claim, ranked by who supplied them.
+    """Rank boot params the kernel did not claim by who supplied them.
 
     Params that came from qmu's own profile are never printed. They are not
     actionable by the reader — `apparmor=0` is unclaimed precisely because
@@ -411,24 +431,49 @@ def _warn_unknown_kernel_params(
     if not unknown:
         return {"all": [], "operator": [], "profile": []}
 
-    from_profile = _profile_params(inst)
+    from_profile = _profile_params(inst, config)
     operator = [p for p in unknown if p not in from_profile]
     inherited = [p for p in unknown if p in from_profile]
+    return {"all": unknown, "operator": operator, "profile": inherited}
 
+
+def _warn_unclaimed_params(operator: list[str]) -> None:
     if operator:
-        sys.stderr.write(
+        _boot_stderr(
             "[qmu] Warning: the kernel did not claim these boot parameters, so "
             f"they had no kernel-side effect: {' '.join(operator)}\n"
             "[qmu]   Check spelling, and whether each is a boot parameter at all "
             "(many are sysctl-only — e.g. the boot form of panic_on_oops is "
             "'oops=panic').\n"
         )
-    # The profile bucket is deliberately silent on stderr; see the docstring.
-    # Machine-readable output keeps the same split the text output makes. A
-    # script gating on "did I pass a bogus param" must not trip forever on a
-    # profile param it cannot fix — that is the alarm fatigue this split exists
-    # to end, and merging the halves here would just move it into the JSON.
-    return {"all": unknown, "operator": operator, "profile": inherited}
+
+
+def _warn_unknown_kernel_params(
+    inst: Any, *, tail: SerialTail | None = None
+) -> dict[str, list[str]]:
+    """A later `wait` reads the boot parameters from the retained log."""
+    params = _unknown_kernel_params(inst, tail=tail)
+    _warn_unclaimed_params(params["operator"])
+    return params
+
+
+def _boot_param_fields(
+    args: argparse.Namespace, inst: VMInstance, config: QMUConfig, *, ready: bool
+) -> dict[str, Any]:
+    """Read before `run` starts the command or reaps the log. Null means unchecked."""
+    if not ready:
+        return {"unknown_kernel_params": None, "unknown_kernel_params_by_source": None}
+    params = _unknown_kernel_params(inst, config)
+    # Keep the checked split for _emit_error even if reporting or the guest
+    # command fails. Re-reading later could include the guest command's output.
+    args._boot_params = {
+        "unknown_kernel_params": params["all"],
+        "unknown_kernel_params_by_source": {
+            "operator": params["operator"], "profile": params["profile"],
+        },
+    }
+    _warn_unclaimed_params(params["operator"])
+    return args._boot_params
 
 
 def _config_layers(config: Any) -> tuple[list[str], str | None]:
@@ -446,7 +491,7 @@ def _config_layers(config: Any) -> tuple[list[str], str | None]:
 
 
 def _prepare_boot(
-    args: argparse.Namespace, prep: _BootPrep | None = None
+    args: argparse.Namespace, prep: _BootPrep
 ) -> tuple[QMUConfig, str | None, Callable[[Path | None], None]]:
     """Resolve config and return (config, name, before_start) for launch_vm.
 
@@ -474,20 +519,14 @@ def _prepare_boot(
 
     config = _resolve_config_from_args(args)
 
-    # A broken global config already warned on stderr inside resolve_config;
-    # the JSON mirror comes from the skip record it left behind.
-    for skipped in getattr(config, "_skipped_sources", []):
-        _note(prep, f"ignoring global config {skipped['path']}: {skipped['problem']}")
-
     # Name the layers that applied. A qmu.toml found by walking up from a
     # subdirectory contributes `extra_args` (`-M virt -cpu cortex-a57`) to a
     # launch that never mentioned it; without this line the only clue was
     # /proc/<pid>/cmdline.
     applied, project = _config_layers(config)
-    if prep is not None:
-        prep.config_sources = applied
+    prep.config_sources = applied
     if project is not None:
-        sys.stderr.write(f"[qmu] config: {project}\n")
+        _boot_stderr(f"[qmu] config: {project}\n")
 
     # `-no-reboot` from a config file is invisible on the command line, and
     # it inverts what a `panic=N` reboot test observes (#151): name the key
@@ -498,8 +537,7 @@ def _prepare_boot(
             f"-no-reboot from [machine] no_reboot in {reboot_layer}: a panic "
             "exits QEMU instead of rebooting; pass --reboot to clear it"
         )
-        sys.stderr.write(f"[qmu] {message}\n")
-        _note(prep, message)
+        _note(prep, message, prefix="")
 
     # Harness mode bundles --no-wait-ssh + --no-net
     if getattr(args, "harness", False):
@@ -551,17 +589,15 @@ def _prepare_boot(
             rootfs_mod.preflight_inject(image, mappings, partition=args.partition, mkdir=args.mkdir)
 
         replaced = _replace_existing_named_vm(name, args.no_replace)
-        if replaced is not None and prep is not None:
+        if replaced is not None:
             prep.replaced = {"vm_id": replaced.vm_id, "pid": replaced.pid}
-            prep.warnings.append(
-                f"replaced existing VM '{replaced.vm_id}' (pid={replaced.pid})"
-            )
+            _note(prep, f"replaced existing VM '{replaced.vm_id}' (pid={replaced.pid})")
 
         # The write pass needs exclusive access; the old VM is gone now.
         if args.injects:
             rootfs_mod.inject(image, mappings, partition=args.partition, mkdir=args.mkdir)
             for local, guest in mappings:
-                sys.stderr.write(f"[qmu] Injected {local} -> {guest}\n")
+                _boot_stderr(f"[qmu] Injected {local} -> {guest}\n")
 
     return config, name, before_start
 
@@ -684,13 +720,18 @@ def _no_console_output_error(inst: Any, arch: str | None) -> str:
     )
 
 
-def _handle_launch(args: argparse.Namespace) -> Result:
+def _boot_vm(
+    args: argparse.Namespace, launcher: Callable[..., VMInstance], *, report_retention: bool
+) -> tuple[QMUConfig, VMInstance, _BootPrep]:
+    """One launch transaction for `launch` and `run`, including its diagnostics."""
     prep = _BootPrep()
+    # `_emit_error` needs the already-emitted lints if a later step raises
+    # instead of returning a Result (including after SSH readiness).
+    args._boot_warnings = prep.warnings
     config, name, before_start = _prepare_boot(args, prep)
 
-    launch_notes: list[str] = []
     try:
-        inst = launch_vm(
+        inst = launcher(
             config=config,
             kernel=config.kernel,
             profile=config.profile,
@@ -707,22 +748,23 @@ def _handle_launch(args: argparse.Namespace) -> Result:
             no_net=args.no_net,
             nic_model=args.nic_model,
             net_backend=args.net_backend,
-            harness=args.harness,
-            notes=launch_notes,
+            harness=bool(args.harness),
+            notes=prep.startup_notes,
+            report_retention=report_retention,
             before_start=before_start,
         )
-    except QMUError as exc:
-        # The lint already printed on stderr (`console=ttyS0` on aarch64) is
-        # usually the explanation of a failed boot; a JSON reader must get it
-        # in the failure envelope too, not only on success (#157).
-        for note in launch_notes:
-            sys.stderr.write(f"[qmu] {note}\n")
-        exc.warnings = [*prep.warnings, *launch_notes, *exc.warnings]
+    except BaseException as exc:
+        prep.report_startup()
+        if isinstance(exc, QMUError):
+            # Keep the same diagnostics on the exception for cli.invoke callers.
+            exc.warnings = list(dict.fromkeys((*prep.warnings, *exc.warnings)))
         raise
-    # The first-QMP-connect retry (#76): observable, not silently absorbed.
-    for note in launch_notes:
-        sys.stderr.write(f"[qmu] {note}\n")
-        prep.warnings.append(note)
+    return config, inst, prep
+
+
+def _handle_launch(args: argparse.Namespace) -> Result:
+    config, inst, prep = _boot_vm(args, launch_vm, report_retention=True)
+    prep.report_startup()
     # Hand the new VM to the daemon now that its first QMP connect succeeded
     # (inside `launch_vm`): from here on every RESET/STOP/SHUTDOWN is observed
     # rather than inferred, and sibling commands read cached state instead of
@@ -745,7 +787,7 @@ def _handle_launch(args: argparse.Namespace) -> Result:
         ssh_status = "none (--no-net, no --ssh-port)"
     elif not args.no_wait_ssh:
         ssh = _make_ssh(inst)
-        sys.stderr.write(f"[qmu] VM launched (pid={inst.pid}). Waiting for SSH on port {inst.ssh_port}...\n")
+        _boot_stderr(f"[qmu] VM launched (pid={inst.pid}). Waiting for SSH on port {inst.ssh_port}...\n")
         outcome = _wait_for_ssh_or_console(ssh, inst, float(args.ssh_timeout))
         if outcome == "ready":
             ssh_status = "ready"
@@ -817,23 +859,7 @@ def _handle_launch(args: argparse.Namespace) -> Result:
             f"Harness mode: attached rootfs {inst.rootfs} (from {source}; pass "
             "--drive to choose the disk)"
         )
-        sys.stderr.write(f"[qmu] {note}\n")
-        prep.warnings.append(note)
-
-    # Only meaningful once the guest has booted far enough to have printed the
-    # line; a --no-wait-ssh launch returns too early, so `wait` and `status`
-    # re-check it later. When the check did not run, the JSON says so with
-    # null — an empty list is indistinguishable from "checked, clean".
-    if ssh_status == "ready":
-        unknown_params = _warn_unknown_kernel_params(inst)
-        unknown_all: list[str] | None = unknown_params["all"]
-        unknown_by_source: dict[str, list[str]] | None = {
-            "operator": unknown_params["operator"],
-            "profile": unknown_params["profile"],
-        }
-    else:
-        unknown_all = None
-        unknown_by_source = None
+        _note(prep, note, prefix="")
 
     result = {
         "ok": exit_code == 0,
@@ -856,8 +882,7 @@ def _handle_launch(args: argparse.Namespace) -> Result:
         "qmp_socket": getattr(inst, "qmp_socket", None),
         "arch": config.arch,
         "kvm": getattr(inst, "kvm", None),
-        "unknown_kernel_params": unknown_all,
-        "unknown_kernel_params_by_source": unknown_by_source,
+        **_boot_param_fields(args, inst, config, ready=ssh_status == "ready"),
         "warnings": prep.warnings,
         "config_sources": prep.config_sources,
         "replaced": prep.replaced,

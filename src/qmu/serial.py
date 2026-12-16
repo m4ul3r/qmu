@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import bisect
+import codecs
 import os
 import re
 from collections.abc import Callable, Iterator
@@ -239,6 +240,9 @@ class SerialTail:
     def __init__(self, log_path: str | Path, offset: int = 0) -> None:
         self.path = Path(log_path)
         self.offset = max(0, offset)
+        # A poll can end inside a UTF-8 character. Count its bytes now, but
+        # don't decide it's malformed until the next read or final flush.
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._partial = ""
         self._pinned: tuple[BinaryIO, Callable[[], bool]] | None = None
 
@@ -292,6 +296,7 @@ class SerialTail:
     def _read(self, stream: BinaryIO, size: int) -> list[str]:
         if self.offset > size:
             self.offset = 0
+            self._decoder.reset()
             self._partial = ""
         stream.seek(self.offset)
         chunk = stream.read()
@@ -299,7 +304,7 @@ class SerialTail:
         self.offset += len(chunk)
         if not chunk:
             return []
-        text = self._partial + chunk.decode("utf-8", errors="replace")
+        text = self._partial + self._decoder.decode(chunk)
         lines = text.split("\n")
         self._partial = lines.pop()
         # A serial console emits CRLF, so every line carries a trailing \r.
@@ -337,19 +342,21 @@ class SerialTail:
         return crash, tail[-lines:]
 
     def peek_fragment(self) -> str | None:
-        """The withheld trailing fragment, left in place; None when empty.
+        """The withheld fragment, or None if empty or mid-character.
 
         For a matcher that wants to see a line the guest will never finish —
         a `login:` prompt waits for input, not for a newline. The fragment is
         not consumed: if more bytes do arrive, ``read_lines`` still returns
-        the completed line whole.
+        the completed line whole. A pending UTF-8 suffix proves the line
+        continues, so don't let a `$` anchor match just the decoded prefix.
         """
-        if not self._partial:
+        if not self._partial or self._decoder.getstate()[0]:
             return None
         return self._partial.rstrip("\r")
 
     def flush(self) -> list[str]:
         """Return any withheld trailing fragment, then clear it."""
+        self._partial += self._decoder.decode(b"", final=True)
         if not self._partial:
             return []
         remainder = self._partial.rstrip("\r")
