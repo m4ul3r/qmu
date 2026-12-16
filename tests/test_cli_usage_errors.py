@@ -74,6 +74,29 @@ def test_format_after_subcommand_and_in_equals_form_are_both_seen(capsys):
     assert json.loads(out)["error_type"] == "UsageError"
 
 
+@pytest.mark.parametrize("argv", [
+    ["log", "--f", "--format=json"],
+    ["--format=json", "launch", "--fo", "text"],
+    ["--format=text", "--fo=json", "launch", "--fo=text"],
+    ["--f=json", "rootfs", "rm", "--fo=text"],
+    ["log", "--f=text", "--fo", "ndjson"],
+    ["launch", "--fo", "--format", "json", "--", "--format=text"],
+])
+def test_ambiguous_prefix_neither_selects_nor_hides_the_renderer(argv, capsys):
+    code, out, err = _run(argv, capsys)
+    assert code == 2 and not err
+    payload = json.loads(out)
+    assert payload["error_type"] == "UsageError"
+    assert "ambiguous option" in payload["error"]
+    assert "--format" in payload["error"]
+
+
+def test_ambiguous_format_prefix_alone_keeps_text(capsys):
+    code, out, err = _run(["log", "--f=json"], capsys)
+    assert code == 2 and not out
+    assert "ambiguous option" in err
+
+
 def test_format_after_double_dash_is_a_guest_argument(capsys):
     """`run ... -- cmd --format json` hands --format to the guest; a usage
     error there must stay text."""
@@ -126,6 +149,44 @@ def test_missing_subcommand_under_json_is_an_envelope(capsys):
     assert payload["ok"] is False
     assert payload["error_type"] == "UsageError"
     assert payload["error"] == "a subcommand is required"
+
+
+@pytest.mark.parametrize("group", ["config", "snapshot", "rootfs", "cache", "daemon", "mcp", "skill"])
+def test_missing_group_action_uses_that_groups_help(group, capsys):
+    code, help_text, err = _run(["--format", "json", group, "--help"], capsys)
+    assert code == 0 and err == "" and help_text.startswith(f"usage: qmu {group} ")
+    assert cli.main([group]) == 2
+    assert capsys.readouterr() == ("", help_text)
+    for fmt in ("json", "ndjson"):
+        code, out, err = _run(["--format", fmt, group], capsys)
+        assert code == 2 and not err
+        payload = json.loads(out)
+        assert payload["ok"] is False and payload["error_type"] == "UsageError"
+        assert payload["hint"] == f"qmu {group} --help"
+        assert help_text.startswith(payload["usage"])
+        if fmt == "ndjson":
+            assert len(out.splitlines()) == 1
+
+
+@pytest.mark.parametrize(("argv", "hint"), [
+    (["--fo", "ndjson", "config", "bogus"], "qmu config --help"),
+    (["--fo=json", "config", "bogus"], "qmu config --help"),
+    (["--ou", "result.json", "--format=json", "config", "bogus"], "qmu config --help"),
+    (["--o=exec", "--f=json", "confgi"], "qmu --help"),
+    (["--format=json", "confgi"], "qmu --help"),
+    (["confgi", "--fo", "json"], "qmu --help"),
+    (["confgi", "--format", "--format=json"], "qmu --help"),
+    (["config", "bogus", "--format=json"], "qmu config --help"),
+    (["version", "--bogus", "--for=json"], "qmu version --help"),
+    (["--fo=json", "status", "--bogus", "--", "--fo=text"], "qmu status --help"),
+])
+def test_usage_error_keeps_renderer_and_only_suggests_real_commands(argv, hint, capsys):
+    code, out, err = _run(argv, capsys)
+    assert code == 2 and err == ""
+    payload = json.loads(out)
+    assert payload["error_type"] == "UsageError"
+    assert payload["hint"] == hint
+    assert _run(hint.split()[1:], capsys)[0] == 0
 
 
 def test_missing_subcommand_in_text_prints_help(capsys):

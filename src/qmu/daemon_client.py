@@ -45,7 +45,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import resolve_config
-from .instance import QMUError, is_pid_alive, proc_pid_start
+from .instance import QMUError, VMInstance, is_pid_alive, launch_identity, proc_pid_start
 from .paths import cache_home, runtime_root, _sun_path_budget
 from .qmp import QMPBusyError, QMPClient, QMPCommandError, QMPError, QMPTimeoutError
 
@@ -577,7 +577,7 @@ def mark_released(vm_id: str) -> None:
     _unwatchable.add(vm_id)
 
 
-def adopt_epoch(vm_id: str, offset: int) -> None:
+def adopt_epoch(inst: VMInstance, offset: int) -> None:
     """Hand a guest boundary this process just persisted to the daemon.
 
     For boundaries QEMU announces with no RESET (`loadvm`): the daemon's
@@ -585,7 +585,7 @@ def adopt_epoch(vm_id: str, offset: int) -> None:
     (#135). Never spawns a daemon and never fails the caller — a daemon that
     adopts the VM later copies the epoch from the record.
     """
-    if vm_id in _unwatchable:
+    if inst.vm_id in _unwatchable:
         return
     try:
         conn = connect(autostart=False)
@@ -595,7 +595,7 @@ def adopt_epoch(vm_id: str, offset: int) -> None:
         return
     with conn:
         try:
-            conn.request("epoch", vm_id=vm_id, offset=offset)
+            conn.request("epoch", vm_id=inst.vm_id, launch_id=launch_identity(inst), offset=offset)
         except (DaemonError, DaemonUnavailable):
             return
 

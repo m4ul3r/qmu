@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import bisect
+import codecs
 import os
 import re
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 from typing import BinaryIO
 
@@ -239,6 +240,9 @@ class SerialTail:
     def __init__(self, log_path: str | Path, offset: int = 0) -> None:
         self.path = Path(log_path)
         self.offset = max(0, offset)
+        # A poll can end inside a UTF-8 character. Count its bytes now, but
+        # don't decide it's malformed until the next read or final flush.
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._partial = ""
         self._pinned: tuple[BinaryIO, Callable[[], bool]] | None = None
 
@@ -292,6 +296,7 @@ class SerialTail:
     def _read(self, stream: BinaryIO, size: int) -> list[str]:
         if self.offset > size:
             self.offset = 0
+            self._decoder.reset()
             self._partial = ""
         stream.seek(self.offset)
         chunk = stream.read()
@@ -299,7 +304,7 @@ class SerialTail:
         self.offset += len(chunk)
         if not chunk:
             return []
-        text = self._partial + chunk.decode("utf-8", errors="replace")
+        text = self._partial + self._decoder.decode(chunk)
         lines = text.split("\n")
         self._partial = lines.pop()
         # A serial console emits CRLF, so every line carries a trailing \r.
@@ -323,11 +328,8 @@ class SerialTail:
         has unlinked the log. A timeout only needs the tail.
         """
         try:
-            if self._pinned is not None:
-                chunk = _read_scope(self._pinned[0], start_offset)
-            else:
-                with self.path.open("rb") as stream:
-                    chunk = _read_scope(stream, start_offset)
+            with _open_log(self) as stream:
+                chunk = _read_scope(stream, start_offset)
         except OSError:
             return None, []
         if stopped:
@@ -340,24 +342,38 @@ class SerialTail:
         return crash, tail[-lines:]
 
     def peek_fragment(self) -> str | None:
-        """The withheld trailing fragment, left in place; None when empty.
+        """The withheld fragment, or None if empty or mid-character.
 
         For a matcher that wants to see a line the guest will never finish —
         a `login:` prompt waits for input, not for a newline. The fragment is
         not consumed: if more bytes do arrive, ``read_lines`` still returns
-        the completed line whole.
+        the completed line whole. A pending UTF-8 suffix proves the line
+        continues, so don't let a `$` anchor match just the decoded prefix.
         """
-        if not self._partial:
+        if not self._partial or self._decoder.getstate()[0]:
             return None
         return self._partial.rstrip("\r")
 
     def flush(self) -> list[str]:
         """Return any withheld trailing fragment, then clear it."""
+        self._partial += self._decoder.decode(b"", final=True)
         if not self._partial:
             return []
         remainder = self._partial.rstrip("\r")
         self._partial = ""
         return [remainder]
+
+
+def _open_log(source: str | Path | SerialTail) -> AbstractContextManager[BinaryIO]:
+    """A bare wait must derive offsets and diagnostics from its pinned log,
+    even when a daemon handoff occurs after the name was reused (#270).
+    Each reader seeks to its own byte boundary before reading.
+    """
+    if isinstance(source, SerialTail):
+        if source._pinned is not None:
+            return nullcontext(source._pinned[0])
+        source = source.path
+    return Path(source).open("rb")
 
 
 class PatternScan:
@@ -728,7 +744,7 @@ def _pre_parse_params(arch: str | None) -> frozenset[str]:
 
 
 def extract_unknown_params(
-    log_path: str | Path, *, start_offset: int = 0, arch: str | None = None
+    log_path: str | Path | SerialTail, *, start_offset: int = 0, arch: str | None = None
 ) -> list[str]:
     """Return boot params the kernel did not claim in its parameter table.
 
@@ -745,11 +761,8 @@ def extract_unknown_params(
     instead by the launch-time spell check in `vm.suspect_dotted_params`.
     """
     try:
-        with Path(log_path).open("rb") as stream:
-            size = os.fstat(stream.fileno()).st_size
-            offset = start_offset if 0 <= start_offset <= size else 0
-            stream.seek(offset)
-            text = stream.read().decode("utf-8", errors="replace")
+        with _open_log(log_path) as stream:
+            text = _read_scope(stream, start_offset).decode("utf-8", errors="replace")
     except OSError:
         return []
 
@@ -780,7 +793,7 @@ def extract_unknown_params(
 _BOOT_BANNER = re.compile(rb"(?m)^\[\s*\d+\.\d+\] Linux version \S+ \(")
 
 
-def last_boot_offset(log_path: str | Path, *, start_offset: int = 0) -> int:
+def last_boot_offset(log_path: str | Path | SerialTail, *, start_offset: int = 0) -> int:
     """Byte offset of the newest kernel boot banner, else `start_offset`.
 
     The guest-epoch offset only advances when qmu observes a QMP RESET, which
@@ -791,7 +804,7 @@ def last_boot_offset(log_path: str | Path, *, start_offset: int = 0) -> int:
     anything before it belongs to a guest that no longer exists.
     """
     try:
-        with Path(log_path).open("rb") as stream:
+        with _open_log(log_path) as stream:
             size = os.fstat(stream.fileno()).st_size
             offset = start_offset if 0 <= start_offset <= size else 0
             stream.seek(offset)
@@ -906,7 +919,7 @@ def init_lines_hidden(cmdline: str) -> str | None:
 
 
 
-def current_boot_offset(log_path: str | Path, epoch_offset: int | None) -> int:
+def current_boot_offset(log_path: str | Path | SerialTail, epoch_offset: int | None) -> int:
     """Byte offset where the *current* guest's output begins.
 
     The later of the recorded guest epoch (advanced only on an observed QMP
@@ -946,7 +959,7 @@ def has_terminal_panic(log_path: str | Path, *, start_offset: int = 0) -> bool:
 
 
 def scan_console_growth(
-    log_path: str | Path, *, scanned: int, boot_offset: int
+    log_path: str | Path | SerialTail, *, scanned: int, boot_offset: int
 ) -> tuple[int, int, bool]:
     """Examine only the bytes appended since `scanned`; return
     `(scanned, boot_offset, terminal_panic)`.
@@ -966,7 +979,7 @@ def scan_console_growth(
     banner and panic included — behind an offset past its end.
     """
     try:
-        with Path(log_path).open("rb") as stream:
+        with _open_log(log_path) as stream:
             size = os.fstat(stream.fileno()).st_size
             shrank = scanned > size
             if shrank:

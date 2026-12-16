@@ -36,7 +36,6 @@ from .._cliutil import (
     Result,
     _add_common_opts,
     _add_format_opts,
-    _make_group_help_handler,
 )
 
 
@@ -65,7 +64,7 @@ def _add_cache(sub: argparse._SubParsersAction) -> None:
             "`qmu prune --build-residue`."
         ),
     )
-    p.set_defaults(handler=_make_group_help_handler(p))
+    p.set_defaults(group_parser=p)
     sp = p.add_subparsers(dest="cache_cmd")
 
     s = sp.add_parser("du", help="Show cache size per subtree, and reclaimable totals")
@@ -310,7 +309,7 @@ def _handle_cache_ls(args: argparse.Namespace) -> Result:
 
 def _add_config(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser("config", help="Manage qmu configuration")
-    p.set_defaults(handler=_make_group_help_handler(p))
+    p.set_defaults(group_parser=p)
     sp = p.add_subparsers(dest="config_cmd")
 
     s = sp.add_parser("show", help="Show resolved configuration")
@@ -498,7 +497,7 @@ def _handle_config_path(args: argparse.Namespace) -> Result:
 
 def _add_rootfs(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser("rootfs", help="Manipulate rootfs images via libguestfs")
-    p.set_defaults(handler=_make_group_help_handler(p))
+    p.set_defaults(group_parser=p)
     sp = p.add_subparsers(dest="rootfs_cmd")
 
     s = sp.add_parser(
@@ -710,7 +709,7 @@ def _handle_rootfs_shell(args: argparse.Namespace) -> Result:
 
 def _add_skill(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser("skill", help="Manage Claude Code / Codex / OMP skills")
-    p.set_defaults(handler=_make_group_help_handler(p))
+    p.set_defaults(group_parser=p)
     sp = p.add_subparsers(dest="skill_cmd")
     s = sp.add_parser("install", help="Install skills into ~/.claude (and ~/.codex / ~/.agents when present)")
     _add_format_opts(s)

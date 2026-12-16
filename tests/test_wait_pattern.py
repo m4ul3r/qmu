@@ -109,9 +109,32 @@ def test_serial_tail_flush_releases_unterminated_line(tmp_path):
     assert tail.flush() == []
 
 
+@pytest.mark.parametrize("first,last,expected", [
+    (b"cost \xe2\x82", b"\xac\r", "cost €"),
+    (b"bad \xe2", b"!\xff", "bad \ufffd!\ufffd"),
+    (b"\xf0\x90\x8d", b"", "\ufffd"),
+])
+def test_serial_tail_finalizes_split_and_malformed_utf8(tmp_path, first, last, expected):
+    log = tmp_path / "s.log"
+    log.write_bytes(first)
+    tail = SerialTail(log)
+    assert tail.read_lines() == []
+    assert tail.offset == len(first)
+    # An idle poll isn't EOF: neither a replacement nor a truncated prefix.
+    assert tail.read_lines() == []
+    assert tail.peek_fragment() is None
+
+    with log.open("ab") as stream:
+        stream.write(last)
+    assert tail.read_lines() == []
+    assert tail.offset == len(first) + len(last)
+    assert tail.flush() == [expected]
+    assert tail.flush() == []
+
+
 def test_serial_tail_restarts_when_log_is_truncated(tmp_path):
     log = tmp_path / "s.log"
-    log.write_text("first boot\n")
+    log.write_bytes(b"first boot\nunfinished \xc3")
     tail = SerialTail(log)
     assert tail.read_lines() == ["first boot"]
 

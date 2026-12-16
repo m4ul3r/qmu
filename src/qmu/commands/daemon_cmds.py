@@ -20,7 +20,7 @@ from ..config import resolve_config
 from ..daemon import serve
 from ..instance import QMUError
 from ..paths import cache_home
-from .._cliutil import Result, _add_format_opts, _make_group_help_handler
+from .._cliutil import Result, _add_format_opts
 
 
 def _add_daemon(sub: argparse._SubParsersAction) -> None:
@@ -36,7 +36,7 @@ def _add_daemon(sub: argparse._SubParsersAction) -> None:
             "[daemon] idle_exit seconds with no running VM and no client."
         ),
     )
-    p.set_defaults(handler=_make_group_help_handler(p))
+    p.set_defaults(group_parser=p)
     ops = p.add_subparsers(dest="daemon_op")
 
     run = ops.add_parser("run", help="Run the daemon in the foreground (what `start` spawns)")

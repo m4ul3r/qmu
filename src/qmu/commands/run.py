@@ -60,7 +60,7 @@ from .guest import (
     _run_guest_command,
     _stream_sink,
 )
-from .lifecycle import AUTH_REFUSED_SETTLE_SECONDS, _prepare_boot
+from .lifecycle import AUTH_REFUSED_SETTLE_SECONDS, _boot_param_fields, _boot_vm
 
 
 class _NoHarnessAction(argparse.Action):
@@ -325,32 +325,7 @@ def _offline_recovery(
 
 
 def _handle_run(args: argparse.Namespace) -> Result:
-    # Same preparation `launch` runs: config layering, the [boot] kernel
-    # fallback, the profile-vs-cmdline warnings, namesake replacement and
-    # --inject. `run` registers the same flags, so it must apply them the same
-    # way or a flag would parse here and be silently ignored.
-    config, name, before_start = _prepare_boot(args)
-
-    inst = launch_vm(
-        config=config,
-        kernel=config.kernel,
-        profile=config.profile,
-        cmdline=config.cmdline,
-        append=args.append,
-        gdb=args.gdb,
-        name=name,
-        ssh_port=args.ssh_port,
-        gdb_port=args.gdb_port,
-        extra_args=args.extra or None,
-        ssh_timeout=args.ssh_timeout,
-        initrd=config.initrd,
-        drives=args.drives,
-        no_net=args.no_net,
-        nic_model=args.nic_model,
-        net_backend=args.net_backend,
-        harness=False,
-        before_start=before_start,
-    )
+    config, inst, prep = _boot_vm(args, launch_vm, report_retention=False)
 
     # Everything after a successful launch runs under this guard: an exception
     # between here and the reap would otherwise leave an untracked QEMU process
@@ -358,8 +333,10 @@ def _handle_run(args: argparse.Namespace) -> Result:
     # for. State is preserved rather than cleaned, because an unexpected error is
     # exactly when the serial log is worth keeping.
     try:
+        prep.report_startup()
         ssh = _make_ssh(inst)
         outcome = _wait_for_guest(ssh, inst, float(args.ssh_timeout))
+        boot_params = _boot_param_fields(args, inst, config, ready=outcome == "ready")
         command = _join_exec_command(args.command)
         sink = _stream_sink(args, stem="run")
         if outcome != "ready":
@@ -408,6 +385,7 @@ def _handle_run(args: argparse.Namespace) -> Result:
 
     data = {
         **data,
+        **boot_params,
         "vm_id": inst.vm_id,
         "pid": inst.pid,
         "arch": config.arch,
@@ -419,6 +397,8 @@ def _handle_run(args: argparse.Namespace) -> Result:
         "vm_kept": bool(args.keep),
         "state_preserved": bool(args.keep or preserve),
     }
+    if prep.warnings:
+        data["warnings"] = prep.warnings
     if not running and not data["ok"]:
         data["hint"], text = _offline_recovery(inst, data, text)
 

@@ -30,7 +30,8 @@ line/scope rules that decide whether `--pattern` can ever match.
   'NOEOL-MARKER$'` → exit 0 with `matched_line: "localhost login:
   NOEOL-MARKER"`. Prefer `echo` with a newline so the match does not depend
   on console idleness. On a stopped VM (explicit `--vm`), the final
-  unterminated line is flushed and can match.
+  unterminated line is flushed and can match. UTF-8 markers match even when
+  the console delivers a character across multiple reads.
 - **Scan scope.** The scan starts at the later of the recorded guest epoch and
   the latest timestamped kernel boot banner (`serial.current_boot_offset`),
   so earlier-boot evidence is excluded even when the reboot was not observed
@@ -194,9 +195,12 @@ commands, use `kill --no-clean`.
   keeps it in JSON only. Operator-param warnings still appear on `launch`.
 
 **`wait` auto-cleans harness VMs only when the wait itself saw the recorded
-QEMU process identity exit** (`process_exited`; removes `.json` +
-`.serial.log`) unless you pass `--no-clean`. A live-PID timeout, a terminal
-panic, and a VM that had already stopped before the wait began
+QEMU process identity exit** (`process_exited`) and that launch still owns
+the name. If another command removed the record or reused the name, even
+for a VM that has since stopped, `cleaned: false` means this wait removed
+nothing. Use `wait --no-clean` to keep the original record and logs after
+exit. A live-PID timeout, a terminal panic, and a VM that had already
+stopped before the wait began
 (`already_stopped` — kept by `kill --no-clean`, an earlier `wait
 --no-clean`, or a crash `kill` kept) never auto-clean. After a witnessed exit
 read the terminal crash and `console_tail` from `wait`'s own output rather

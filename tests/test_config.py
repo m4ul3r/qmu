@@ -320,6 +320,16 @@ def test_wrong_value_type_reports_exact_key(
     assert f"expected {expected_type}" in str(excinfo.value)
 
 
+@pytest.mark.parametrize("port", [1, 65535])
+def test_port_start_accepts_both_endpoints(isolate_config, port):
+    path = _write_toml(
+        isolate_config / "ports.toml",
+        f"[ssh]\nport_start = {port}\n[gdb]\nport_start = {port}\n",
+    )
+    cfg = resolve_config(config_path_override=path)
+    assert cfg.ssh_port_start == cfg.gdb_port_start == port
+
+
 def test_invalid_net_backend_is_source_aware(isolate_config):
     path = _write_toml(
         isolate_config / "backend.toml",

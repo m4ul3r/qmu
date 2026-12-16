@@ -78,13 +78,15 @@ def test_push_missing_local_source_does_not_spawn_scp(monkeypatch, tmp_path, cli
         raise AssertionError("scp must not run for a missing local source")
 
     monkeypatch.setattr("qmu.ssh.subprocess.Popen", forbidden)
-    missing = tmp_path / "missing.bin"
+    monkeypatch.chdir(tmp_path)
+    missing = "-Jo's missing file"
 
     with pytest.raises(SCPFileError, match=f"Local file not found: {missing}") as raised:
-        client.push(str(missing), "/root/")
+        client.push(missing, "/root/")
 
     assert raised.value.returncode is None
     assert raised.value.stderr == ""
+    assert shlex.split(raised.value.hint.split(": ", 1)[1]) == ["ls", "-l", "--", missing]
 
 
 def test_push_directory_is_refused_before_scp(monkeypatch, tmp_path, client):
@@ -92,13 +94,15 @@ def test_push_directory_is_refused_before_scp(monkeypatch, tmp_path, client):
         raise AssertionError("scp must not run for a directory")
 
     monkeypatch.setattr("qmu.ssh.subprocess.Popen", forbidden)
-    directory = tmp_path / "adir"
+    directory = tmp_path / "Jo's directory"
     directory.mkdir()
 
     with pytest.raises(SCPFileError, match="single files only") as raised:
         client.push(str(directory), "/root/")
 
     assert str(directory) in str(raised.value)
+    archive = shlex.split(raised.value.hint.split(";", 1)[0])
+    assert archive[archive.index("-C") + 1] == str(directory)
 
 
 @pytest.mark.parametrize("operation", ["push", "pull"])

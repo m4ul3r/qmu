@@ -41,7 +41,7 @@ Branch on the exit code and `ok`, never on the presence of `error`.
 | `1` | operation failed: guest command non-zero, no/bad `--vm` (or `--vm` omitted under `QMU_REQUIRE_VM=1`), `doctor` unhealthy, `SnapshotError`, `SCPFileError`, `ConfigError`, paused/panicked guest refusal, `cont` whose vCPU halted again at once (`resumed: false`), `wait --pattern` outlived the VM or hit a debugger stop, `crash` found nothing | `error_type` (exception paths) or domain keys (`exit_code`, `guest_state`, `crash_detected`, `reason`) | run the `hint` (every `ok: false` envelope has one, result-specific: guest exit N → its `stderr`, `qmu exec --vm X 'dmesg \| tail -n 30'`; `crash` none → `qmu log --vm X --tail 200` / `--full-history`; `doctor` → fix the `[!]` rows, each `checks[]` row carries its own `hint`); for a refusal, `qmu crash --vm X` / the resume the `hint` names |
 | `2` | usage error (argparse) ONLY; `error_type: "UsageError"` under JSON | `usage`, `hint` | fix the flags — e.g. quote the guest command |
 | `3` | guest kernel crash, always corroborated by a fresh serial crash report | `crash`, `crash_detected: true`. The guest axis (`guest` on `wait`/`status`) can be either: `"panicked"` for a terminal `Kernel panic - not syncing`, `"crashed"` when the report was **survived** (KASAN `fault=report`, an Oops) but the SSH transport dropped | `qmu crash --vm X`, then `qmu status --vm X`: `qmu kill --vm X` only on `guest: "panicked"`; on `"crashed"` do **not** reap |
-| `4` | transport/infra: `SSHError`/`QMPError`, `no-console-output`, sshd refused the `[ssh] user`/key (`SSHAuthError`, `ssh_status: "auth-failed"`), dropped SSH with NO fresh crash (including a session cut by a `snapshot load`/`save`/reset from another pane or by a guest reboot the daemon saw: `severed_by`), `wait --pattern` `inconclusive`, internal error | `error_type` + `hint` (exception paths); a guest-command envelope has **no** `error_type` — read `ssh_error: true`, `crash_detected: false`, `severed_by`, `hint`; `inconclusive`, `ssh_status`, `ssh_user` | `qmu status --vm X`, `qmu log --vm X --tail 200` |
+| `4` | transport/infra: `SSHError`/`QMPError`, `no-console-output`, sshd refused the `[ssh] user`/key (`SSHAuthError`, `ssh_status: "auth-failed"`), dropped SSH with NO fresh crash (including a session cut by a `snapshot load`/`save`/reset from another pane or by a guest reboot the daemon saw: `severed_by`), `wait --pattern` `inconclusive`, `OutputDeliveryError`, internal error | `error_type` + `hint` (exception paths); a guest-command transport loss has **no** `error_type` — read `ssh_error: true`, `crash_detected: false`, `severed_by`, `hint`; `inconclusive`, `ssh_status`, `ssh_user` | `qmu status --vm X`, `qmu log --vm X --tail 200`; if output delivery failed, check `dispatched`, `operation_exit` and actual effects before retrying |
 | `124` | timeout: `wait` elapsed, `launch`/`run` `--ssh-timeout` expired before SSH answered (`launch` keeps the VM, `ssh_status: "timeout"`), `exec`/`run`/`compile --run` outran `--timeout` (whether or not the guest still answers — `ssh_error: true` when it does not; a report printed meanwhile is `crash_detected`/`crash`), `snapshot save` outran its budget (result **unknown**, not failed) | `timed_out: true`, `error_type: "TimeoutError"` + `hint` on an SSH timeout, `reason: "timeout"`, partial `stdout`/`stderr`; `may_have_landed: true` + `hint` on a save; `hint` on every one | raise `--timeout`/`--ssh-timeout` (the `hint` names which); `qmu log --vm X --tail 50` after a launch or `wait` timeout; check `crash` on a bare `wait` or a guest command; after a save, `qmu snapshot list --vm X --timeout 300` |
 
 Detail (envelope shapes, `hint`/`warnings[]`, result-style failures, spilling, `--out`): `reference/output-contract.md`.
@@ -269,9 +269,9 @@ whether or not `--no-reboot` is set; `--no-reboot` only decides what happens
 next (QEMU exits under `panic=N` instead of rebooting into a fresh boot that
 buries the report), so a second `wait` then reports `already_stopped` + the
 `crash`. Exit 3 leaves QEMU running: `qmu kill --vm X` keeps the report,
-`qmu prune --vm X` drops it. An exit the wait saw (`process_exited`) auto-cleans
-a harness VM unless `--no-clean` (read `crash`/`console_tail` from `wait`'s own
-output); `already_stopped` never cleans. Semantics: `reference/wait.md`.
+`qmu prune --vm X` drops it. A witnessed exit (`process_exited`) auto-cleans
+only the same harness launch. `--no-clean`, `already_stopped`, or a missing
+or reused record means `cleaned: false`. See `reference/wait.md`.
 
 ## Snapshot-rewind loop
 
@@ -291,8 +291,8 @@ Record `exec`'s output, not `qmu log`: an SSH-driven PoC writes nothing to
 the serial console (post-load the log only gains a benign `clocksource`
 line). Checkpoints die with QEMU — and so does **all guest disk state**: the
 default `snapshot=on` overlay is discarded on `kill`, so a relaunch starts
-from the pristine image. A name is one token; a failed `load`/`delete` is
-exit 1 `SnapshotError` with a `hint` (`qmu snapshot list --vm X`); a missing
+from the pristine image. Use a non-numeric tag like `step-1`, without whitespace
+or literal double quotes. A failed `load`/`delete` is exit 1 `SnapshotError` with a `hint`; a missing
 tag is refused before `loadvm` and never stops the guest (`restore_state:
 "none"`), while a `load` that failed mid-restore leaves it paused
 (`guest_paused: true`, `restore_state: "partial"`) because the disks are

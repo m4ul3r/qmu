@@ -17,7 +17,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
@@ -289,6 +289,27 @@ def test_only_a_guest_requested_reset_stamps_the_sessions_it_cut(daemon_env, vm)
     assert load_instance("fake-vm").ssh_severed_at >= before
 
 
+def test_delayed_guest_reset_cannot_stamp_a_replacement(daemon_env, vm, monkeypatch):
+    from qmu.daemon import VMWatch
+    from qmu.ssh import SSHClient
+
+    first = replace(vm["inst"], harness=False, ssh_port=10099, ssh_key="key")
+    old_watch = VMWatch(vm_id=first.vm_id, inst=first)
+    second = replace(first, started_at="later")
+    save_instance(second)
+    monkeypatch.setattr(SSHClient, "close_control_master", lambda self: pytest.fail("cut successor SSH"))
+    daemon_env._persist_reset(old_watch, 42, guest_reset=True)
+    assert load_instance(first.vm_id) == second
+    assert old_watch.inst == first
+
+    # A notification sent after a successful record write can itself arrive late.
+    daemon_client.watch(first.vm_id)
+    daemon_client.adopt_epoch(first, 10)
+    assert daemon_env.vm_state(first.vm_id)["epoch_offset"] == 0
+    daemon_client.adopt_epoch(second, 10)
+    assert daemon_env.vm_state(first.vm_id)["epoch_offset"] == 10
+
+
 def test_stop_and_resume_events_update_running(daemon_env, vm):
     daemon_client.watch("fake-vm")
     vm["server"].replies["query-status"] = {"status": "debug", "running": False}
@@ -307,7 +328,7 @@ def test_qmp_eof_marks_exited_once_the_process_is_gone(daemon_env, vm, monkeypat
     alive = {"v": True}
     monkeypatch.setattr(daemon_mod, "instance_alive", lambda inst: alive["v"])
     reaped: list[str] = []
-    monkeypatch.setattr(daemon_mod.debug_mod, "reap_bridge_on_exit", lambda vm_id: reaped.append(vm_id))
+    monkeypatch.setattr(daemon_mod.debug_mod, "reap_bridge_on_exit", lambda inst: reaped.append(inst.vm_id))
     alive["v"] = False
     vm["server"].drop_client()
     _wait_until(lambda: daemon_env.vm_state("fake-vm").get("exited") is True, what="exit")
@@ -810,7 +831,7 @@ def test_wait_reset_warning_rides_the_result_once(daemon_env, vm, monkeypatch, c
 
 
 def test_pattern_wait_returns_on_append_without_client_polling(daemon_env, vm):
-    daemon_client.watch("fake-vm")
+    state = daemon_client.watch("fake-vm")
     conn = daemon_client.connect()
     assert conn is not None
     got: dict = {}
@@ -819,7 +840,7 @@ def test_pattern_wait_returns_on_append_without_client_polling(daemon_env, vm):
         with conn:
             got.update(conn.request(
                 "wait", budget=15.0, vm_id="fake-vm", pattern="MARKER", timeout=10.0,
-                start_offset=0,
+                launch_id=state["launch_id"], start_offset=0,
             ))
 
     t = threading.Thread(target=waiter)
@@ -842,13 +863,14 @@ def test_wait_deadline_is_enforced_by_the_daemon(daemon_env, vm):
     """The `timeout` request field is the wait's deadline — distinct from the
     client's socket budget. A deadline that never reached the daemon made a
     `wait --timeout 12` hang until the socket budget tripped (exit 4)."""
-    daemon_client.watch("fake-vm")
+    state = daemon_client.watch("fake-vm")
     conn = daemon_client.connect()
     assert conn is not None
     started = time.monotonic()
     with conn:
         reply = conn.request(
             "wait", budget=10.0, vm_id="fake-vm", pattern="NEVER", timeout=0.4, start_offset=0,
+            launch_id=state["launch_id"],
         )
     assert reply["reason"] == "timeout"
     assert 0.3 < time.monotonic() - started < 3.0
@@ -872,6 +894,40 @@ def test_cli_pattern_wait_goes_through_the_daemon(daemon_env, vm, monkeypatch, c
     assert payload["matched_line"] == "RESULT OK"
     assert payload["scan_scope"] == "epoch"
     assert via_daemon == ["yes"]
+
+
+@pytest.mark.parametrize("mode", ["daemon", "standalone"])
+@pytest.mark.parametrize("ending", [b"\r\n", b""], ids=["line", "idle-prompt"])
+def test_split_utf8_marker_matches_live_and_on_replay(mode, ending, daemon_env, vm, monkeypatch):
+    """#271: finish the character only after the waiter has idled mid-byte sequence."""
+    from qmu import daemon as daemon_mod
+
+    if mode == "daemon":
+        daemon_client.watch("fake-vm")
+        backend = daemon_mod
+    else:
+        monkeypatch.setenv("QMU_DAEMON", "off")
+        backend = lifecycle
+    log = vm["log"]
+    with log.open("ab") as stream:
+        stream.write(b"QDF_caf\xc3")
+        split = stream.tell()
+    scan = backend.scan_for_pattern
+
+    def finish_on_idle(tail, *args, **kwargs):
+        result = scan(tail, *args, **kwargs)
+        if not result.grew and tail.offset == split:
+            with log.open("ab") as stream:
+                stream.write(b"\xa9-done" + ending)
+        return result
+
+    monkeypatch.setattr(backend, "scan_for_pattern", finish_on_idle)
+    argv = ["wait", "--vm", "fake-vm", "--pattern", "QDF_café-done$", "--timeout", "3"]
+    live = cli.invoke(argv)
+    replay = cli.invoke(argv)
+    assert live.exit_code == replay.exit_code == 0
+    assert live.data["scan_offset"] == replay.data["scan_offset"]
+    assert live.data["matched_line"] == replay.data["matched_line"] == "QDF_café-done"
 
 
 @pytest.mark.parametrize("marker", ["DONE", "DONE\n"])
@@ -1085,6 +1141,84 @@ def test_bare_wait_ends_on_observed_exit(daemon_env, vm, monkeypatch, capsys):
     assert payload["reason"] == "process_exited"
     assert payload["last_event"] == "SHUTDOWN"
     assert payload["qmp"] == "daemon"
+
+
+@pytest.mark.parametrize("pattern", [False, True])
+def test_name_reused_between_log_pin_and_subscription(daemon_env, vm, monkeypatch, pattern):
+    """The socket request, not just the preceding state lookup, must identify A."""
+    first = vm["inst"]
+    name = first.vm_id
+    second = replace(first, started_at="later")
+    daemon_client.watch(name)
+    subscribe = lifecycle._daemon_wait_request
+
+    def reuse(*args, **kwargs):
+        assert daemon_env.unwatch(name)
+        vm["log"].unlink()
+        vm["log"].write_text(BANNER + "successor\nKernel panic - not syncing: test\n")
+        save_instance(second)
+        assert daemon_env.watch(name)["panicked"]
+        monkeypatch.setattr(lifecycle, "instance_alive", lambda inst: inst.started_at == "later")
+        return subscribe(*args, **kwargs)
+
+    monkeypatch.setattr(lifecycle, "_daemon_wait_request", reuse)
+    extra = ["--pattern", "successor"] if pattern else []
+    result = cli.invoke(["wait", "--vm", name, "--timeout", "1", *extra])
+    assert result.exit_code == (1 if pattern else 0)
+    assert result.data["reason"] == "process_exited" and not result.data["crash"]
+    if pattern:
+        assert not result.data["matched"]
+    else:
+        assert not result.data["cleaned"]
+        assert result.data["console_tail"] == [BANNER.rstrip(), "booting"]
+    assert load_instance(name) == second
+    assert lifecycle._daemon_state(second)["panicked"]
+
+
+@pytest.mark.parametrize("successor", [None, "stopped", "running"])
+def test_daemon_harness_wait_only_cleans_its_own_launch(
+    successor, daemon_env, vm, monkeypatch
+):
+    """Hold the daemon's exit reply until the old name has been reused (#270)."""
+    daemon_client.watch("fake-vm")
+    alive = _liveness(monkeypatch, vm)
+    subscribed = threading.Event()
+    release = threading.Event()
+    wait_bare = daemon_env._wait_bare
+
+    def hold_reply(*args, **kwargs):
+        subscribed.set()
+        reply = wait_bare(*args, **kwargs)
+        assert release.wait(5)
+        return reply
+
+    monkeypatch.setattr(daemon_env, "_wait_bare", hold_reply)
+    waiter = _Waiter(["wait", "--vm", "fake-vm", "--timeout", "5"])
+    try:
+        assert subscribed.wait(3)
+        alive["v"] = False
+        vm["server"].drop_client()
+        _wait_until(lambda: daemon_env.vm_state("fake-vm")["exited"], what="old VM exit")
+        if successor:
+            vm["log"].unlink()
+            vm["log"].write_text("second VM\n")
+            second = replace(
+                vm["inst"], pid=0 if successor == "stopped" else os.getpid(), started_at="later",
+            )
+            save_instance(second)
+    finally:
+        release.set()
+    result = waiter.finish()
+    assert result.exit_code == 0 and result.data["reason"] == "process_exited"
+    assert result.data["qmp"] == "daemon"
+    assert result.data["console_tail"] == [BANNER.rstrip(), "booting"]
+    assert result.data["cleaned"] is (successor is None)
+    if successor:
+        assert load_instance("fake-vm") == second
+        assert vm["log"].read_text() == "second VM\n"
+    else:
+        assert load_instance("fake-vm") is None
+        assert not vm["log"].exists()
 
 
 def test_bare_wait_terminal_panic_exits_three(daemon_env, vm, monkeypatch, capsys):

@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import subprocess
+import threading
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
 import qmu.vm as vm_module
+from qmu import cli
 from qmu.config import QMUConfig
 from qmu.instance import load_instance, list_stopped_instances
 from qmu.paths import instances_dir, qmp_socket_path, qemu_log_path, serial_log_path
@@ -18,7 +23,7 @@ def _lock_held(path: Path) -> bool:
     """True when another open file description still holds `path` (flock)."""
     if not path.exists():
         return False
-    fd = os.open(path, os.O_RDWR)
+    fd = os.open(path, os.O_RDONLY if path.is_dir() else os.O_RDWR)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -158,6 +163,210 @@ def _attempt_paths(vm_id: str) -> tuple[Path, Path, Path, Path]:
     )
 
 
+def test_portless_relaunch_retires_the_old_record_before_reusing_paths(tmp_path, monkeypatch):
+    """#270: --no-replace accepts a dead namesake. The old waiter may
+    finish while QEMU is starting, well before the new record is published.
+    """
+    kernel = _kernel(tmp_path)
+    record, qmp, serial, _ = _attempt_paths("txn-vm")
+    launches = iter([(0, "first"), (802, "second")])
+
+    def spawn(*args, **kwargs):
+        pid, marker = next(launches)
+        assert not record.exists()
+        qmp.touch()
+        serial.write_text(marker)
+        return FakeProcess(pid=pid)
+
+    def before_start(rootfs):
+        assert not _lock_held(instances_dir())
+
+    def handshake(path):
+        assert not _lock_held(instances_dir())
+
+    def launch():
+        return launch_vm(
+            config=QMUConfig(), kernel=str(kernel), name="txn-vm", harness=True,
+            before_start=before_start,
+        )
+
+    monkeypatch.setattr(vm_module.subprocess, "Popen", spawn)
+    monkeypatch.setattr(vm_module, "_validate_qmp", handshake)
+    launch()
+    with serial.open("rb") as pinned:
+        second = launch()
+        assert pinned.read() == b"first"
+    assert load_instance("txn-vm") == second
+    assert serial.read_text() == "second"
+
+
+@pytest.mark.parametrize("phase", ["callback", "handshake"])
+@pytest.mark.parametrize("generated", [False, True])
+def test_portless_launch_excludes_only_its_own_name(
+    tmp_path, monkeypatch, capsys, phase, generated
+):
+    """Park one launcher with no published record. A competing --no-replace
+    must refuse now, not wait for the first QMP handshake or touch its files.
+    """
+    monkeypatch.chdir(tmp_path)
+    kernel = str(_kernel(tmp_path))
+    unique = uuid.UUID("12345678-1234-5678-1234-567812345678")
+    monkeypatch.setattr(vm_module.uuid, "uuid4", lambda: unique)
+    name = "vm-h12345678" if generated else "named"
+    parked = threading.Event()
+    resume = threading.Event()
+    spawned = []
+
+    def hold():
+        parked.set()
+        assert resume.wait(5), "a concurrent launch blocked on the first launcher"
+
+    def before_start(rootfs):
+        if phase == "callback":
+            hold()
+
+    def spawn(cmd, *, stdout, **kwargs):
+        vm_id = Path(stdout.name).name.removesuffix(".qemu.log")
+        spawned.append(vm_id)
+        qmp_socket_path(vm_id).touch()
+        serial_log_path(vm_id).write_text(f"console of {vm_id}")
+        return FakeProcess(pid=800 + len(spawned))
+
+    def handshake(path):
+        if phase == "handshake" and path == qmp_socket_path(name):
+            hold()
+
+    monkeypatch.setattr(vm_module.subprocess, "Popen", spawn)
+    monkeypatch.setattr(vm_module, "_validate_qmp", handshake)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(
+            launch_vm, config=QMUConfig(), kernel=kernel, harness=True,
+            name=None if generated else name, before_start=before_start,
+        )
+        try:
+            assert parked.wait(5)
+            assert load_instance(name) is None
+            assert not _lock_held(instances_dir())
+            assert cli.main([
+                "--format", "json", "launch", "--harness", "--kernel", kernel,
+                "--name", name, "--no-replace",
+            ]) == 1
+            error = json.loads(capsys.readouterr().out)
+            assert error["vm_id"] == name and "in progress" in error["error"]
+            assert "different --name" in error["hint"]
+            with pytest.raises(vm_module.QMUError, match="in progress"):
+                launch_vm(
+                    config=QMUConfig(), kernel=kernel, harness=True,
+                    name=None if generated else name,
+                    before_start=lambda _: pytest.fail("ran a competing replacement"),
+                )
+            other = launch_vm(config=QMUConfig(), kernel=kernel, name="other", harness=True)
+            assert load_instance("other") == other
+        finally:
+            resume.set()
+        winner = first.result()
+    assert load_instance(name) == winner
+    assert sorted(spawned) == sorted([name, "other"])
+    assert serial_log_path(name).read_text() == f"console of {name}"
+    assert qmp_socket_path(name).exists()
+
+
+@pytest.mark.parametrize("failure", ["callback", "spawn", "exit", "save"])
+def test_failed_relaunch_restores_retained_vm_and_releases_name(
+    tmp_path, monkeypatch, failure
+):
+    kernel = str(_kernel(tmp_path))
+    paths = _attempt_paths("retained")
+    record, qmp, serial, _ = paths
+    options = dict(config=QMUConfig(), kernel=kernel, name="retained", harness=True)
+
+    def spawn(cmd, *, stdout, **kwargs):
+        assert not record.exists()
+        qmp.write_text("old socket")
+        serial.write_bytes(b"retained console\xff")
+        stdout.write("old diagnostics")
+        return FakeProcess(pid=0)
+
+    monkeypatch.setattr(vm_module.subprocess, "Popen", spawn)
+    monkeypatch.setattr(vm_module, "QMPClient", FakeQMP)
+    old = launch_vm(**options)
+    retained = {path: (path.stat().st_ino, path.read_bytes()) for path in paths}
+
+    def before_start(rootfs):
+        if failure == "callback":
+            raise vm_module.QMUError("callback refused")
+
+    def broken_spawn(cmd, *, stdout, **kwargs):
+        if failure == "spawn":
+            raise FileNotFoundError("missing qemu")
+        serial.write_text("failed boot")
+        stdout.write("new diagnostics")
+        if failure == "exit":
+            return FakeProcess(pid=901, returncode=1)
+        qmp.touch()
+        return FakeProcess(pid=902)
+
+    def broken_save(inst):
+        raise OSError("disk full")
+
+    expected = {
+        "callback": (vm_module.QMUError, "callback refused"),
+        "spawn": (FileNotFoundError, "missing qemu"),
+        "exit": (vm_module.QMUError, "new diagnostics"),
+        "save": (OSError, "disk full"),
+    }
+    error, message = expected[failure]
+    with monkeypatch.context() as failed:
+        failed.setattr(vm_module.subprocess, "Popen", broken_spawn)
+        failed.setattr(vm_module, "save_instance", broken_save)
+        with pytest.raises(error, match=message):
+            launch_vm(**options, before_start=before_start)
+
+    assert set(instances_dir().iterdir()) == set(paths)
+    assert {path: (path.stat().st_ino, path.read_bytes()) for path in paths} == retained
+    assert load_instance("retained") == old
+    launch_vm(**options)
+    assert set(instances_dir().iterdir()) == set(paths)
+
+
+def test_named_retry_reserves_the_name_between_attempts(tmp_path, monkeypatch):
+    kernel = str(_kernel(tmp_path))
+    options = dict(config=QMUConfig(), kernel=kernel, name="retry", harness=True)
+    ports = iter([34001, 34002])
+    callbacks = []
+    retained = serial_log_path("retry")
+    retained.parent.mkdir(parents=True, exist_ok=True)
+    retained.write_text("retained receipt")
+
+    def allocate(start, **kwargs):
+        port = next(ports)
+        if port == 34002:
+            # The first attempt is completely rolled back; a second launcher
+            # must still not slip in before this one has even chosen its port.
+            assert retained.read_text() == "retained receipt"
+            assert not qemu_log_path("retry").exists()
+            with pytest.raises(vm_module.QMUError, match="in progress"):
+                launch_vm(**options, before_start=lambda _: pytest.fail("replaced a retry"))
+        return port
+
+    def spawn(cmd, *, stdout, **kwargs):
+        if cmd[cmd.index("-gdb") + 1].endswith(":34001"):
+            stdout.write("Address already in use")
+            return FakeProcess(pid=901, returncode=1)
+        qmp_socket_path("retry").touch()
+        retained.write_text("new console")
+        return FakeProcess(pid=902)
+
+    monkeypatch.setattr(vm_module, "find_free_port", allocate)
+    monkeypatch.setattr(vm_module.subprocess, "Popen", spawn)
+    monkeypatch.setattr(vm_module, "QMPClient", FakeQMP)
+    inst = launch_vm(**options, gdb=True, before_start=callbacks.append)
+    assert callbacks == [None]
+    assert inst.pid == 902 and inst.gdb_port == 34002
+    assert load_instance("retry") == inst
+    assert retained.read_text() == "new console"
+
+
 def test_launch_spawn_failure_closes_log_and_removes_partial_artifacts(
     tmp_path, monkeypatch
 ):
@@ -253,7 +462,7 @@ def test_launch_bind_race_retry_rolls_back_before_next_spawn(tmp_path, monkeypat
             qmp_socket_path("vm-22023").write_text("sock")
         return proc
 
-    def fake_find_free_port(start, max_tries=100):
+    def fake_find_free_port(start, max_tries=100, exclude=()):
         return next(ports)
 
     qmp_clients: list[FakeQMP] = []
@@ -300,6 +509,32 @@ def test_launch_bind_race_retry_rolls_back_before_next_spawn(tmp_path, monkeypat
     assert not _lock_held(instances_dir() / "ports.lock")
 
 
+def test_bind_retry_exhausts_last_gdb_port_and_releases_lock(tmp_path, monkeypatch):
+    kernel = _kernel(tmp_path)
+    proc = FakeProcess(pid=203, returncode=1)
+    probes = []
+
+    def bind(sock, address):
+        probes.append(address[1])
+        if len(probes) > 1:
+            raise OSError("Address already in use")
+
+    def fake_popen(cmd, *, stdout, **kwargs):
+        stdout.write("Address already in use\n")
+        return proc
+
+    monkeypatch.setattr(vm_module.socket.socket, "bind", bind)
+    monkeypatch.setattr(vm_module.subprocess, "Popen", fake_popen)
+    with pytest.raises(vm_module.QMUError, match="No free port.*65535-65535"):
+        launch_vm(
+            config=QMUConfig(gdb_port_start=65535), kernel=str(kernel),
+            harness=True, gdb=True, name="last-gdb",
+        )
+    assert probes == [65535, 65535]
+    assert not qemu_log_path("last-gdb").exists()
+    assert not _lock_held(instances_dir() / "ports.lock")
+
+
 def test_launch_bind_retry_exhaustion_reaps_every_child_and_removes_every_attempt(
     tmp_path, monkeypatch
 ):
@@ -323,7 +558,7 @@ def test_launch_bind_retry_exhaustion_reaps_every_child_and_removes_every_attemp
 
     monkeypatch.setattr(vm_module.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(
-        vm_module, "find_free_port", lambda start, max_tries=100: next(ports)
+        vm_module, "find_free_port", lambda start, max_tries=100, exclude=(): next(ports)
     )
     monkeypatch.setattr(vm_module, "proc_pid_start", lambda pid: "1")
 

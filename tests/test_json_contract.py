@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 
-from qmu import cli
+from qmu import cli, output
 from qmu.commands import lifecycle
 from qmu.instance import QMUError
 
@@ -162,3 +162,144 @@ def test_qmu_error_ndjson_spill_envelope_preserves_false_status(monkeypatch, cap
     assert envelope["ok"] is False
     stored = json.loads(Path(envelope["artifact_path"]).read_text())
     assert stored["ok"] is False
+
+
+@pytest.mark.parametrize("fmt", ["json", "ndjson"])
+@pytest.mark.parametrize("argv, operation_exit", [
+    (["version"], 0),
+    (["status", "--vm", "missing"], 1),
+])
+def test_directory_out_reports_original_outcome_inline(
+    fmt, argv, operation_exit, tmp_path, capsys
+):
+    rc = cli.main(["--format", fmt, "--out", str(tmp_path), *argv])
+
+    captured = capsys.readouterr()
+    assert rc == 4
+    assert "Traceback" not in captured.err
+    if fmt == "ndjson":
+        assert len(captured.out.splitlines()) == 1
+    failure = json.loads(captured.out)
+    assert failure["ok"] is False
+    assert failure["error_type"] == "OutputDeliveryError"
+    assert str(tmp_path) in failure["error"]
+    assert "--out" in failure["hint"] and "before retrying" in failure["hint"]
+    assert failure["dispatched"] is True
+    assert failure["operation_exit"] == operation_exit
+    assert "artifact_path" not in failure
+    if operation_exit:
+        assert failure["operation_error_type"] == "QMUError"
+        assert "missing" in failure["operation_error"]
+        assert failure["operation_hint"]
+
+
+def test_invalid_out_parent_preserves_pre_dispatch_config_failure(tmp_path, capsys):
+    config = tmp_path / "bad.toml"
+    config.write_text("[invalid\n")
+    rc = cli.main([
+        "status", "--config", str(config), "--format", "json", "--out", str(config / "result"),
+    ])
+
+    assert rc == 4
+    failure = json.loads(capsys.readouterr().out)
+    assert failure["error_type"] == "OutputDeliveryError"
+    assert failure["dispatched"] is False
+    assert failure["operation_exit"] == 1
+    assert failure["operation_error_type"] == "ConfigError"
+    assert "bad.toml" in failure["operation_error"]
+    assert config.read_text() == "[invalid\n"
+
+
+def test_transient_write_failure_does_not_overwrite_report_with_error(
+    monkeypatch, tmp_path, capsys
+):
+    out = tmp_path / "report.json"
+    out.write_text("last good report")
+    write_bytes = Path.write_bytes
+    failed = False
+
+    def fail_once(path, data):
+        nonlocal failed
+        if path == out and not failed:
+            failed = True
+            raise OSError("write failed")
+        return write_bytes(path, data)
+
+    monkeypatch.setattr(Path, "write_bytes", fail_once)
+    rc = cli.main(["version", "--format", "json", "--out", str(out)])
+
+    assert rc == 4
+    failure = json.loads(capsys.readouterr().out)
+    assert "write failed" in failure["error"]
+    assert failure["operation_exit"] == 0
+    assert out.read_text() == "last good report"
+
+
+@pytest.mark.parametrize("fmt", ["json", "ndjson"])
+@pytest.mark.parametrize("command, operation_exit", [("version", 0), ("status", 1)])
+def test_rejected_spill_marker_keeps_original_outcome(
+    fmt, command, operation_exit, monkeypatch, tmp_path, capsys
+):
+    # Force both small results to spill outside the marker's allowed root,
+    # as when a date directory points elsewhere.
+    monkeypatch.setenv("QMU_TEMP_DIR", str(tmp_path))
+    outside = tmp_path / "outside"
+    monkeypatch.setattr(output, "spill_root", lambda: outside)
+    monkeypatch.setattr(output, "_estimate_tokens", lambda rendered: 50000)
+
+    rc = cli.main(["--format", fmt, command])
+
+    captured = capsys.readouterr()
+    assert rc == 4
+    assert "Traceback" not in captured.err
+    if fmt == "ndjson":
+        assert len(captured.out.splitlines()) == 1
+    failure = json.loads(captured.out)
+    assert failure["ok"] is False
+    assert failure["error_type"] == "OutputDeliveryError"
+    assert "spill artifact must be under" in failure["error"]
+    assert failure["operation_exit"] == operation_exit
+    assert "artifact_path" not in failure
+    assert not any(path.is_file() for path in outside.rglob("*"))
+    if operation_exit:
+        assert failure["operation_error_type"] == "QMUError"
+        assert "No running VMs" in failure["operation_error"]
+
+
+def test_failed_automatic_spill_bounds_error_and_keeps_warnings(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("QMU_TEMP_DIR", str(tmp_path))
+    (tmp_path / "spills").write_text("not a directory")
+    monkeypatch.setenv("QMU_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "config.toml").write_text("[invalid\n")
+
+    def boom(vm=None):
+        raise QMUError("operation failed: " + "x" * 50000, vm_id="lost", hint="y" * 50000)
+
+    monkeypatch.setattr(lifecycle, "choose_instance", boom)
+    rc = cli.main(["--format", "ndjson", "status"])
+
+    captured = capsys.readouterr()
+    assert rc == 4
+    assert len(captured.out) < 4096
+    failure = json.loads(captured.out)
+    assert failure["error_type"] == "OutputDeliveryError"
+    assert "QMU_TEMP_DIR" in failure["hint"]
+    assert failure["operation_error"].startswith("operation failed: ")
+    assert failure["operation_hint"].startswith("y")
+    assert failure["vm_id"] == "lost"
+    assert failure["warnings"][0].startswith("ignoring global config:")
+    assert captured.err.count("ignoring global config:") == 1
+    assert "Traceback" not in captured.err
+
+
+@pytest.mark.parametrize("fmt", ["json", "ndjson"])
+def test_writable_out_keeps_success_pointer_and_full_artifact(fmt, tmp_path, capsys):
+    out = tmp_path / "new" / f"version.{fmt}"
+    rc = cli.main(["--format", fmt, "--out", str(out), "version"])
+
+    assert rc == 0
+    pointer = json.loads(capsys.readouterr().out)
+    assert pointer["ok"] is True
+    assert pointer["artifact_path"] == str(out)
+    stored = json.loads(out.read_text())
+    assert stored["ok"] is True and stored["version"]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
@@ -8,6 +9,8 @@ import stat
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
@@ -158,6 +161,56 @@ def _instance_from_dict(data: dict) -> VMInstance:
     return VMInstance(**{k: v for k, v in data.items() if k in known})
 
 
+def _read_instance(path: Path) -> VMInstance | None:
+    """Read one record, rejecting malformed ownership fields even if the
+    dataclass constructor would accept them. Ignore unknown fields for
+    forward compatibility. The caller decides how to handle I/O failures.
+    """
+    try:
+        data = json.loads(path.read_text())
+        if not isinstance(data, dict):
+            return None
+        inst = _instance_from_dict(data)
+    except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
+        return None
+    if (
+        inst.vm_id != path.stem
+        or type(inst.pid) is not int or not 0 <= inst.pid < 2**31
+        or (inst.pid_start is not None and (not isinstance(inst.pid_start, str) or not inst.pid_start))
+        or not isinstance(inst.started_at, str) or not isinstance(inst.harness, bool)
+    ):
+        return None
+    return inst
+
+
+def launch_identity(inst: VMInstance) -> list[Any]:
+    """Opaque, JSON-stable identity shared by metadata writers and the daemon.
+
+    A reboot changes the epoch, not the launch. The timestamp distinguishes
+    recycled PIDs even when the host can't supply a process start time.
+    """
+    return [inst.vm_id, inst.pid, inst.pid_start, inst.started_at, inst.harness]
+
+
+@contextmanager
+def instance_artifacts_lock() -> Iterator[None]:
+    """Serialize name handoff and conditional removal, not VM operations.
+
+    The directory is stable across atomic record replacement and unlink.
+    The port lock cannot serve here: portless launches skip it, and a slow
+    QMP handshake can hold it for tens of seconds. Only take this lock for
+    local state changes, never across a launch callback, QMP or a wait.
+    """
+    home = instances_dir()
+    home.mkdir(parents=True, exist_ok=True)
+    fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def save_instance(inst: VMInstance) -> Path:
     path = instance_json_path(inst.vm_id)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -179,37 +232,48 @@ def save_instance(inst: VMInstance) -> Path:
         raise
     return path
 
+
+def update_instance(inst: VMInstance, **changes: Any) -> VMInstance | None:
+    """Patch the current launch only. A delayed writer must never recreate
+    a removed record, replace a namesake, or roll back unrelated fields.
+    """
+    with instance_artifacts_lock():
+        current = load_instance(inst.vm_id)
+        if current is None or launch_identity(current) != launch_identity(inst):
+            return None
+        if all(getattr(current, key) == value for key, value in changes.items()):
+            return current
+        updated = replace(current, **changes)
+        save_instance(updated)
+        return updated
+
+
 def save_guest_epoch_serial_offset(
-    inst: VMInstance, offset: int, *, source: str = "observed"
-) -> VMInstance:
-    """Atomically persist an explicitly captured guest-generation boundary."""
+    inst: VMInstance, offset: int, *, source: str = "observed", guest_reset: bool = False
+) -> VMInstance | None:
+    """Persist an epoch and any guest reboot stamp in one generation-checked write."""
     if type(offset) is not int:
         raise TypeError("offset must be an integer")
     if offset < 0:
         raise ValueError("offset must be non-negative")
-    updated = replace(inst, guest_epoch_serial_offset=offset, guest_epoch_source=source)
-    save_instance(updated)
-    return updated
+    changes = {"guest_epoch_serial_offset": offset, "guest_epoch_source": source}
+    if guest_reset and inst.ssh_port is not None:
+        changes.update(ssh_severed_at=time.time(), ssh_severed_by="guest reboot")
+    return update_instance(inst, **changes)
 
 
-def save_ssh_severed(inst: VMInstance, cause: str) -> VMInstance:
+def save_ssh_severed(inst: VMInstance, cause: str) -> VMInstance | None:
     """Persist that every SSH session to the guest is being cut now, and why
     (`ssh_severed_at`/`ssh_severed_by`, #221). Written by the qmu command or
     the daemon that cuts them, before it does, so the severed command reads
     it when its ssh exits 255."""
-    updated = replace(inst, ssh_severed_at=time.time(), ssh_severed_by=cause)
-    save_instance(updated)
-    return updated
+    return update_instance(inst, ssh_severed_at=time.time(), ssh_severed_by=cause)
 
 
 def load_instance(vm_id: str) -> VMInstance | None:
-    path = instance_json_path(vm_id)
-    if not path.exists():
-        return None
     try:
-        data = json.loads(path.read_text())
-        return _instance_from_dict(data)
-    except (json.JSONDecodeError, TypeError, KeyError):
+        return _read_instance(instance_json_path(vm_id))
+    except FileNotFoundError:
         return None
 
 
@@ -281,9 +345,10 @@ def _iter_instance_records() -> list[VMInstance]:
     out: list[VMInstance] = []
     for p in sorted(idir.glob("*.json")):
         try:
-            data = json.loads(p.read_text())
-            out.append(_instance_from_dict(data))
-        except (json.JSONDecodeError, TypeError, KeyError):
+            inst = _read_instance(p)
+            if inst is not None:
+                out.append(inst)
+        except OSError:
             continue
     return out
 
@@ -426,11 +491,10 @@ def discover_instance_artifacts(*, only_vm: str | None = None) -> list[InstanceA
         invalid_json = False
         if json_path is not None:
             try:
-                data = json.loads(json_path.read_text())
-                instance = _instance_from_dict(data)
-            except (json.JSONDecodeError, TypeError, KeyError, OSError, UnicodeError):
-                invalid_json = True
+                instance = _read_instance(json_path)
+            except OSError:
                 instance = None
+            invalid_json = instance is None
         bundles.append(
             InstanceArtifacts(
                 vm_id=vm_id,

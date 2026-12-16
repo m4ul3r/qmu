@@ -37,7 +37,10 @@ from .instance import (
     selected_vm_id,
     vm_selector,
 )
-from .output import release_closed_streams, write_bytes_result, write_output_result
+from .output import (
+    OutputWriteResult, delivery_failure, release_closed_streams, render_value,
+    write_bytes_result, write_output_result,
+)
 from .qmp import QMPBusyError, QMPClient, QMPError
 from . import daemon_client
 from .debug import (
@@ -274,31 +277,27 @@ class Result:
         return replace(self, warnings=self.warnings + lines)
 
 
-def _output(
+def _prepare_output(
     value: Any,
     args: argparse.Namespace,
     stem: str = "qmu",
     *,
     source_ok: bool | None = None,
-) -> None:
-    """Render output with optional spilling.
-
-    A dict payload emitted after an auto-selection carries `autoselected:
-    true`, so the JSON reader learns which VM the command acted on without
-    every handler plumbing the fact (the stderr note covers text mode).
-    """
-    if isinstance(value, dict) and autoselected_vm() is not None:
-        value = {**value, "autoselected": True}
+) -> OutputWriteResult:
+    """Prepare inline output or write the artifact, without touching stdout."""
     fmt = getattr(args, "format", "text")
     out = getattr(args, "out", None)
-    out_path = Path(out) if out else None
-    result = write_output_result(
+    out_path = Path(out) if out is not None else None
+    return write_output_result(
         value,
         fmt=fmt,
         out_path=out_path,
         stem=stem,
         source_ok=source_ok,
     )
+
+
+def _print_output(result: OutputWriteResult) -> None:
     sys.stdout.write(result.rendered)
     if result.spilled:
         sys.stderr.write(f"[qmu] Output spilled to {result.artifact['artifact_path']}\n")
@@ -405,12 +404,12 @@ def _with_envelope_warnings(data: Any, warnings: tuple[str, ...]) -> Any:
     return {**data, "warnings": merged}
 
 
-def render(args: argparse.Namespace, result: Result) -> int:
+def render(args: argparse.Namespace, result: Result, *, dispatched: bool = True) -> int:
     """Write a handler's :class:`Result` through the one ``--format`` fork.
 
     In text mode the ``text`` payload (or ``raw`` bytes, or a refusal to
     stderr) is rendered; otherwise the ``data`` payload is rendered. Both paths
-    funnel into :func:`_output`, so spilling / file-out behavior is uniform.
+    funnel into :func:`_prepare_output`, so spilling / file-out behavior is uniform.
     ``format`` is read defensively so leaf commands that use
     ``_add_format_opts`` (which may leave the attribute unset before defaults)
     behave as ``getattr(args, "format", "text")``. Returns the exit code.
@@ -420,9 +419,31 @@ def render(args: argparse.Namespace, result: Result) -> int:
     to escape as `[qmu] Error: [Errno 32] Broken pipe`, exit 4, after the
     command had succeeded.
     """
+    exit_code = result.exit_code
+    fmt = getattr(args, "format", "text")
     try:
-        if not result.silent:
-            _write_result(args, result)
+        if not result.silent and fmt != "text":
+            data = _with_backstop_hint(
+                _with_envelope_warnings(result.data, result.warnings), args
+            )
+            if isinstance(data, dict) and autoselected_vm() is not None:
+                data = {**data, "autoselected": True}
+            try:
+                written = _prepare_output(data, args, stem=result.stem)
+            except OSError as exc:
+                # Neither a failed --out nor a failed spill can carry its own
+                # error (#273). Bypass both, including for handler exceptions.
+                exit_code = 4
+                out = getattr(args, "out", None)
+                failure = delivery_failure(
+                    data, exc, out_path=Path(out) if out is not None else None,
+                    operation_exit=result.exit_code, dispatched=dispatched,
+                )
+                sys.stdout.write(render_value(failure, fmt))
+            else:
+                _print_output(written)
+        elif not result.silent:
+            _write_text_result(args, result)
         for line in result.warnings:
             sys.stderr.write(line)
         sys.stdout.flush()
@@ -430,7 +451,7 @@ def render(args: argparse.Namespace, result: Result) -> int:
     except BrokenPipeError:
         if not release_closed_streams():
             raise
-    return result.exit_code
+    return exit_code
 
 
 # Every `{"ok": false}` envelope carries a `hint` (#74, #120). Handlers set a
@@ -452,19 +473,13 @@ def _with_backstop_hint(data: Any, args: argparse.Namespace) -> Any:
     return data
 
 
-def _write_result(args: argparse.Namespace, result: Result) -> None:
+def _write_text_result(args: argparse.Namespace, result: Result) -> None:
     data = result.data
     source_ok = (
         data["ok"]
         if isinstance(data, dict) and isinstance(data.get("ok"), bool)
         else None
     )
-    if getattr(args, "format", "text") != "text":
-        data = _with_backstop_hint(
-            _with_envelope_warnings(data, result.warnings), args
-        )
-        _output(data, args, stem=result.stem, source_ok=source_ok)
-        return
     if result.refusal:
         first, *rest = result.text
         sys.stderr.write(f"[qmu] Error: {first}\n")
@@ -499,7 +514,7 @@ def _write_text(args: argparse.Namespace, result: Result, source_ok: bool | None
         if isinstance(text, list)
         else text
     )
-    _output(rendered, args, stem=result.stem, source_ok=source_ok)
+    _print_output(_prepare_output(rendered, args, stem=result.stem, source_ok=source_ok))
 
 
 def _refusal(*, data: dict[str, Any], text: list[str], stem: str) -> Result:
@@ -751,7 +766,10 @@ def default_hint(error_type: type, args: argparse.Namespace) -> str:
     return template.format(selector=_selector_for_hint(args))
 
 
-def _emit_error(args: argparse.Namespace, exc: BaseException, text_prefix: str) -> None:
+def _emit_error(
+    args: argparse.Namespace, exc: BaseException, text_prefix: str, exit_code: int,
+    *, dispatched: bool,
+) -> int:
     """Emit an error honoring --format (ERG-1).
 
     Text mode keeps the existing "[qmu] <prefix> ..." line on stderr, followed
@@ -770,29 +788,22 @@ def _emit_error(args: argparse.Namespace, exc: BaseException, text_prefix: str) 
     The error is real, so the caller's exit code stands when the reader has
     closed the stream it would go to (#208); nothing else is written.
     """
-    try:
-        _write_error(args, exc, text_prefix)
-        sys.stdout.flush()
-        sys.stderr.flush()
-    except BrokenPipeError:
-        if not release_closed_streams():
-            raise
-
-
-def _write_error(args: argparse.Namespace, exc: BaseException, text_prefix: str) -> None:
     fmt = getattr(args, "format", "text") or "text"
     specific = getattr(exc, "hint", None)
     warnings = dispatch_warnings()
     if fmt == "text":
-        sys.stderr.write(f"{text_prefix} {exc}\n")
-        if specific and specific not in str(exc):
-            sys.stderr.write(f"[qmu] Hint: {specific}\n")
-        for line in warnings:
-            sys.stderr.write(line)
-        return
-    # Route the error envelope through _output so ndjson renders as one object
-    # (output.py), spill/--out handling applies, and source_ok=False stamps the
-    # authoritative ok:false — superseding the earlier direct json.dumps path.
+        try:
+            sys.stderr.write(f"{text_prefix} {exc}\n")
+            if specific and specific not in str(exc):
+                sys.stderr.write(f"[qmu] Hint: {specific}\n")
+            for line in warnings:
+                sys.stderr.write(line)
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except BrokenPipeError:
+            if not release_closed_streams():
+                raise
+        return exit_code
     payload: dict[str, Any] = {
         "ok": False,
         "error": str(exc),
@@ -802,14 +813,20 @@ def _write_error(args: argparse.Namespace, exc: BaseException, text_prefix: str)
     # hint/errors[]) merges it into the envelope; every other error is the
     # three-key shape above.
     payload.update(getattr(exc, "envelope_fields", dict)())
+    # Boot lints have already gone to stderr. Preserve them even when a
+    # later SSH failure (or another exception) has no warnings of its own.
+    if boot_warnings := getattr(args, "_boot_warnings", None):
+        payload["warnings"] = list(dict.fromkeys((*boot_warnings, *payload.get("warnings", ()))))
+    if boot_params := getattr(args, "_boot_params", None):
+        payload.update(boot_params)
     if "vm_id" not in payload and (vm_id := selected_vm_id()) is not None:
         payload["vm_id"] = vm_id
     if payload.get("hint") is None:
         payload["hint"] = specific or default_hint(type(exc), args)
-    payload = _with_envelope_warnings(payload, warnings)
-    _output(payload, args, stem="error", source_ok=False)
-    for line in warnings:
-        sys.stderr.write(line)
+    return render(
+        args, Result(data=payload, stem="error", warnings=warnings, exit_code=exit_code),
+        dispatched=dispatched,
+    )
 
 
 def _wait_pid_exit(pid: int, timeout: float) -> bool:
@@ -886,22 +903,6 @@ def _kill_vm(inst: VMInstance, force: bool = False, clean: bool = True) -> None:
 
     if clean:
         remove_instance(inst.vm_id)
-
-
-def _make_group_help_handler(group_parser: argparse.ArgumentParser):
-    """Return a handler that prints THIS group's own help and exits 2 (ERG-5).
-
-    Group commands (snapshot/config/rootfs/skill) require a sub-action. When
-    invoked bare (e.g. `qmu snapshot`) argparse leaves no leaf handler, so
-    without this the dispatcher would fall back to TOP-LEVEL help. This handler
-    prints the group's help instead and returns the usage exit code (2).
-    """
-
-    def _handler(args: argparse.Namespace) -> Result:
-        group_parser.print_help(sys.stderr)
-        return Result.silent_exit(2)
-
-    return _handler
 
 
 def _add_top_level_common_opts(parser: argparse.ArgumentParser) -> None:

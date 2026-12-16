@@ -44,3 +44,9 @@ def test_a_usage_error_keeps_exit_2_without_a_traceback():
     proc = _run_into_widowed_pipe("--format", "json", "status", "--bogus")
     assert proc.returncode == 2
     assert b"Traceback" not in proc.stderr
+
+
+def test_closed_reader_does_not_mask_failed_artifact_write(tmp_path):
+    proc = _run_into_widowed_pipe("--format", "json", "--out", str(tmp_path), "version")
+    assert proc.returncode == 4
+    assert proc.stderr == b""

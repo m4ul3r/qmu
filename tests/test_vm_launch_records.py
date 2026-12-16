@@ -31,7 +31,7 @@ import pytest
 from qmu import cli, vm as vm_module
 from qmu.config import QMUConfig
 from qmu.instance import QMUError, load_instance
-from qmu.paths import qemu_log_path, qmp_socket_path
+from qmu.paths import instance_json_path, qemu_log_path, qmp_socket_path, serial_log_path
 from qmu.vm import launch_vm
 
 
@@ -106,7 +106,7 @@ def healthy_qemu(monkeypatch):
         qmp_socket_path(vm_id).write_text("sock")
         return FakeProcess(pid=4242)
 
-    def fake_find_free_port(start, max_tries=100):
+    def fake_find_free_port(start, max_tries=100, exclude=()):
         allocated.append(start)
         return start + 5
 
@@ -115,6 +115,70 @@ def healthy_qemu(monkeypatch):
     monkeypatch.setattr(vm_module, "proc_pid_start", lambda pid: f"start-{pid}")
     monkeypatch.setattr(vm_module, "QMPClient", FakeQMP)
     return {"spawned": spawned, "allocated": allocated}
+
+
+@pytest.mark.parametrize("generated", [False, True])
+@pytest.mark.parametrize("bad", [b"\xff", b"[]", b"{}", {"vm_id": "other"}, {"pid": "bad"}])
+def test_invalid_ownership_blocks_replacement_before_callback(
+    boot_files, healthy_qemu, generated, bad
+):
+    # The unnamed networked path derives its identity from the allocated port.
+    args = dict(
+        config=_config(boot_files), kernel=str(boot_files["kernel"]),
+        name=None if generated else "retained",
+    )
+    name = launch_vm(**args).vm_id
+    record = instance_json_path(name)
+    if isinstance(bad, dict):
+        bad = json.dumps({**json.loads(record.read_text()), **bad}).encode()
+    record.write_bytes(bad)
+    serial_log_path(name).write_text("old console")
+    qemu_log_path(name).write_text("old diagnostics")
+    before = {p: p.read_bytes() for p in record.parent.iterdir()}
+
+    with pytest.raises(QMUError, match="malformed metadata") as error:
+        launch_vm(
+            **args,
+            before_start=lambda _: pytest.fail("mutated the image before checking metadata"),
+        )
+    assert error.value.vm_id == name and str(record) in str(error.value)
+    assert "Repair" in error.value.hint
+    assert len(healthy_qemu["spawned"]) == 1
+    assert {p: p.read_bytes() for p in before} == before
+
+
+def test_unreadable_record_cannot_be_treated_as_absent(boot_files, healthy_qemu, monkeypatch):
+    record = instance_json_path("unreadable")
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_bytes(b"retained metadata")
+    read_text = Path.read_text
+
+    def denied(path, *args, **kwargs):
+        if path == record:
+            raise PermissionError("unreadable record")
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", denied)
+    with pytest.raises(QMUError, match="unreadable") as error:
+        launch_vm(
+            config=QMUConfig(), kernel=str(boot_files["kernel"]), harness=True,
+            name="unreadable", before_start=lambda _: pytest.fail("ran the replacement"),
+        )
+    assert error.value.vm_id == "unreadable" and error.value.hint
+    assert record.read_bytes() == b"retained metadata"
+    assert not healthy_qemu["spawned"]
+
+
+def test_launch_rechecks_metadata_after_the_callback(boot_files, healthy_qemu):
+    record = instance_json_path("changed")
+    record.parent.mkdir(parents=True, exist_ok=True)
+    with pytest.raises(QMUError, match="malformed metadata"):
+        launch_vm(
+            config=QMUConfig(), kernel=str(boot_files["kernel"]), harness=True, name="changed",
+            before_start=lambda _: record.write_bytes(b"\xff"),
+        )
+    assert record.read_bytes() == b"\xff"
+    assert healthy_qemu["spawned"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -391,6 +455,83 @@ def test_missing_rootfs_and_key_errors_name_resolved_path_and_source(tmp_path):
         f"SSH key not found: {tmp_path / 'missing_key'} "
         "(from [ssh] key in config: /work/cfg.toml)"
     )
+
+
+@pytest.mark.parametrize(
+    "argv, probes",
+    [
+        (["launch"], [65535]),
+        (["run", "--", "true"], [65535]),
+        (["launch", "--gdb"], [65535]),
+        (["launch", "--forward", "80"], [65535]),
+        (["launch", "--ssh-port", "65535", "--gdb"], []),
+        (["launch", "--gdb", "--gdb-port", "65535"], []),
+    ],
+)
+def test_last_port_busy_or_claimed_is_operational_exhaustion(
+    tmp_path, boot_files, monkeypatch, capsys, argv, probes
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "qmu.toml").write_text(
+        '[boot]\nkernel = "bzImage"\n[drive]\nrootfs = "rootfs.img"\n'
+        '[ssh]\nkey = "id_ed25519"\nport_start = 65535\n[gdb]\nport_start = 65535\n'
+    )
+    attempted = []
+
+    def bind(sock, address):
+        attempted.append(address[1])
+        # With GDB or a forward, SSH gets the port and the second
+        # allocation must see that claim even before QEMU has bound it.
+        if "--gdb" not in argv and "--forward" not in argv:
+            raise OSError("Address already in use")
+
+    monkeypatch.setattr(socket.socket, "bind", bind)
+    monkeypatch.setattr(
+        vm_module.subprocess, "Popen", lambda *a, **kw: pytest.fail("unexpected spawn")
+    )
+    rc = cli.main(["--format", "json", *argv])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 1 and payload["ok"] is False
+    assert payload["error_type"] == "QMUError"
+    assert "No free port" in payload["error"] and "65535-65535" in payload["error"]
+    assert "port_start" in payload["hint"]
+    assert attempted == probes
+
+
+def test_port_scan_includes_last_port_but_skips_live_claims(monkeypatch):
+    attempted = []
+
+    def bind(sock, address):
+        attempted.append(address[1])
+        if address[1] == 65534:
+            raise OSError("Address already in use")
+
+    monkeypatch.setattr(socket.socket, "bind", bind)
+    assert vm_module.find_free_port(65534) == 65535
+    assert attempted == [65534, 65535]
+    attempted.clear()
+    with pytest.raises(QMUError, match="65534-65535"):
+        vm_module._allocate_port(65534, {65535})
+    assert attempted == [65534]
+
+
+def test_recorded_reservations_do_not_consume_bind_attempts(monkeypatch):
+    attempted = []
+
+    def bind(sock, address):
+        port = address[1]
+        attempted.append(port)
+        if port != 65535:
+            raise OSError("Address already in use")
+
+    monkeypatch.setattr(socket.socket, "bind", bind)
+    assert vm_module._allocate_port(65435, {65435}) == 65535
+    assert attempted == list(range(65436, 65536))
+
+    attempted.clear()
+    with pytest.raises(QMUError, match="65531-65534"):
+        vm_module.find_free_port(65531, max_tries=2, exclude={65531, 65533})
+    assert attempted == [65532, 65534]
 
 
 # ---------------------------------------------------------------------------

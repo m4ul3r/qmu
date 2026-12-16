@@ -14,6 +14,7 @@ from .paths import global_config_path
 
 
 CONFIG_FILENAME = "qmu.toml"
+MAX_PORT = 65535
 
 class ConfigError(QMUError):
     """A source-aware TOML parse or schema error.
@@ -119,10 +120,10 @@ _FIXED_SCHEMA: dict[str, dict[str, str]] = {
     "ssh": {
         "key": "string",
         "user": "string",
-        "port_start": "integer",
+        "port_start": "port",
     },
     "gdb": {
-        "port_start": "integer",
+        "port_start": "port",
     },
     "daemon": {
         "autostart": "boolean",
@@ -281,8 +282,8 @@ def parse_forward_spec(spec: str) -> dict[str, Any]:
         raise ValueError(f"forward {spec!r}: expected [HOST:]HPORT:GPORT or GPORT")
 
     def port(text: str, what: str) -> int:
-        if not text.isdigit() or not 1 <= int(text) <= 65535:
-            raise ValueError(f"forward {spec!r}: {what} {text!r} is not a port (1-65535)")
+        if not text.isdigit() or not 1 <= int(text) <= MAX_PORT:
+            raise ValueError(f"forward {spec!r}: {what} {text!r} is not a port (1-{MAX_PORT})")
         return int(text)
 
     return {
@@ -299,9 +300,17 @@ def _validate_value(
     if kind == "string":
         valid = isinstance(value, str)
         expected = "string"
-    elif kind == "integer":
+    elif kind in ("integer", "port"):
         valid = type(value) is int
         expected = "integer"
+        if kind == "port" and valid and not 1 <= value <= MAX_PORT:
+            problems.append(ConfigError(
+                source,
+                f"expected TCP port in range 1-{MAX_PORT}, got {value}",
+                key_path=key_path,
+                hint=f"set {key_path} to an integer from 1 to {MAX_PORT}",
+            ))
+            return
     elif kind == "boolean":
         valid = isinstance(value, bool)
         expected = "boolean (true/false)"
@@ -999,10 +1008,10 @@ format = "raw"                   # "raw" or "qcow2" base. qmu attaches this conf
 [ssh]
 key = "~/.ssh/qmu_id_rsa"        # CHANGE ME — private key matching the rootfs
 user = "root"
-# port_start = 10021
+# port_start = 10021             # first host port for SSH and auto forwards (1-{MAX_PORT})
 
 [gdb]
-# port_start = 1234
+# port_start = 1234              # first host port for the GDB stub (1-{MAX_PORT})
 
 [daemon]
 # autostart = true               # spawn the per-user supervisor on demand (it owns each

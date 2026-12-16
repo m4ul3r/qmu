@@ -20,14 +20,17 @@ verification lives.
 from __future__ import annotations
 
 import json
+import os
 import shlex
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from qmu import cli
+from qmu import cli, vm
 from qmu.commands import guest, lifecycle, run
-from qmu.instance import VMInstance, save_instance
+from qmu.instance import QMUError, VMInstance, save_instance
 from qmu.ssh import PROBE_AUTH_FAILED, GuestText, SSHAborted, SSHAuthError, SSHError
 
 # Captured before any test stubs it: the fixture replaces this seam with a
@@ -39,6 +42,11 @@ PANIC = (
     "[    4.100] BUG: unable to handle page fault for address: ffffffff81000000\n"
     "[    4.101] Kernel panic - not syncing: Fatal exception\n"
     "[    4.102] RIP: 0010:evil+0x10/0x20\n"
+)
+
+UNKNOWN_PARAMS = (
+    '[ 0.1] Unknown kernel command line parameters "apparmor=0 qontypo=banana", '
+    'will be passed to user space.\n'
 )
 
 
@@ -96,7 +104,9 @@ def harness(monkeypatch, tmp_path):
     serial = tmp_path / "run-vm.serial.log"
     state: dict = {"kills": [], "serial": serial, "launched": False}
 
-    def _install(*, serial_text="[    0.000] Linux version 6.9.0\n", alive=True, **ssh_kw):
+    def _install(
+        *, serial_text="[    0.000] Linux version 6.9.0\n", alive=True, startup_note=None, **ssh_kw
+    ):
         serial.write_text(serial_text)
         inst = VMInstance(
             vm_id="run-vm",
@@ -120,6 +130,8 @@ def harness(monkeypatch, tmp_path):
 
         def _launch(**kwargs):
             kwargs["before_start"](tmp_path / "rootfs.img")
+            if startup_note:
+                kwargs["notes"].append(startup_note)
             state["launched"] = True
             state["launch_kwargs"] = kwargs
             return inst
@@ -245,20 +257,37 @@ def test_reaped_halt_does_not_offer_to_resume_the_guest(harness, capsys, tmp_pat
     assert "still running" not in advice
 
 
+@pytest.mark.parametrize("fmt", ["json", "ndjson"])
 @pytest.mark.parametrize("at_boot", [True, False])
-def test_refused_login_after_cleanup_has_no_kill_step(harness, capsys, at_boot):
+def test_refused_login_after_cleanup_has_no_kill_step(harness, capsys, at_boot, fmt):
     install, state = harness
-    ssh = install(ready=not at_boot, run_result=(255, "", ""))
+    ssh = install(ready=not at_boot, run_result=(255, "", ""), serial_text=UNKNOWN_PARAMS)
     ssh.last_probe = PROBE_AUTH_FAILED
     ssh.last_client_log = "Permission denied (publickey)."
     ssh.auth_error = lambda stderr=None: SSHAuthError(
         "login refused", user="root", key_path=state["inst"].ssh_key
     )
 
-    assert cli.main(_argv("--format", "json", "--ssh-timeout", "0", "id")) == 4
-    payload = json.loads(capsys.readouterr().out)
+    assert cli.main(_argv(
+        "--format", fmt, "--ssh-timeout", "0", "--append", "kasan.faul=panic qontypo=banana", "id"
+    )) == 4
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    (warning,) = payload["warnings"]
+    assert "kasan.faul" in warning and captured.err.count(warning) == 1
     assert state["kills"] == [False] and payload["ssh_status"] == "auth-failed"
     assert "[ssh]" in payload["hint"] and "qmu kill" not in payload["hint"]
+    assert "apparmor=0" not in captured.err
+    if at_boot:
+        assert payload["unknown_kernel_params"] is None
+        assert payload["unknown_kernel_params_by_source"] is None
+        assert "qontypo=banana" not in captured.err
+    else:
+        assert payload["unknown_kernel_params"] == ["apparmor=0", "qontypo=banana"]
+        assert payload["unknown_kernel_params_by_source"] == {
+            "profile": ["apparmor=0"], "operator": ["qontypo=banana"],
+        }
+        assert captured.err.count("qontypo=banana") == 1
 
 
 def test_stopped_after_severed_session_does_not_suggest_a_live_retry(
@@ -528,6 +557,62 @@ def test_unexpected_error_after_launch_still_stops_the_vm(monkeypatch, harness):
     assert state["kills"] == [False]          # stopped, state preserved
 
 
+@pytest.mark.parametrize("stage", ["lint", "startup", "parameters"])
+def test_closed_boot_stderr_preserves_guest_result_and_cleanup(
+    harness, tmp_path, monkeypatch, capsys, stage
+):
+    # No project config notice before the diagnostic under test.
+    monkeypatch.chdir(tmp_path)
+    install, state = harness
+    note = "QMP connect retried 2× (ECONNRESET)"
+    ssh = install(
+        startup_note=note if stage == "startup" else None,
+        serial_text=UNKNOWN_PARAMS if stage == "parameters" else "",
+        run_result=(7, "out", "err"),
+    )
+    flags = ["--append", "kasan.faul=panic"] if stage == "lint" else []
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    with os.fdopen(write_end, "w", buffering=1) as stderr, monkeypatch.context() as patch:
+        patch.setattr(sys, "stderr", stderr)
+        assert cli.main(_argv("--format", "json", *flags, "false")) == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert ssh.runs == ["false"] and state["kills"] == [True]
+    assert payload["exit_code"] == 7 and payload["stdout"] == "out"
+    if stage == "startup":
+        assert payload["warnings"] == [note]
+    elif stage == "lint":
+        assert "kasan.faul" in payload["warnings"][0]
+    else:
+        assert payload["unknown_kernel_params_by_source"]["operator"] == ["qontypo=banana"]
+
+
+@pytest.mark.parametrize("stage", ["startup", "parameters"])
+def test_reporting_fault_after_launch_stops_the_vm(harness, monkeypatch, capsys, stage):
+    install, state = harness
+    note = "Waited 2.0s for the port-allocation lock"
+    ssh = install(startup_note=note, serial_text=UNKNOWN_PARAMS)
+    fail_on = note if stage == "startup" else "qontypo=banana"
+    write = sys.stderr.write
+
+    def fail_diagnostic(message):
+        if fail_on in message:
+            raise OSError("diagnostic write failed")
+        return write(message)
+
+    monkeypatch.setattr(sys.stderr, "write", fail_diagnostic)
+    assert cli.main(_argv("--format", "json", "id")) == 4
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"] == "diagnostic write failed"
+    assert state["launched"] and state["kills"] == [False] and not ssh.runs
+    assert payload["warnings"] == [note]
+    if stage == "parameters":
+        assert payload["unknown_kernel_params_by_source"] == {
+            "profile": ["apparmor=0"], "operator": ["qontypo=banana"],
+        }
+
+
 # --- envelope --------------------------------------------------------------
 
 def test_json_envelope_identifies_the_vm_and_its_fate(harness, capsys):
@@ -550,6 +635,158 @@ def test_json_envelope_identifies_the_vm_and_its_fate(harness, capsys):
     # L1 booleans present on every path.
     assert payload["ssh_error"] is False
     assert payload["crash_detected"] is False
+    assert "warnings" not in payload
+    assert payload["unknown_kernel_params"] == []
+
+
+@pytest.mark.parametrize("ready, keep", [(True, False), (False, False), (False, True)])
+def test_run_reports_dropped_boot_params_once(harness, tmp_path, capsys, ready, keep):
+    install, state = harness
+    install(ready=ready, run_result=(0, "out", "err"))
+    cfg = tmp_path / "qmu.toml"
+    cfg.write_text('[boot]\ncmdline = "console=ttyS0 root=/dev/sda quiet loglevel=4"\n')
+
+    rc = cli.main(_argv(
+        "--config", str(cfg), "--format", "json", "--profile", "exploit-dev",
+        "--ssh-timeout", "0", *(["--keep"] if keep else []), "--", "id",
+    ))
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert rc == (0 if ready else 124)
+    assert payload["ok"] is ready
+    assert state["kills"] == ([] if keep else [ready])
+    (warning,) = payload["warnings"]
+    assert "--profile exploit-dev overrides" in warning
+    assert "dropped: quiet loglevel=4" in warning
+    assert captured.err.count("dropped: quiet loglevel=4") == 1
+    if ready:
+        assert (payload["stdout"], payload["stderr"]) == ("out", "err")
+    else:
+        assert payload["timed_out"] is True
+        assert payload["unknown_kernel_params"] is None
+        assert payload["unknown_kernel_params_by_source"] is None
+
+
+@pytest.mark.parametrize("operator", [[], ["qontypo=banana"]])
+def test_run_ranks_unknown_params_before_guest_output(harness, capsys, operator):
+    install, _ = harness
+    params = ["apparmor=0", *operator]
+    install(
+        serial_text=f'[ 0.1] Unknown kernel command line parameters "{" ".join(params)}", '
+                    'will be passed to user space.\n',
+        append_on_run='[ 1.2] Unknown kernel command line parameters "late=1", '
+                      'will be passed to user space.\n',
+        run_result=(7, "", "guest stderr"),
+    )
+    flags = ["--append", operator[0]] if operator else []
+    assert cli.main(_argv("--format", "json", *flags, "false")) == 1
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["exit_code"] == 7 and payload["stderr"] == "guest stderr"
+    assert payload["unknown_kernel_params"] == params
+    assert payload["unknown_kernel_params_by_source"] == {
+        "operator": operator, "profile": ["apparmor=0"],
+    }
+    assert "apparmor=0" not in captured.err
+    assert captured.err.count("qontypo=banana") == len(operator)
+    assert "warnings" not in payload
+
+
+def test_run_credits_the_profile_in_the_explicit_config(harness, tmp_path, capsys):
+    install, _ = harness
+    install(serial_text=(
+        '[ 0.1] Unknown kernel command line parameters "project_only=1 apparmor=0", '
+        'will be passed to user space.\n'
+    ))
+    cfg = tmp_path / "custom.toml"
+    cfg.write_text('[profiles.exploit-dev]\ncmdline = "console=ttyS0 root=/dev/sda project_only=1"\n')
+    assert cli.main(_argv(
+        "--config", str(cfg), "--format", "json", "--append", "apparmor=0", "id"
+    )) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["unknown_kernel_params_by_source"] == {
+        "profile": ["project_only=1"], "operator": ["apparmor=0"],
+    }
+    assert "project_only=1" not in captured.err and "apparmor=0" in captured.err
+
+
+def test_run_reports_skipped_global_config_once(harness, tmp_path, monkeypatch, capsys):
+    install, _ = harness
+    install()
+    monkeypatch.setenv("QMU_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "config.toml").write_text('[machine]\nmemroy = "2G"\n')
+    assert cli.main(_argv("--format", "json", "id")) == 0
+    captured = capsys.readouterr()
+    (warning,) = json.loads(captured.out)["warnings"]
+    assert "ignoring global config" in warning and "memroy" in warning
+    assert captured.err.count("ignoring global config") == 1
+
+
+def test_failed_run_launch_keeps_lint_and_startup_notes(harness, monkeypatch, capsys):
+    install, state = harness
+    install()
+    note = "Waited 2.0s for the port-allocation lock"
+
+    def fail(**kwargs):
+        kwargs["notes"].append(note)
+        raise QMUError("failed to start", vm_id="run-vm")
+
+    monkeypatch.setattr(run, "launch_vm", fail)
+    assert cli.main(_argv("--format", "json", "--append", "kasan.faul=panic", "id")) == 1
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["vm_id"] == "run-vm" and not state["kills"]
+    lint, startup = payload["warnings"]
+    assert "kasan.faul" in lint and startup == note
+    assert captured.err.count(lint) == captured.err.count(note) == 1
+
+
+@pytest.mark.parametrize("mode, ready, alive, status, fate", [
+    (["launch", "--no-wait-ssh"], False, True, 0, None),
+    (["run"], True, True, 0, "reaped"),
+    (["run"], False, True, 124, "stopped (state preserved)"),
+    (["run", "--keep"], False, False, 1, "exited on its own"),
+    (["run", "--keep"], True, True, 0, "running"),
+])
+def test_pending_qmp_warning_respects_who_keeps_the_vm(
+    harness, tmp_path, monkeypatch, capsys, mode, ready, alive, status, fate
+):
+    """Exercise the actual pending-handshake note, not a copy in the launch fake."""
+    install, _ = harness
+    install(ready=ready, alive=alive)
+    monkeypatch.setattr(run, "launch_vm", vm.launch_vm)
+    kernel, disk, key = (tmp_path / name for name in ("kernel", "disk", "key"))
+    for path in (kernel, disk, key):
+        path.touch()
+
+    def spawn(*args, **kwargs):
+        vm.qmp_socket_path("slow-vm").touch()
+        vm.serial_log_path("slow-vm").touch()
+        return SimpleNamespace(pid=6001)
+
+    monkeypatch.setattr(vm.subprocess, "Popen", spawn)
+    monkeypatch.setattr(vm, "proc_pid_start", lambda pid: "1")
+    monkeypatch.setattr(vm, "_validate_qmp_with_retry", lambda *a: (False, None, None, True))
+    argv = [
+        *mode, "--name", "slow-vm", "--format", "json", "--ssh-timeout", "0",
+        "--kernel", str(kernel), "--rootfs", str(disk), "--ssh-key", str(key),
+        "--ssh-port", "10222",
+    ]
+    if mode[0] == "run":
+        argv += ["--", "true"]
+    assert cli.main(argv) == status
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    (note,) = payload["warnings"]
+    assert f"handshake within {vm.QMP_STARTUP_SECONDS:g}s" in note
+    assert captured.err.count(note) == 1
+    if mode[0] == "launch":
+        assert "VM 'slow-vm' is retained" in note
+        assert "qmu status --vm slow-vm" in note and "qmu log --vm slow-vm" in note
+    else:
+        assert payload["vm_state"] == fate
+        assert "retained" not in note and "is alive" not in note
+        assert "qmu status" not in note and "qmu log" not in note
 
 
 def test_json_envelope_on_a_crash_reports_preserved_state(harness, capsys):
