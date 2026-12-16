@@ -213,6 +213,10 @@ qmu compile --vm X poc.c --run -- /tmp/target 1 DATA  # argv for the program
 qmu compile --vm X exploit.c --host --cc 'clang --target=aarch64-linux-gnu'
 ```
 
+For a single dash-leading flag, use `--cflags=-O2`. The source must exist
+on the host even when compiling in the guest. If you supply program arguments
+without `--run`, the error's `hint` gives a corrected command.
+
 Default CFLAGS `-static -lpthread`. `--cflags` is spliced verbatim into the
 remote `gcc` line (guest shell word-splits it, so `\"` reaches gcc as `"`);
 the `--host` path splits it with `shlex`. A define whose value contains a

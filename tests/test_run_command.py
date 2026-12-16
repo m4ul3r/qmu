@@ -367,6 +367,41 @@ def test_unreachable_guest_envelope_matches_launch_timeout_shape(harness, capsys
     assert "--ssh-timeout" in payload["hint"]
 
 
+@pytest.mark.parametrize("fmt", ["text", "json", "ndjson"])
+@pytest.mark.parametrize(("keep", "vm_state"), [
+    (False, "stopped (state preserved)"),
+    (True, "running"),
+    (True, "exited on its own"),
+])
+def test_ssh_readiness_timeout_advice_matches_final_state(
+    harness, monkeypatch, capsys, fmt, keep, vm_state
+):
+    install, state = harness
+    ssh = install(ready=False)
+    # QEMU can exit between the final readiness probe and the --keep check.
+    alive = iter([True, vm_state == "running"])
+    monkeypatch.setattr(run, "instance_alive", lambda inst: next(alive))
+    rc = cli.main(_argv(
+        "--format", fmt, "--ssh-timeout", "0", *(["--keep"] if keep else []), "--", "true"
+    ))
+    captured = capsys.readouterr()
+    assert rc == 124 and not ssh.runs
+    assert state["kills"] == ([] if keep else [False])
+    if fmt == "text":
+        assert not captured.out
+        message = captured.err
+    else:
+        payload = json.loads(captured.out)
+        assert payload["vm_state"] == vm_state and payload["state_preserved"]
+        assert payload["error_type"] == "TimeoutError" and payload["timed_out"] and payload["ssh_error"]
+        message = payload["error"] + " " + payload["hint"]
+    assert vm_state in message
+    assert ("qmu status --vm run-vm" in message) == (vm_state == "running")
+    if vm_state != "running":
+        assert "still be booting" not in message
+        assert "qmu log --vm run-vm" in message
+
+
 WARNING = (
     "[    1.500] ------------[ cut here ]------------\n"
     "[    1.501] WARNING: CPU: 0 PID: 1 at drivers/thing.c:42 thing_init+0x10/0x20\n"

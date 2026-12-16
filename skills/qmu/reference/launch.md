@@ -62,11 +62,11 @@ qmu launch --name X --no-replace -- -no-shutdown           # raw QEMU args only 
 - `--ssh-timeout`: on expiry both `launch` and `run` exit **124** with the
   same envelope (`ok: false`, `timed_out: true`, `ssh_error: true`,
   `error_type: "TimeoutError"`, `error`, `hint`); `launch` retains the VM
-  (`ssh_status: "timeout"`, `qmu status --vm X` still answers), `run` stops it
-  with state preserved. Not exit 4: nothing broke, the guest may still be
-  booting — `qmu log --vm X --tail 50`, `qmu status --vm X`, or relaunch with
-  a longer `--ssh-timeout`. A serial log still empty ~10 s after QEMU started
-  the vCPUs (QMP `running: true`) fails
+  (`ssh_status: "timeout"`). `run` stops it unless given `--keep`. Only a
+  running VM can still finish booting: use `qmu status --vm X` to recheck
+  SSH. For a stopped VM, inspect `qmu log --vm X --tail 50` and allow a
+  longer `--ssh-timeout` on the next run if needed. A serial log still empty
+  ~10 s after QEMU started the vCPUs (QMP `running: true`) fails
   earlier with `ssh_status: "no-console-output"` (exit 4, VM retained), naming
   the expected `console=` for the arch. An sshd that answers and refuses the
   recorded `[ssh] user`/key (`Permission denied`) ends the wait after ~5 s

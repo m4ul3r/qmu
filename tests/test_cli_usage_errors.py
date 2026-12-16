@@ -170,6 +170,24 @@ def test_top_level_version_flag_honors_a_preceding_format(fmt, capsys):
     assert json.loads(out) == {"ok": True, "version": VERSION}
 
 
+@pytest.mark.parametrize("fmt", ["text", "json", "ndjson"])
+@pytest.mark.parametrize("attached", [False, True])
+def test_version_flag_honors_preceding_output_like_subcommand(tmp_path, capsys, fmt, attached):
+    dest = tmp_path / "version result"
+    opts = ["--format", fmt, *([f"--out={dest}"] if attached else ["--out", str(dest)])]
+    code, out, err = _run([*opts, "--version"], capsys)
+    assert code == 0 and not err
+    artifact = dest.read_bytes()
+    assert cli.main(["--format", fmt, "version"]) == 0
+    assert artifact == capsys.readouterr().out.encode()
+    assert cli.main([*opts, "version"]) == 0
+    assert capsys.readouterr().out == out
+    if fmt == "text":
+        assert f"Output written to {dest}" in out
+    else:
+        assert json.loads(out)["artifact_path"] == str(dest)
+
+
 def test_launch_help_documents_no_reboot_and_ssh_timeout_expiry(capsys):
     with pytest.raises(SystemExit) as exc:
         cli.main(["--help"])

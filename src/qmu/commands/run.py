@@ -258,15 +258,12 @@ def _boot_failure_payload(
         )
     # Same shape as `launch --ssh-timeout` expiring (#72): both exit 124 and
     # carry `timed_out`/`error_type: TimeoutError`, so a caller branches once.
-    error = (
-        f"SSH did not become ready within {timeout:g}s; the VM may still be "
-        "booting. VM state retained."
-    )
+    # Only the cleanup decision below tells us whether SSH can be retried.
     return (
         124,
         {
             "ok": False,
-            "error": error,
+            "error": f"SSH did not become ready within {timeout:g}s.",
             "error_type": "TimeoutError",
             "timed_out": True,
             "ssh_error": True,
@@ -274,13 +271,12 @@ def _boot_failure_payload(
             "crash": report,
             "kernel_warning_detected": warned,
             "kernel_warning": report,
-            "hint": f"Guest did not answer SSH within {timeout:g}s and did not "
-                    "panic. Raise --ssh-timeout, or check that the rootfs "
-                    f"starts sshd: qmu log {vm_selector(inst.vm_id)} --tail 200",
+            "hint": "If boot needed longer, increase --ssh-timeout on the next run. "
+                    f"Inspect the retained serial log: qmu log {vm_selector(inst.vm_id)} --tail 200",
         },
         [
             f"VM '{inst.vm_id}' did not become reachable within {timeout:g}s.",
-            f"{warning_line}; the guest may still be booting or may not start sshd.",
+            warning_line,
         ],
     )
 
@@ -437,6 +433,13 @@ def _handle_run(args: argparse.Namespace) -> Result:
             f"VM '{inst.vm_id}' {vm_state}. Serial log: {inst.serial_log}",
             f"Inspect: qmu log {vm} --tail 200, or qmu crash {vm}",
         ]
+        # A timeout waiting for SSH is distinct from a command timeout, and
+        # a terminal panic found at the readiness deadline takes precedence.
+        if outcome == "timeout" and status == 124:
+            data["error"] += f" VM {vm_state}."
+            if running:
+                data["hint"] = f"Recheck SSH readiness: qmu status {vm}"
+                followups.append(data["hint"])
         if not args.keep:
             followups.append(f"Clean up: qmu prune {vm}")
 

@@ -27,7 +27,6 @@ from .instance import QMUError, reset_autoselection
 from .output import release_closed_streams, render_value
 from .qmp import QMPError
 from .ssh import SSHError
-from .version import VERSION
 
 from ._cliutil import (
     Result,
@@ -97,24 +96,20 @@ class _QMUArgumentParser(argparse.ArgumentParser):
 
 
 class _VersionAction(argparse.Action):
-    """`qmu --version`: the same answer as `qmu version`, exit 0.
-
-    Every CLI answers `--version`; here it was an argparse exit 2. Honors a
-    `--format json|ndjson` given before it so the envelope contract holds.
-    """
+    """Dispatch `version` immediately, honoring options parsed before the flag."""
 
     def __init__(self, option_strings, dest=argparse.SUPPRESS, **kwargs):
         super().__init__(option_strings, dest=dest, nargs=0, help=kwargs.get("help"))
 
     def __call__(self, parser, namespace, values, option_string=None):
-        # This action exits during parsing, before a caller can override
-        # the parsed format for ordinary commands.
-        fmt = getattr(namespace, "_managed_format", namespace.format)
-        if fmt == "text":
-            sys.stdout.write(f"qmu {VERSION}\n")
-        else:
-            sys.stdout.write(render_value({"ok": True, "version": VERSION}, fmt))
-        parser.exit(0)
+        # MCP normally overrides both options after parsing. This action
+        # exits early, so apply the same policy before any file can be written.
+        if hasattr(namespace, "_managed_format"):
+            namespace.format = namespace._managed_format
+            namespace.out = None
+        namespace.subcommand = "version"
+        namespace.handler = meta._handle_version
+        parser.exit(run_parsed(namespace))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -142,12 +137,12 @@ def build_parser() -> argparse.ArgumentParser:
             "       budget expired (result unknown, may_have_landed: true)\n"
             "\n"
             "json contract:\n"
-            "  With --format json|ndjson every result is a JSON object carrying\n"
-            "  \"ok\": <bool>. Every error path emits\n"
-            "  {\"ok\": false, \"error\": ..., \"error_type\": ..., \"hint\": ...}\n"
-            "  to stdout — usage errors (exit 2) included, as error_type\n"
-            "  \"UsageError\" with a \"usage\" field. Warnings that also went to\n"
-            "  stderr ride in the envelope as \"warnings\": [...]."
+            '  With --format json|ndjson, branch on the exit code and "ok".\n'
+            '  On failure ("ok": false), read "hint" and check result-specific\n'
+            '  fields such as "exit_code", "matched" or "crash_detected".\n'
+            '  Not every failure has "error" and "error_type". Exceptions do,\n'
+            '  as do usage errors (exit 2, "error_type": "UsageError", with "usage").\n'
+            '  Warnings also sent to stderr appear in "warnings".'
         ),
     )
     # Register --vm/--format/--out on the top-level parser so they may be given
