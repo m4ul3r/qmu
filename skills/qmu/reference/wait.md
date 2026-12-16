@@ -122,9 +122,13 @@ harness guest has console output in this boot and `null` once QEMU has
 exited (never `"unknown"` for an exited VM). Text mode prints the tail under
 `Console tail:` when QEMU exited without a crash — that, or `matched_line`
 from a `--pattern` wait, is the receipt for a successful harness run.
-An in-flight wait keeps the log open: a concurrent clean `kill` can remove
-the file but not the wait's final report or tail. For later `log` or `crash`
-commands, use `kill --no-clean`.
+Both waits keep the original console open. A concurrent clean `kill` can
+remove the file but not the wait's final scan, report or tail. A replacement
+VM with the same name cannot supply a match, even if the daemon starts
+serving the wait after the replacement. If the original log was lost before
+it could be opened, `--pattern` is inconclusive (4); a bare wait can still
+report process exit without a console. For later `log` or `crash` commands,
+use `kill --no-clean`.
 
 | Exit | `reason` | Meaning |
 |---|---|---|
@@ -188,9 +192,15 @@ commands, use `kill --no-clean`.
   crash --vm X` then `qmu kill --vm X`; a `--pattern` crash → `qmu crash
   --vm X` then `qmu kill --vm X` while QEMU runs, `qmu prune --vm X` once it
   has stopped; after a `--pattern` `process_exited`, use `qmu log --vm X --tail 100`
-  then `qmu prune --vm X` **only if logs were kept**. Use `qmu kill --vm X --no-clean`
-  to keep them for later. A `--pattern` `debugger_stop` → `pry wait` and
-  the debugger's resume, then the wait again.
+  then `qmu prune --vm X` **only if logs were kept under the original name**.
+  A `--pattern` `debugger_stop` → `pry wait` and the debugger's resume,
+  then the wait again.
+- **Name reuse:** those recovery commands apply only while the name still
+  identifies the same VM and evidence. If the name changed hands or the
+  evidence disappeared, keep the original verdict and use the wait's own
+  captured output. Do not resume, debug, kill or prune a successor based
+  on this result. A bare wait can still advise how to resume the same VM
+  when its optional console was unavailable from the start.
 - No command prints the profile-sourced unknown-parameter note; `launch`
   keeps it in JSON only. Operator-param warnings still appear on `launch`.
 

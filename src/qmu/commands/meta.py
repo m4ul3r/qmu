@@ -340,10 +340,7 @@ def _resolved_path(config: Any, field_name: str) -> dict[str, Any] | None:
 
 
 def _handle_config_show(args: argparse.Namespace) -> Result:
-    config_path = getattr(args, "config", None)
-    config = resolve_config(
-        config_path_override=Path(config_path) if config_path else None,
-    )
+    config = resolve_config(config_path_override=getattr(args, "config", None))
     sources = config.source_layers()
     paths = {
         "boot.kernel": _resolved_path(config, "kernel"),

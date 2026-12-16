@@ -123,7 +123,16 @@ def _add_run(sub: argparse._SubParsersAction) -> None:
     )
     _add_user_opt(p)
     _add_common_opts(p)
-    p.set_defaults(handler=_handle_run)
+
+    def validate(args: argparse.Namespace) -> None:
+        # Both options may appear in either order, even after COMMAND.
+        if args.no_net and args.ssh_port is None:
+            p.error(
+                "run --no-net requires --ssh-port matching your own NIC's host forward. "
+                "Drop --no-net for automatic SSH, or use launch for a serial-only guest."
+            )
+
+    p.set_defaults(handler=_handle_run, validate_args=validate)
 
 
 def _wait_for_guest(ssh: SSHClient, inst: VMInstance, timeout: float) -> str:

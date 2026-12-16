@@ -231,14 +231,18 @@ def argv_for(spec: ToolSpec, arguments: dict[str, Any]) -> list[str]:
     argv: list[str] = list(spec.path)
     known = {a.dest for a in spec.positionals} | {a.dest for a in spec.options}
     for action in spec.options:
-        value = arguments.get(action.dest)
-        if value is None:
+        if action.dest not in arguments:
             continue
+        value = arguments[action.dest]
         flag = _long_flag(action.option_strings)
         if isinstance(action, argparse._StoreTrueAction):
-            if value:
+            if value is True:
                 argv.append(flag)
-        else:
+            elif value is not False:
+                # Keep even null and empty arrays as one explicit value:
+                # argparse rejects --flag=value before dispatch (#306).
+                argv.append(f"{flag}={value}")
+        elif value is not None:
             argv.extend(f"{flag}={item}" for item in _tokens(value, action))
     for key, value in arguments.items():
         if key not in known and value is not None:

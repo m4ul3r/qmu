@@ -746,7 +746,7 @@ def test_the_guest_compile_step_is_watched_too(wired, monkeypatch, tmp_path, cap
     """A breakpoint on a syscall the login shell makes (`uname`) halts the
     vCPU under gcc; the unwatched 30 s compile budget then expired into a bare
     infra error (exit 4) with no mention of the debugger."""
-    fake = wired()
+    fake = wired(stdout="listing\n", stderr="warning\n")
     calls = _halt_qmp(monkeypatch)
     source = tmp_path / "x.c"
     source.write_text("int main(void){return 0;}\n")
@@ -762,7 +762,21 @@ def test_the_guest_compile_step_is_watched_too(wired, monkeypatch, tmp_path, cap
     assert payload["guest_state"] == "paused"
     assert payload["qemu_status"] == "debug"
     assert payload["command"].startswith("gcc")
+    assert payload["stdout"] == "listing\n" and payload["stderr"] == "warning\n"
     assert "compiled" not in payload
+
+
+def test_interrupted_compiler_output_is_not_program_stdout(wired, monkeypatch, tmp_path, capsysbinary):
+    wired(stdout=GuestText(b"listing\xff\n"), stderr="warning\n")
+    _halt_qmp(monkeypatch)
+    source = tmp_path / "x.c"
+    source.write_text("int main(void){return 0;}\n")
+
+    assert cli.main(["compile", "--run", "--vm", "exec-vm", str(source)]) == 1
+    captured = capsysbinary.readouterr()
+    assert captured.out == b""
+    assert b"listing\xff\nwarning\n" in captured.err
+    assert b"vCPU halted" in captured.err
 
 
 # --- --timeout keeps partial output -----------------------------------------

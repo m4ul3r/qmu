@@ -109,6 +109,9 @@ class VMInstance:
     # the kernel, and unknown-param attribution credits a profile that
     # contributed nothing. Defaulted so older instance JSON still loads.
     cmdline_override: bool = False
+    # Exact profile contribution before --append. Older records and full
+    # overrides have none; cmdline_override distinguishes the latter.
+    profile_cmdline: str | None = None
     # Whether QEMU was launched with `-enable-kvm`. Recorded so a later
     # `qmu gdb` can surface the hardware-watchpoint caveats that apply under KVM
     # (#39) without re-deriving host state that may have changed since launch.

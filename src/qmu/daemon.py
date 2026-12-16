@@ -88,7 +88,6 @@ from .serial import (
     current_boot_offset,
     scan_console_growth,
     scan_for_pattern,
-    serial_log_offset,
 )
 from .ssh import SSHClient
 
@@ -297,6 +296,7 @@ class VMWatch:
     # finishes standalone; the watch itself is already out of `watches`.
     released: bool = False
     # console scan
+    log_id: list[int] | None = None
     epoch_offset: int = 0
     epoch_source: str | None = None
     banners_since_epoch: int = 0
@@ -316,6 +316,18 @@ class VMWatch:
     status_stale: bool = False
     watched_at: float = field(default_factory=time.time)
 
+    def console_size(self) -> int | None:
+        """A watch can outlive its launch's ownership of the log path."""
+        if self.log_id is None:
+            return None
+        try:
+            st = os.stat(self.inst.serial_log)
+        except OSError:
+            return None
+        if st.st_dev != self.log_id[0] or st.st_ino != self.log_id[1]:
+            return None
+        return st.st_size
+
     def state(self) -> dict[str, Any]:
         observed = self.epoch_source == "observed" and self.banners_since_epoch <= 1
         # Busy is what the standalone path reports for the same condition
@@ -329,6 +341,7 @@ class VMWatch:
             "vm_id": self.vm_id,
             "pid": self.inst.pid,
             "launch_id": launch_identity(self.inst),
+            "log_id": self.log_id,
             "running": None if busy else self.running,
             "qemu_status": "unknown" if busy else self.qemu_status,
             "qmp_busy": busy,
@@ -522,14 +535,13 @@ class Daemon:
         watch = VMWatch(vm_id=vm_id, inst=inst)
         watch.epoch_offset = inst.guest_epoch_serial_offset or 0
         watch.epoch_source = inst.guest_epoch_source
-        watch.boot_offset = current_boot_offset(inst.serial_log, watch.epoch_offset)
-        # Banners between the recorded epoch and the boot boundary tell whether
-        # that epoch still describes the current boot (none or one: yes; more:
-        # an unwitnessed reboot). The boundary's own banner is counted by the
-        # first scan, which starts exactly there.
-        watch.banners_since_epoch = count_boot_banners(
-            inst.serial_log, start_offset=watch.epoch_offset, end_offset=watch.boot_offset
-        )
+        with SerialTail(inst.serial_log).follow(lambda: instance_alive(inst), optional=True) as log:
+            watch.log_id = log.log_id()
+            watch.boot_offset = current_boot_offset(log, watch.epoch_offset)
+            # The first scan counts the banner at the boundary itself.
+            watch.banners_since_epoch = count_boot_banners(
+                log, start_offset=watch.epoch_offset, end_offset=watch.boot_offset
+            )
         watch.scanned = watch.boot_offset
         qmp = _EventQMP(
             inst.qmp_socket,
@@ -604,7 +616,7 @@ class Daemon:
             watch = self.watches.get(vm_id)
             if watch is None or watch.exited or launch_identity(watch.inst) != launch_id:
                 return {"watched": False, "vm_id": vm_id}
-        size = serial_log_offset(watch.inst.serial_log)
+        size = watch.console_size() or 0
         with self.cond:
             adopted = watch.epoch_offset < offset <= size
             if adopted:
@@ -658,7 +670,7 @@ class Daemon:
         with self.cond:
             self._record_event(watch, name, data)
             if name == "RESET":
-                self._advance_epoch(watch, serial_log_offset(watch.inst.serial_log))
+                self._advance_epoch(watch, watch.console_size() or 0)
                 watch.running = True
                 watch.qemu_status = "running"
                 watch.status_stale = False
@@ -762,17 +774,24 @@ class Daemon:
 
     def _scan(self, watch: VMWatch) -> None:
         """One incremental console scan for `watch`; notifies on growth."""
-        size = serial_log_offset(watch.inst.serial_log)
-        if size == watch.log_size:
+        size = watch.console_size()
+        if size is None or size == watch.log_size:
             return
         scanned_from = watch.scanned
-        scanned, banner, panicked = scan_console_growth(
-            watch.inst.serial_log, scanned=scanned_from, boot_offset=watch.boot_offset
-        )
-        shrank = banner < watch.boot_offset or scanned < scanned_from
-        new_banners = 0 if shrank else count_boot_banners(
-            watch.inst.serial_log, start_offset=scanned_from, end_offset=scanned
-        )
+        # Recheck the descriptor: a launch can replace the file between
+        # stat and open, before the supervisor notices the old PID's exit.
+        with SerialTail(watch.inst.serial_log).follow(
+            lambda: instance_alive(watch.inst), optional=True
+        ) as log:
+            if log.log_id() != watch.log_id:
+                return
+            scanned, banner, panicked = scan_console_growth(
+                log, scanned=scanned_from, boot_offset=watch.boot_offset
+            )
+            shrank = banner < watch.boot_offset or scanned < scanned_from
+            new_banners = count_boot_banners(
+                log, start_offset=0 if shrank else scanned_from, end_offset=scanned
+            )
         with self.cond:
             if watch.scanned != scanned_from:
                 # An epoch moved past these bytes while they were read
@@ -783,9 +802,7 @@ class Daemon:
             if shrank:
                 # The log shrank: a new log generation, nothing observed
                 # about it yet.
-                watch.banners_since_epoch = count_boot_banners(
-                    watch.inst.serial_log, start_offset=0, end_offset=scanned
-                )
+                watch.banners_since_epoch = new_banners
                 watch.epoch_offset = 0
                 watch.epoch_source = None
             else:
@@ -938,6 +955,7 @@ class Daemon:
         vm_id: str,
         *,
         launch_id: list[Any],
+        log_id: list[int] | None,
         timeout: float | None,
         pattern: str | None,
         start_offset: int | None,
@@ -947,7 +965,8 @@ class Daemon:
             watch = self.watches.get(vm_id)
         # The client pinned its own log before subscribing. If the name was
         # handed off in between, only that client can finish the original wait.
-        if watch is None or launch_identity(watch.inst) != launch_id:
+        if (watch is None or launch_identity(watch.inst) != launch_id
+                or (log_id is not None and watch.log_id != log_id)):
             return {"reason": "replaced"}
         start = time.monotonic()
         deadline = start + timeout if timeout is not None else None
@@ -990,6 +1009,10 @@ class Daemon:
         tail = SerialTail(watch.inst.serial_log, offset=scan_from)
         try:
             with tail.follow(lambda: not watch.exited and instance_alive(watch.inst)):
+                # Even an exited watch is cached for a minute. A launch
+                # with the daemon off can already be writing under its name.
+                if tail.log_id() != log_id:
+                    return {"reason": "replaced"}
                 return self._wait_pattern(
                     session, watch, start, deadline, pending_event, stream, progress,
                     pattern=pattern, tail=tail, ignore_crash=ignore_crash,
@@ -1298,6 +1321,7 @@ class _ClientSession(threading.Thread):
             return daemon.op_wait(
                 self, request_id, vm_id,
                 launch_id=request.get("launch_id"),
+                log_id=request.get("log_id"),
                 timeout=float(timeout) if isinstance(timeout, (int, float)) else None,
                 pattern=request.get("pattern") if isinstance(request.get("pattern"), str) else None,
                 start_offset=int(start_offset) if isinstance(start_offset, int) else None,

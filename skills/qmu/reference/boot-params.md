@@ -66,6 +66,9 @@ Three deliberate exclusions keep the warning worth reading:
 JSON keeps the same split: `unknown_kernel_params_by_source.operator` is the
 key to gate a script on — `unknown_kernel_params` stays as the flat list for
 back-compat, but it includes the perpetual profile noise.
+`wait` uses the profile recorded at launch, even from another project or
+after an alternate `--config` was removed. Older records without the profile
+command line use the current configuration for this attribution.
 
 **Dotted params are a blind spot.** The kernel routes `foo.bar=x` to the
 module-param path, so a dotted param never appears in that unknown-parameter

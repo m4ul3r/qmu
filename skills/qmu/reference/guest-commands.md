@@ -177,6 +177,9 @@ command (and `run`'s boot failure) also keeps the older `kernel_warning` /
 values). `--harness`/`--no-wait-ssh` are exit 2: `--harness is not accepted:
 run executes a guest command over SSH; for boot-and-die kernels use launch
 --harness + wait + crash`.
+`run --no-net` requires a matching `--ssh-port` for your manual NIC;
+omitting the port is a usage error (exit 2) before boot. Use `launch --no-net`
+for a guest without SSH.
 
 | Exit | Meaning |
 |---|---|
@@ -224,8 +227,10 @@ qmu compile --vm X exploit.c --host --cc 'clang --target=aarch64-linux-gnu'
 ```
 
 For a single dash-leading flag, use `--cflags=-O2`. The source must exist
-on the host even when compiling in the guest. If you supply program arguments
-without `--run`, the error's `hint` gives a corrected command.
+on the host even when compiling in the guest. For a dash-leading filename,
+use `qmu compile --vm X --run ./-flags.c` or
+`qmu compile --vm X --run -- -flags.c` (also with `--host`). If you supply
+program arguments without `--run`, the error's `hint` gives a corrected command.
 
 Default CFLAGS `-static -lpthread`. `--cflags` is spliced verbatim into the
 remote `gcc` line (guest shell word-splits it, so `\"` reaches gcc as `"`);
@@ -248,7 +253,10 @@ answering SSH …` when it is). A report the run provoked is `crash_detected`/
 `--run` likewise keeps `run_exit: null` with the partial streams
 (`run_stdout_lossy` when bytes were replaced). Text mode prints `Compiled and
 ran X:` on stderr and the run's stdout on stdout, byte-exact and streamed as
-the program writes it (compile diagnostics are not streamed).
+the program writes it. If compilation fails, both compiler streams go to
+stderr in text mode; stdout stays empty, or `--out` writes a zero-byte
+program file and prints its pointer. JSON keeps `compile_exit`,
+`compile_stdout` and `compile_stderr` separate from the run fields.
 
 After **any** suspected panic, including a bare `[exit code: 255]`, confirm
 with `qmu crash --vm X`. A `panic=N` guest reboots instead of staying down;
@@ -261,6 +269,7 @@ boot.
 qmu push --vm X exploit.c                  # → /root/
 qmu push --vm X exploit.c /tmp/exploit.c   # destination file name
 qmu push --vm X exploit.c /tmp/            # trailing / = into that directory
+qmu push --vm X -- -dash /tmp/            # same local file as ./-dash
 qmu pull --vm X /root/output.txt           # → CWD
 qmu pull --vm X /root/output.txt ./results/
 qmu pull --vm X '/tmp/run[1].bin' ./results/ --format json --out receipt.json

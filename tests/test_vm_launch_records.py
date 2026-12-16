@@ -29,7 +29,7 @@ from pathlib import Path
 import pytest
 
 from qmu import cli, vm as vm_module
-from qmu.config import QMUConfig
+from qmu.config import QMUConfig, resolve_config
 from qmu.instance import QMUError, load_instance
 from qmu.paths import instance_json_path, qemu_log_path, qmp_socket_path, serial_log_path
 from qmu.vm import launch_vm
@@ -93,10 +93,9 @@ def _config(boot_files) -> QMUConfig:
 
 
 @pytest.fixture
-def healthy_qemu(monkeypatch):
-    """Popen/QMP doubles for a launch that commits; records the argv used."""
+def qemu_argv(monkeypatch):
+    """Popen/QMP doubles for a launch that commits, with the real allocator."""
     spawned: list[list[str]] = []
-    allocated: list[int] = []
 
     def fake_popen(cmd, **kwargs):
         spawned.append(list(cmd))
@@ -106,15 +105,22 @@ def healthy_qemu(monkeypatch):
         qmp_socket_path(vm_id).write_text("sock")
         return FakeProcess(pid=4242)
 
+    monkeypatch.setattr(vm_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(vm_module, "proc_pid_start", lambda pid: f"start-{pid}")
+    monkeypatch.setattr(vm_module, "QMPClient", FakeQMP)
+    return spawned
+
+
+@pytest.fixture
+def healthy_qemu(monkeypatch, qemu_argv):
+    allocated: list[int] = []
+
     def fake_find_free_port(start, max_tries=100, exclude=()):
         allocated.append(start)
         return start + 5
 
-    monkeypatch.setattr(vm_module.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(vm_module, "find_free_port", fake_find_free_port)
-    monkeypatch.setattr(vm_module, "proc_pid_start", lambda pid: f"start-{pid}")
-    monkeypatch.setattr(vm_module, "QMPClient", FakeQMP)
-    return {"spawned": spawned, "allocated": allocated}
+    return {"spawned": qemu_argv, "allocated": allocated}
 
 
 @pytest.mark.parametrize("generated", [False, True])
@@ -181,6 +187,41 @@ def test_launch_rechecks_metadata_after_the_callback(boot_files, healthy_qemu):
     assert healthy_qemu["spawned"] == []
 
 
+@pytest.mark.parametrize("override", [False, True])
+def test_retained_wait_uses_the_launch_profile_not_the_current_project(
+    boot_files, healthy_qemu, tmp_path, monkeypatch, capsys, override
+):
+    profile = "console=ttyS0 inherited=71"
+    alternate = tmp_path / "alternate.toml"
+    alternate.write_text(f'[profiles.special]\ncmdline = "{profile}"\n')
+    argv = [
+        "launch", "--name", "origin", "--no-replace", "--harness",
+        "--kernel", str(boot_files["kernel"]), "--config", str(alternate),
+        "--profile", "special", "--append", "appended=73",
+    ]
+    if override:
+        argv += ["--cmdline", profile]
+    assert cli.main(argv) == 0
+    capsys.readouterr()
+    serial_log_path("origin").write_text(
+        '[ 0.1] Unknown kernel command line parameters "inherited=71 appended=73", '
+        'will be passed to user space.\nREADY\n'
+    )
+    alternate.unlink()
+    monkeypatch.chdir(tmp_path)
+    # The same profile name now credits exactly the wrong parameter.
+    (tmp_path / "qmu.toml").write_text('[profiles.special]\ncmdline = "appended=73"\n')
+    for extra in ([], ["--pattern", "READY"]):
+        assert cli.main(["--format", "json", "wait", "--vm", "origin", "--timeout", "0", *extra]) == 0
+        captured = capsys.readouterr()
+        assert json.loads(captured.out)["unknown_kernel_params_by_source"] == {
+            "operator": ["inherited=71", "appended=73"] if override else ["appended=73"],
+            "profile": [] if override else ["inherited=71"],
+        }
+        assert "appended=73" in captured.err
+        assert ("inherited=71" in captured.err) == override
+
+
 # ---------------------------------------------------------------------------
 # --no-net never records an SSH port qmu did not bind
 # ---------------------------------------------------------------------------
@@ -234,6 +275,113 @@ def test_networked_launch_still_allocates_an_ssh_port(boot_files, healthy_qemu):
 
     assert inst.ssh_port == 10021 + 5
     assert healthy_qemu["allocated"] == [10021]
+
+
+@pytest.mark.parametrize("via_cli", [False, True])
+@pytest.mark.parametrize("pinned_first", [False, True])
+def test_launch_reserves_pinned_forwards_before_all_auto_ports(
+    boot_files, qemu_argv, monkeypatch, capsys, tmp_path, via_cli, pinned_first
+):
+    monkeypatch.chdir(tmp_path)
+    probes = []
+    monkeypatch.setattr(socket.socket, "bind", lambda sock, addr: probes.append(addr))
+    specs = ["80", "0.0.0.0:26451:81", "26453:82", "26455:83"]
+    expected = [
+        ("127.0.0.1", 26456, 80), ("0.0.0.0", 26451, 81),
+        ("127.0.0.1", 26453, 82), ("127.0.0.1", 26455, 83),
+    ]
+    if pinned_first:
+        specs.reverse()
+        expected.reverse()
+    # An overriding flag list must also be usable to bypass duplicate config pins.
+    configured = ["26451:80", "26451:81"] if via_cli else specs
+    (tmp_path / "qmu.toml").write_text(
+        '[boot]\nkernel = "bzImage"\n[drive]\nrootfs = "rootfs.img"\n'
+        '[ssh]\nkey = "id_ed25519"\nport_start = 26451\n[gdb]\nport_start = 26453\n'
+        f'[machine]\nforwards = {json.dumps(configured)}\n'
+    )
+    argv = ["launch", "--name", "fwd", "--no-replace", "--no-wait-ssh", "--gdb"]
+    if via_cli:
+        for spec in specs:
+            argv.extend(["--forward", spec])
+    assert cli.main(["--format", "json", *argv]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ssh_port"] == 26452 and payload["gdb_port"] == 26454
+    assert payload["forwards"] == load_instance("fwd").forwards == [
+        {"host": host, "host_port": port, "guest_port": guest} for host, port, guest in expected
+    ]
+    cmd, = qemu_argv
+    assert cmd[cmd.index("-netdev") + 1].split(",hostfwd=")[1:] == [
+        "tcp:127.0.0.1:26452-:22", *(f"tcp:{h}:{p}-:{g}" for h, p, g in expected)
+    ]
+    assert ("0.0.0.0", 26451) in probes
+
+
+@pytest.mark.parametrize("options, ssh, mappings", [
+    (["--ssh-port", "1"], 1, [(65534, 80), (65535, 81)]),
+    (["--forward", "65534:82"], 65535, [(65534, 82)]),
+])
+def test_launch_can_override_an_exhausted_forward_range(
+    boot_files, qemu_argv, monkeypatch, tmp_path, capsys, options, ssh, mappings
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "qmu.toml").write_text(
+        '[boot]\nkernel = "bzImage"\n[drive]\nrootfs = "rootfs.img"\n'
+        '[ssh]\nkey = "id_ed25519"\nport_start = 65535\n'
+        '[machine]\nforwards = ["65534:80", "81"]\n'
+    )
+    probes = []
+    monkeypatch.setattr(socket.socket, "bind", lambda sock, addr: probes.append(addr[1]))
+    argv = ["--format", "json", "launch", "--name", "edge", "--no-wait-ssh", *options]
+    assert cli.main(argv) == 0
+    assert probes == [65534, 65535]
+    payload = json.loads(capsys.readouterr().out)
+    inst = load_instance("edge")
+    assert payload["ssh_port"] == inst.ssh_port == ssh
+    assert payload["forwards"] == inst.forwards
+    assert [(f["host_port"], f["guest_port"]) for f in inst.forwards] == mappings
+    cmd, = qemu_argv
+    assert cmd[cmd.index("-netdev") + 1].split(",hostfwd=")[1:] == [
+        f"tcp:127.0.0.1:{ssh}-:22", *(f"tcp:127.0.0.1:{h}-:{g}" for h, g in mappings)
+    ]
+
+
+def test_impossible_forwards_spare_the_old_vm_and_allow_cleanup(
+    boot_files, monkeypatch, tmp_path, capsys
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "qmu.toml").write_text(
+        '[drive]\nrootfs = "rootfs.img"\n[ssh]\nkey = "id_ed25519"\nport_start = 65535\n'
+        '[machine]\nforwards = ["65535:80", "81"]\n'
+    )
+    log = serial_log_path("edge")
+    log.parent.mkdir(exist_ok=True, parents=True)
+    log.write_text("retained console")
+    with pytest.raises(QMUError, match="65535-65535"):
+        launch_vm(
+            config=resolve_config(), kernel=str(boot_files["kernel"]), name="edge",
+            before_start=lambda _: pytest.fail("replaced before checking capacity"),
+        )
+    assert log.read_text() == "retained console"
+    assert cli.main(["--format", "json", "prune", "--vm", "edge"]) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] and not log.exists()
+
+
+@pytest.mark.parametrize("claim", ["ssh", "gdb", "live"])
+def test_pinned_forward_cannot_displace_explicit_or_live_claims(
+    boot_files, healthy_qemu, monkeypatch, claim
+):
+    config = _config(boot_files)
+    config.forwards = ["80", "26451:81"]
+    if claim == "live":
+        monkeypatch.setattr(vm_module, "_recorded_ports", lambda: {26451})
+    with pytest.raises(QMUError, match="26451.*collides"):
+        launch_vm(
+            config=config, kernel=str(boot_files["kernel"]), name="claimed",
+            ssh_port=26451 if claim == "ssh" else None,
+            gdb=True, gdb_port=26451 if claim == "gdb" else None,
+        )
+    assert not healthy_qemu["spawned"]
 
 
 # ---------------------------------------------------------------------------
@@ -317,6 +465,7 @@ def test_cli_harness_overrides_keep_their_provenance(
     assert payload["cmdline"] == "quiet"
     inst = load_instance("override")
     assert inst.cmdline_override and inst.rootfs is None and inst.ssh_key is None
+    assert inst.profile_cmdline is None
     cmd = healthy_qemu["spawned"][0]
     assert ("file=disk,format=raw" in cmd) is drive
 
@@ -463,7 +612,9 @@ def test_missing_rootfs_and_key_errors_name_resolved_path_and_source(tmp_path):
         (["launch"], [65535]),
         (["run", "--", "true"], [65535]),
         (["launch", "--gdb"], [65535]),
-        (["launch", "--forward", "80"], [65535]),
+        (["launch", "--forward", "80"], []),  # impossible even before probing
+        (["launch", "--ssh-port", "65535", "--forward", "80"], []),
+        (["launch", "--ssh-port", "1", "--gdb-port", "65535", "--forward", "80"], []),
         (["launch", "--ssh-port", "65535", "--gdb"], []),
         (["launch", "--gdb", "--gdb-port", "65535"], []),
     ],
@@ -480,9 +631,9 @@ def test_last_port_busy_or_claimed_is_operational_exhaustion(
 
     def bind(sock, address):
         attempted.append(address[1])
-        # With GDB or a forward, SSH gets the port and the second
-        # allocation must see that claim even before QEMU has bound it.
-        if "--gdb" not in argv and "--forward" not in argv:
+        # With GDB, SSH gets the port and the second allocation must see
+        # that claim even before QEMU has bound it.
+        if "--gdb" not in argv:
             raise OSError("Address already in use")
 
     monkeypatch.setattr(socket.socket, "bind", bind)

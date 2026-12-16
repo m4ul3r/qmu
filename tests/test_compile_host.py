@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import shlex
+import subprocess
 import sys
 
 import pytest
@@ -27,7 +28,7 @@ import pytest
 from qmu import cli
 from qmu.commands import guest
 from qmu.instance import QMUError, VMInstance
-from qmu.ssh import SSHAborted, SSHError
+from qmu.ssh import SSHAborted, SSHClient, SSHError
 
 
 def _fake_instance(serial_log: str, arch: str | None = "x86_64") -> VMInstance:
@@ -162,6 +163,58 @@ def test_guest_path_still_pushes_source_and_compiles_in_guest(wired, source):
     assert ssh.runs[0].startswith("gcc ")
 
 
+@pytest.mark.parametrize("mode", ["push", "guest", "host"])
+@pytest.mark.parametrize("separator", [False, True])
+def test_dash_leading_local_operands(monkeypatch, wired, tmp_path, capsys, mode, separator):
+    """Exercise both CLI spellings through scp argv and the actual host compiler."""
+    monkeypatch.chdir(tmp_path)
+    name = "-Jo's flags.c"
+    source = tmp_path / name
+    source.write_text("int main(void) { return 0; }\n")
+    install, _ = wired
+    ssh = install()
+    client = SSHClient(port=10022, key_path="/tmp/test-key")
+    transfers = []
+
+    def scp(cmd, **kwargs):
+        transfers.append(cmd[-2:])
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(client, "_scp", scp)
+    monkeypatch.setattr(ssh, "push", client.push)
+    operands = ["--", name] if separator else ["./" + name]
+    # A dash-leading program argument also needs -- unless the source
+    # already followed it.
+    program_args = ["-arg"] if separator else ["--", "-arg"]
+    if mode == "push":
+        argv = ["push", *operands, "/tmp/"]
+    else:
+        argv = ["compile", "--run", "--cflags=-O0"]
+        if mode == "host":
+            argv += ["--host", "--cc=cc"]
+        argv += [*operands, *program_args]
+
+    rc = cli.main(["--format", "json", *argv])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0, payload
+    [(local, remote)] = transfers
+    assert not local.startswith("-")
+    if mode != "host":
+        assert source.samefile(local)
+    if mode == "push":
+        assert remote == "root@localhost:/tmp/"
+        assert payload["local"] == operands[-1]
+    else:
+        remote_bin = f"/root/{source.stem}"
+        if mode == "host":
+            assert remote == f"root@localhost:{remote_bin}"
+            assert source.samefile(shlex.split(payload["compile_cmd"])[-1])
+        else:
+            assert remote == f"root@localhost:/root/{name}"
+            assert shlex.split(ssh.runs[0])[-2:] == [remote_bin, f"/root/{name}"]
+        assert shlex.split(ssh.runs[-1]) == [remote_bin, "-arg"]
+
+
 @pytest.mark.parametrize(
     "argv,expected",
     [(["compile", "--host"], "host"), (["compile"], "guest")],
@@ -240,28 +293,45 @@ def test_cc_flag_is_honored_by_the_guest_compile_too(wired, source, capsys):
 
 # --- failure paths ---------------------------------------------------------
 
-def test_host_compile_failure_is_exit_1_with_the_ordinary_envelope(
-    monkeypatch, wired, source, capsys
+@pytest.mark.parametrize("host", [False, True])
+@pytest.mark.parametrize("mode", ["compile", "run", "out", "json", "ndjson"])
+def test_compile_failure_keeps_both_diagnostics_out_of_program_output(
+    monkeypatch, wired, source, capsys, tmp_path, host, mode
 ):
-    install, _state = wired
-    ssh = install()
-    monkeypatch.setattr(guest, "resolve_host_cc", lambda arch, override: ["cc"])
-    monkeypatch.setattr(
-        guest,
-        "host_compile",
-        lambda src, out, cflags, cc, timeout=120.0: (
-            1, "", "exploit.c:1:1: error: nope", ["cc"]
-        ),
-    )
+    install, _ = wired
+    failure = (7, "compiler listing", "exploit.c:1:1: error: nope\n")
+    ssh = install(run_results=[failure])
+    argv = ["compile", str(source)]
+    if host:
+        argv.append("--host")
+        monkeypatch.setattr(guest, "resolve_host_cc", lambda arch, override: ["cc"])
+        monkeypatch.setattr(guest, "host_compile", lambda *args: (*failure, ["cc"]))
+    if mode != "compile":
+        argv.append("--run")
+    if mode == "out":
+        dest = tmp_path / "program.bin"
+        dest.write_bytes(b"stale output")
+        argv += ["--out", str(dest)]
+    if mode in ("json", "ndjson"):
+        argv += ["--format", mode]
 
-    rc = cli.main(["compile", "--host", str(source)])
-
-    assert rc == 1
-    out = capsys.readouterr().out
-    assert "Compilation failed on the host" in out
-    assert "error: nope" in out
-    # Nothing was delivered to the guest.
-    assert ssh.pushes == []
+    assert cli.main(argv) == 1
+    captured = capsys.readouterr()
+    assert len(ssh.runs) == len(ssh.pushes) == (0 if host else 1)
+    if mode in ("json", "ndjson"):
+        assert captured.err == ""
+        payload = json.loads(captured.out)
+        assert payload["ok"] is False and "run_exit" not in payload
+        assert payload["compiled_on"] == ("host" if host else "guest")
+        assert (payload["compile_exit"], payload["compile_stdout"], payload["compile_stderr"]) == failure
+    else:
+        where = "on the host" if host else "in the guest"
+        assert captured.err == f"Compilation failed {where}:\n{failure[1]}\n{failure[2]}"
+        if mode == "out":
+            assert dest.read_bytes() == b""
+            assert captured.out == f"[qmu] Output written to {dest} (0 bytes, failed)\n"
+        else:
+            assert captured.out == ""
 
 
 def test_missing_toolchain_is_an_operational_error_not_a_traceback(
@@ -288,6 +358,9 @@ def test_chmod_failure_is_reported_as_a_compile_failure(
     with an error that points at the guest instead of at the transfer."""
     install, _state = wired
     install(run_results=[(1, "", "chmod: Read-only file system")])
+    monkeypatch.setattr(
+        guest, "host_compile", lambda *args: (0, "", "compiler warning\n", ["cc"])
+    )
 
     rc = cli.main(["compile", "--host", "--format", "json", str(source)])
 
@@ -295,6 +368,7 @@ def test_chmod_failure_is_reported_as_a_compile_failure(
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is False
     assert payload["compile_exit"] == 1
+    assert "compiler warning" in payload["compile_stderr"]
     assert "could not make it executable" in payload["compile_stderr"]
 
 
@@ -358,6 +432,17 @@ def test_scp_transport_failure_during_delivery_is_classified(wired, source, caps
     assert rc == 3
     payload = json.loads(capsys.readouterr().out)
     assert payload["crash_detected"] is True
+
+
+@pytest.mark.parametrize("host", [False, True])
+def test_failed_compile_transfer_keeps_program_stdout_empty(wired, source, capsys, host):
+    install, _ = wired
+    install(push_raises=SSHAborted("transfer aborted"), append_on_run=PANIC)
+    args = ["--host"] if host else []
+    assert cli.main(["compile", "--run", *args, str(source)]) == 3
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Kernel panic - not syncing" in captured.err
 
 
 def test_non_transport_scp_failure_still_surfaces_as_infra(wired, source):

@@ -847,8 +847,13 @@ class SSHClient:
                 "directory (archive it first, e.g. tar)",
                 hint=f"tar czf <archive>.tgz -C {shlex.quote(local_path)} . ; then push the archive",
             )
+        # Path("./-file") drops the ./ that keeps scp from parsing an option.
+        # Keep the caller's spelling; a bare name after qmu's -- needs ./ too.
+        operand = os.fspath(local_path)
+        if operand.startswith("-"):
+            operand = "./" + operand
         self._transfer(
-            [str(local), f"{self._target()}:{remote_path}"],
+            [operand, f"{self._target()}:{remote_path}"],
             operation="push",
             remote_path=remote_path,
             direction=f"{local_path} -> {remote_path}",

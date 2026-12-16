@@ -280,6 +280,9 @@ def test_stopped_wait_requires_terminal_evidence_for_exit_three(
     assert payload["matched"] is False
     assert payload["reason"] == "process_exited"
     assert "BUG: KASAN:" in payload["crash"]
+    if terminal:
+        assert f"qmu crash --vm {VM}" in payload["hint"]
+        assert f"qmu prune --vm {VM}" in payload["hint"] and "qmu kill" not in payload["hint"]
     assert serial.read_text() == content
 
 
@@ -4194,6 +4197,7 @@ def test_bare_wait_agrees_with_status_that_the_guest_panicked(
     fmt, cache, monkeypatch, capsys
 ):
     inst = _vm_with_log(cache, VM, "[ 0.0] Linux version 6.12.0 (x) #1\n" + TERMINAL_PANIC)
+    save_instance(inst)
     _qmp(monkeypatch, True)
     _register_running(monkeypatch, inst)
     monkeypatch.setattr(lifecycle, "instance_alive", lambda i: True)
@@ -4246,7 +4250,7 @@ def _wait_owner(monkeypatch, owner):
         _qmp(monkeypatch, True)
         monkeypatch.setattr(lifecycle.daemon_client, "mark_released", lambda vm_id: None)
 
-        def released(args, inst, *, pattern=None, start_offset=None, warnings=None):
+        def released(args, inst, *, pattern=None, start_offset=None, log_id=None):
             raise lifecycle._WaitReleased(
                 f"[qmu] Note: the daemon released VM '{inst.vm_id}' mid-wait (an "
                 "explicit unwatch or a daemon shutdown); the wait finished "
@@ -4260,7 +4264,7 @@ def _wait_owner(monkeypatch, owner):
         lambda inst: pytest.fail("opened QMP while the daemon serves the VM"),
     )
 
-    def exited(args, inst, *, pattern=None, start_offset=None, warnings=None):
+    def exited(args, inst, *, pattern=None, start_offset=None, log_id=None):
         if pattern is None:
             return {
                 "stopped": True, "reason": "process_exited", "elapsed": 0.7,
@@ -4276,12 +4280,158 @@ def _wait_owner(monkeypatch, owner):
     monkeypatch.setattr(lifecycle, "_daemon_wait_request", exited)
 
 
+@pytest.mark.parametrize("fmt", ["text", "json", "ndjson"])
+def test_wait_advice_does_not_point_to_the_successor_that_prune_sees(
+    cache, monkeypatch, capsys, fmt
+):
+    first = _vm_with_log(cache, VM, "first boot\n")
+    instance_mod.save_instance(first)
+    _decoy_running(monkeypatch)
+    monkeypatch.setattr(lifecycle, "find_orphan_qemus", lambda: [])
+    monkeypatch.setattr(instance_mod, "find_orphan_qemus", lambda: [])
+    monkeypatch.setattr(lifecycle, "_daemon_state", lambda inst: {})
+
+    def handoff(*args, **kwargs):
+        instance_mod.remove_instance(VM)
+        successor = _vm_with_log(cache, VM, "SECOND\n")
+        successor.pid = 0
+        instance_mod.save_instance(successor)
+        return {"reason": "process_exited", "exited": True}
+
+    monkeypatch.setattr(lifecycle, "_daemon_wait_request", handoff)
+    assert cli.main(["--format", fmt, "wait", "--vm", VM, "--pattern", "SECOND"]) == 1
+    out = capsys.readouterr().out
+    advice = out if fmt == "text" else json.loads(out)["hint"]
+    assert "original" in advice and "qmu prune" not in advice and "qmu log" not in advice
+    assert cli.main(["log", "--vm", VM]) == 0
+    assert capsys.readouterr().out.strip() == "SECOND"
+    assert cli.main(["--format", "json", "prune", "--vm", VM, "--dry-run"]) == 0
+    assert json.loads(capsys.readouterr().out)["would_prune"] == [VM]
+
+
+@pytest.mark.parametrize("pattern", [False, True])
+def test_replacement_before_the_first_wait_open_is_not_evidence(
+    cache, monkeypatch, capsys, pattern
+):
+    first = _vm_with_log(cache, VM, "first boot\n")
+    first.pid = 0
+    save_instance(first)
+    _decoy_running(monkeypatch)
+    monkeypatch.setattr(lifecycle, "find_orphan_qemus", lambda: [])
+
+    def select_then_replace(*args, **kwargs):
+        info = classify_vm(*args, **kwargs)
+        instance_mod.remove_instance(VM)
+        second = _vm_with_log(cache, VM, "SECOND\n" + TERMINAL_PANIC)
+        second.pid = 0
+        second.started_at = "later"
+        save_instance(second)
+        return info
+
+    monkeypatch.setattr(lifecycle, "classify_vm", select_then_replace)
+    extra = ["--pattern", "SECOND"] if pattern else []
+    rc = cli.main(["--format", "json", "wait", "--vm", VM, "--timeout", "0", *extra])
+    payload = json.loads(capsys.readouterr().out)
+    if pattern:
+        assert rc == 4 and payload["inconclusive"] and "matched" not in payload
+    else:
+        assert rc == 0 and payload["reason"] == "already_stopped"
+        assert payload["console_tail"] == [] and not payload["crash"]
+    assert instance_mod.load_instance(VM).started_at == "later"
+
+
+@pytest.mark.parametrize("fmt", ["text", "json"])
+@pytest.mark.parametrize("owner", ["daemon", "standalone"])
+@pytest.mark.parametrize("pattern,status", [
+    (False, "running"), (False, "restore-vm"), (False, "panic"),
+    (True, "running"), (True, "paused"), (True, "restore-vm"), (True, "debug"), (True, "panic"),
+])
+def test_wait_keeps_the_observation_but_never_recovers_a_namesake(
+    cache, monkeypatch, capsys, fmt, owner, pattern, status
+):
+    """The name moves after the last observation but before the result is built."""
+    from dataclasses import replace
+
+    panic = status == "panic"
+    first = _vm_with_log(cache, VM, "FIRST\n" + (TERMINAL_PANIC if panic else ""))
+    if status == "debug":
+        first.gdb_port = 1234
+    save_instance(first)
+    decoy = _decoy_running(monkeypatch)
+    monkeypatch.setattr(instance_mod, "list_instances", lambda: [instance_mod.load_instance(VM), decoy])
+    monkeypatch.setattr(lifecycle, "find_orphan_qemus", lambda: [])
+    monkeypatch.setattr(lifecycle, "instance_alive", lambda inst: inst == first)
+    monkeypatch.setattr(lifecycle, "_CRASH_SETTLE_MAX", 0)
+    reason = ("crash" if pattern else "terminal_panic") if panic else (
+        "debugger_stop" if status == "debug" else "timeout"
+    )
+
+    def reuse():
+        # A restore failure must not suggest killing a new VM even when
+        # the inode happens to be unchanged. A different console must not
+        # change A's timeout classification to B's panic either.
+        if status != "restore-vm":
+            instance_mod.remove_instance(VM)
+            Path(first.serial_log).write_text("SECOND\nKernel panic - not syncing: B-only\n")
+        second = replace(first, started_at="next launch")
+        save_instance(second)
+        monkeypatch.setattr(lifecycle, "instance_alive", lambda inst: inst == second)
+
+    if owner == "daemon":
+        def reply(*args, **kwargs):
+            reuse()
+            return {"reason": reason, "qemu_status": status, "running": status == "running",
+                    "terminal_panic_seen": panic}
+
+        monkeypatch.setattr(lifecycle, "_daemon_state", lambda inst: {})
+        monkeypatch.setattr(lifecycle, "_daemon_wait_request", reply)
+    elif panic:
+        monkeypatch.setattr(lifecycle, "_settle_console", lambda tail: reuse())
+    elif pattern:
+        def poll(self, **kwargs):
+            reuse()
+            return None if status == "running" else status
+
+        monkeypatch.setattr(lifecycle._RunStateWatch, "poll", poll)
+    else:
+        def probe(inst):
+            reuse()
+            return lifecycle._QMPProbe(lifecycle.QMP_CONNECTED, status=status, running=status == "running")
+
+        monkeypatch.setattr(lifecycle, "_query_qmp", probe)
+
+    extra = ["--pattern", "SECOND"] if pattern else []
+    rc = cli.main(["--format", fmt, "wait", "--vm", VM, "--timeout", "0", *extra])
+    captured = capsys.readouterr()
+    assert rc == (3 if panic else 1 if status == "debug" else 124)
+    if fmt == "json":
+        data = json.loads(captured.out)
+        assert data["reason"] == reason and data["vm_id"] == VM
+        if not pattern:
+            assert data["console_tail"][0] == "FIRST" and not data["cleaned"]
+            if status == "running":
+                assert data["guest"] == "serving"
+        if not panic and status != "running":
+            assert data["guest_state" if pattern else "guest"] == "paused"
+            assert data["qemu_status"] == status
+        advice = data["hint"]
+    else:
+        advice = captured.out
+    if panic:
+        assert "Fatal exception" in captured.out
+    assert "original" in advice and "B-only" not in captured.out
+    for command in ("--vm", "qmu kill", "qmu cont", "qmu snapshot", "qmu log", "pry ", "Resume with"):
+        assert command not in captured.out + captured.err
+    assert instance_mod.load_instance(VM).started_at == "next launch"
+
+
 @pytest.mark.parametrize("fmt", ["json", "text"])
 @pytest.mark.parametrize("owner", ["standalone", "daemon", "released"])
 def test_bare_and_pattern_wait_agree_that_a_killed_vm_exited(
     fmt, owner, cache, monkeypatch, capsys
 ):
     inst = _vm_with_log(cache, VM, "[ 0.0] Linux version 6.12.0 (x) #1\n[ 1.0] serving\n")
+    save_instance(inst)
     _register_running(monkeypatch, inst)
     _wait_owner(monkeypatch, owner)
     # The kill lands after the wait began: the recorded identity is gone on
@@ -4746,6 +4896,7 @@ class _TimeoutSSH(_ServingSSH):
 
 def _wait_timeout_case(cache, monkeypatch):
     inst = _vm_with_log(cache, VM, "[ 0.0] Linux version 6.12.0 (x) #1\nbooted\n")
+    save_instance(inst)
     _qmp(monkeypatch, True)
     _register_running(monkeypatch, inst)
     monkeypatch.setattr(lifecycle, "instance_alive", lambda i: True)

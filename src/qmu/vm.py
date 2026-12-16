@@ -500,10 +500,12 @@ def find_free_port(start: int, max_tries: int = 100, exclude: Collection[int] = 
     )
 
 
-def _resolve_forwards(
-    config: QMUConfig, *, no_net: bool, harness: bool, net_backend: str | None
+def resolve_forwards(
+    config: QMUConfig, *, no_net: bool = False, harness: bool = False,
+    net_backend: str | None = None,
+    ssh_port: int | None = None, gdb_port: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Parse `config.forwards` (`--forward` / `[machine] forwards`, #149).
+    """Check the effective forward list for launch and doctor without binding.
 
     The forwards ride qmu's own slirp `-netdev`, so a launch without that NIC
     is refused rather than silently dropping them — a flag that parses and
@@ -532,54 +534,78 @@ def _resolve_forwards(
             "not net_backend=passt.",
             hint="launch with --net-backend user, or drop the forwards",
         )
-    pinned = [f["host_port"] for f in forwards if f["host_port"] is not None]
-    duplicate = next((p for p in pinned if pinned.count(p) > 1), None)
-    if duplicate is not None:
+    pinned: set[int] = set()
+    for forward in forwards:
+        port = forward["host_port"]
+        if port is None:
+            continue
+        if port in pinned:
+            raise QMUError(
+                f"{origin} names host port {port} twice.",
+                hint="give each forward its own host port, or a bare GPORT to auto-allocate",
+            )
+        pinned.add(port)
+
+    # SSH and bare GPORTs share one non-wrapping range. Check the effective
+    # list before replacement, without probing sockets: a CLI pin outside
+    # the range can make an otherwise impossible configuration fit.
+    needed = len(forwards) - len(pinned) + int(ssh_port is None)
+    if ssh_port is not None:
+        pinned.add(ssh_port)
+    if gdb_port is not None:
+        pinned.add(gdb_port)
+    start = config.ssh_port_start
+    available = MAX_PORT - start + 1 - sum(port >= start for port in pinned)
+    if needed > available:
         raise QMUError(
-            f"{origin} names host port {duplicate} twice.",
-            hint="give each forward its own host port, or a bare GPORT to auto-allocate",
+            f"No free port would remain in range {start}-{MAX_PORT} "
+            f"([ssh] port_start from {config.source_layer('ssh_port_start')}): "
+            f"{available} unpinned, {needed} needed for {origin}"
+            f"{' and SSH' if ssh_port is None else ''}.",
+            hint="lower [ssh] port_start, remove forwards, or pin host ports below port_start",
         )
     return forwards
 
 
-def _bind_forward_ports(
-    forwards: list[dict[str, Any]],
-    *,
-    start: int,
-    taken: set[int],
-) -> list[dict[str, Any]]:
-    """Fill in auto host ports and check pinned ones, under the port lock.
+def _reserve_forward_ports(forwards: list[dict[str, Any]], taken: set[int]) -> None:
+    """Check and reserve every pinned forward before any automatic allocation.
 
     A pinned port that is already in use is the caller's to change, so it is
     reported by name instead of being retried as a lost allocation race and
     blamed on a foreign listener of the SSH port.
     """
-    resolved: list[dict[str, Any]] = []
     for forward in forwards:
         port = forward["host_port"]
         if port is None:
-            port = _allocate_port(start, taken)
-        else:
-            if port in taken:
+            continue
+        if port in taken:
+            raise QMUError(
+                f"--forward {forward['host']}:{port}:{forward['guest_port']} "
+                f"collides with a port this launch or a live VM of this "
+                f"cache already claims ({port}).",
+                hint="pick another host port, or a bare GPORT to auto-allocate",
+            )
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind((forward["host"], port))
+            except OSError as exc:
                 raise QMUError(
-                    f"--forward {forward['host']}:{port}:{forward['guest_port']} "
-                    f"collides with a port this launch or a live VM of this "
-                    f"cache already claims ({port}).",
-                    hint="pick another host port, or a bare GPORT to auto-allocate",
-                )
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                try:
-                    s.bind((forward["host"], port))
-                except OSError as exc:
-                    raise QMUError(
-                        f"--forward {forward['host']}:{port}:{forward['guest_port']}: "
-                        f"cannot bind {forward['host']}:{port} ({exc.strerror or exc}).",
-                        hint="check `ss -ltnp` for the listener, pick another host "
-                             "port, or pass a bare GPORT to auto-allocate",
-                    ) from exc
-            taken.add(port)
-        resolved.append({**forward, "host_port": port})
-    return resolved
+                    f"--forward {forward['host']}:{port}:{forward['guest_port']}: "
+                    f"cannot bind {forward['host']}:{port} ({exc.strerror or exc}).",
+                    hint="check `ss -ltnp` for the listener, pick another host "
+                         "port, or pass a bare GPORT to auto-allocate",
+                ) from exc
+        taken.add(port)
+
+
+def _allocate_forward_ports(
+    forwards: list[dict[str, Any]], *, start: int, taken: set[int],
+) -> list[dict[str, Any]]:
+    """Keep input order and leave the original auto slots empty for retries."""
+    return [
+        f if f["host_port"] is not None else {**f, "host_port": _allocate_port(start, taken)}
+        for f in forwards
+    ]
 
 
 def _recorded_ports() -> set[int]:
@@ -965,8 +991,9 @@ def launch_vm(
     cmdline = resolve_cmdline(config, profile=profile, cmdline=cmdline, append=append)
     # Before the passt probe: a forward the backend cannot carry is the
     # caller's flag problem, and is refused as such.
-    forwards = _resolve_forwards(
-        config, no_net=no_net, harness=harness, net_backend=net_backend
+    forwards = resolve_forwards(
+        config, no_net=no_net, harness=harness, net_backend=net_backend,
+        ssh_port=ssh_port, gdb_port=gdb_port,
     )
     resolved_qemu = _preflight_native_passt(
         config=config,
@@ -996,6 +1023,7 @@ def launch_vm(
     auto_ssh = (not harness) and (not no_net) and (ssh_port is None)
     auto_gdb = gdb and gdb_port is None
     auto_fwd = any(f["host_port"] is None for f in forwards)
+    resolved_forwards = forwards
     bind_markers = ("Address already in use", "Could not set up host forwarding", "Failed to bind")
 
     port_lock = PortAllocationLock(idir)
@@ -1035,15 +1063,15 @@ def launch_vm(
                     taken.add(ssh_port)
                 if not auto_gdb and gdb_port is not None:
                     taken.add(gdb_port)
+                _reserve_forward_ports(forwards, taken)
                 if auto_ssh:
                     ssh_port = _allocate_port(config.ssh_port_start, taken)
                 if auto_gdb:
                     gdb_port = _allocate_port(config.gdb_port_start, taken)
-                resolved_forwards = _bind_forward_ports(
-                    forwards, start=config.ssh_port_start, taken=taken,
-                )
-            else:
-                resolved_forwards = []
+                if auto_fwd:
+                    resolved_forwards = _allocate_forward_ports(
+                        forwards, start=config.ssh_port_start, taken=taken,
+                    )
 
             vm_id = fixed_id or f"vm-{ssh_port}"
             if not fixed_id:
@@ -1225,6 +1253,7 @@ def launch_vm(
                 cmdline=cmdline,
                 profile=profile,
                 cmdline_override=cmdline_override,
+                profile_cmdline=config.profiles[profile] if not cmdline_override else None,
                 started_at=datetime.now(timezone.utc).isoformat(),
                 harness=harness,
                 nic_model=resolved_nic,

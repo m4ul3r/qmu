@@ -114,7 +114,8 @@ Fix it or run cleanup from outside the project: qmu searches upward from
 the current directory. Cleanup commands do not accept `--config`.
 
 An alternate `--config PATH` replaces the project layer only for the command
-that names it. Fix the alternate file or drop `--config` to use the normal
+that names it. An empty path (`--config ''`) is a `ConfigError`, not an
+omitted flag. Fix the alternate file or drop `--config` to use the normal
 project and global layers. If the project config is valid, you can still
 inspect and clean up VMs without the override.
 

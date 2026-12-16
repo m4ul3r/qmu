@@ -525,6 +525,39 @@ def test_launch_bind_race_retry_rolls_back_before_next_spawn(tmp_path, monkeypat
     assert not _lock_held(instances_dir() / "ports.lock")
 
 
+def test_bind_retry_keeps_pinned_forward_and_reallocates_bare_port(tmp_path, monkeypatch):
+    kernel = _kernel(tmp_path)
+    rootfs, key = tmp_path / "disk", tmp_path / "key"
+    rootfs.touch()
+    key.touch()
+    config = QMUConfig(
+        rootfs=str(rootfs), ssh_key=str(key), ssh_port_start=26451,
+        forwards=["80", "26451:81"],
+    )
+    netdevs = []
+
+    def bind(sock, address):
+        if netdevs and address[1] == 26452:
+            raise OSError("Address already in use")
+
+    def spawn(cmd, *, stdout, **kwargs):
+        netdevs.append(cmd[cmd.index("-netdev") + 1])
+        if len(netdevs) == 1:
+            stdout.write("Address already in use\n")
+            return FakeProcess(pid=201, returncode=1)
+        qmp_socket_path("retry-forward").touch()
+        return FakeProcess(pid=202)
+
+    monkeypatch.setattr(vm_module.socket.socket, "bind", bind)
+    monkeypatch.setattr(vm_module.subprocess, "Popen", spawn)
+    monkeypatch.setattr(vm_module, "QMPClient", FakeQMP)
+    inst = launch_vm(config=config, kernel=str(kernel), name="retry-forward", ssh_port=26450)
+    assert [f["host_port"] for f in inst.forwards] == [26453, 26451]
+    assert [netdev.split(",hostfwd=")[-2:] for netdev in netdevs] == [
+        [f"tcp:127.0.0.1:{port}-:80", "tcp:127.0.0.1:26451-:81"] for port in (26452, 26453)
+    ]
+
+
 def test_bind_retry_exhausts_last_gdb_port_and_releases_lock(tmp_path, monkeypatch):
     kernel = _kernel(tmp_path)
     proc = FakeProcess(pid=203, returncode=1)

@@ -48,6 +48,10 @@ argparse name with `-` as `_` and the leading `--` dropped:
 | `--symbols F` (argparse `required=True`) | `symbols: "F"`, listed in the schema's `required` like a positional |
 | `exec`/`run`/`monitor` command | `command: "uname -a"` — **one string is one guest token**, exactly the CLI rule; a list is spread |
 
+For boolean flags, `true` passes the flag; `false` or omission leaves it
+off the command line. Strings (including `"false"`), numbers, arrays, objects
+and `null` return `UsageError` (`qmu_exit: 2`) without running the command.
+
 For integer arguments, `1` and `1.0` mean the same thing. Fractions and
 booleans are not integers. `qmu_argv` keeps CLI strings literal.
 

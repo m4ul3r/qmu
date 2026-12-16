@@ -840,7 +840,7 @@ def test_pattern_wait_returns_on_append_without_client_polling(daemon_env, vm):
         with conn:
             got.update(conn.request(
                 "wait", budget=15.0, vm_id="fake-vm", pattern="MARKER", timeout=10.0,
-                launch_id=state["launch_id"], start_offset=0,
+                launch_id=state["launch_id"], log_id=state["log_id"], start_offset=0,
             ))
 
     t = threading.Thread(target=waiter)
@@ -870,7 +870,7 @@ def test_wait_deadline_is_enforced_by_the_daemon(daemon_env, vm):
     with conn:
         reply = conn.request(
             "wait", budget=10.0, vm_id="fake-vm", pattern="NEVER", timeout=0.4, start_offset=0,
-            launch_id=state["launch_id"],
+            launch_id=state["launch_id"], log_id=state["log_id"],
         )
     assert reply["reason"] == "timeout"
     assert 0.3 < time.monotonic() - started < 3.0
@@ -1118,6 +1118,21 @@ def test_wait_timeout_reports_only_observed_halts_without_a_debugger(
         assert ("Resume with: qmu cont" in text) == (status == "paused")
 
 
+def test_bare_timeout_still_reports_daemon_halt_without_an_optional_log(
+    daemon_env, vm, capsys
+):
+    server = vm["server"]
+    server.replies["query-status"] = {"status": "paused", "running": False}
+    daemon_client.watch("fake-vm")
+    server.emit("STOP")
+    _wait_until(lambda: daemon_env.vm_state("fake-vm")["qemu_status"] == "paused")
+    vm["log"].unlink()
+    assert cli.main(["--format", "json", "wait", "--vm", "fake-vm", "--timeout", "0"]) == 124
+    result = json.loads(capsys.readouterr().out)
+    assert result["guest"] == "paused" and result["console_tail"] == []
+    assert "qmu cont --vm fake-vm" in result["hint"]
+
+
 def test_bare_wait_ends_on_observed_exit(daemon_env, vm, monkeypatch, capsys):
     import qmu.daemon as daemon_mod
 
@@ -1173,6 +1188,71 @@ def test_name_reused_between_log_pin_and_subscription(daemon_env, vm, monkeypatc
         assert result.data["console_tail"] == [BANNER.rstrip(), "booting"]
     assert load_instance(name) == second
     assert lifecycle._daemon_state(second)["panicked"]
+
+
+@pytest.mark.parametrize("exited", [False, True], ids=["active-watch", "cached-exit"])
+@pytest.mark.parametrize("final,expected", [
+    ("", 1), ("A-ONLY", 0), ("Kernel panic - not syncing: A panic\n", 3),
+])
+def test_delayed_subscription_never_matches_an_unwatched_successor(
+    daemon_env, vm, monkeypatch, exited, final, expected
+):
+    """A's launch_id still matches the watch when B starts with the daemon off."""
+    first = vm["inst"]
+    second = replace(first, started_at="next launch")
+    name = first.vm_id
+    daemon_client.watch(name)
+    watch = daemon_env.watches[name]
+    subscribe = lifecycle._daemon_wait_request
+
+    def reuse(*args, **kwargs):
+        # The client has already acquired both its descriptor and A's
+        # daemon state. Only that descriptor will retain A's final bytes.
+        with vm["log"].open("a") as log:
+            log.write(final)
+        monkeypatch.setattr(lifecycle, "instance_alive", lambda inst: inst == second)
+        if exited:
+            daemon_env._mark_exited(watch, "process_exited")
+        vm["log"].unlink()
+        vm["log"].write_text("B-ONLY\nKernel panic - not syncing: B panic\n")
+        save_instance(second)
+        return subscribe(*args, **kwargs)
+
+    monkeypatch.setattr(lifecycle, "_daemon_wait_request", reuse)
+    monkeypatch.setattr(lifecycle, "_CRASH_SETTLE_MAX", 0)
+    result = cli.invoke(["wait", "--vm", name, "--pattern", "^[AB]-ONLY$", "--timeout", "0"])
+    assert result.exit_code == expected
+    assert result.data["matched_line"] == ("A-ONLY" if expected == 0 else None)
+    assert result.data["crash"] == (final if expected == 3 else None)
+    if expected == 1:
+        assert result.data["reason"] == "process_exited"
+    assert "B-ONLY" not in json.dumps(result.data) and load_instance(name) == second
+
+
+def test_bare_wait_cannot_inherit_the_next_console_while_exit_is_pending(
+    daemon_env, vm, monkeypatch
+):
+    """The supervisor's tick may run between a name handoff and the QMP EOF."""
+    first = vm["inst"]
+    name = first.vm_id
+    daemon_client.watch(name)
+    watch = daemon_env.watches[name]
+    subscribe = lifecycle._daemon_wait_request
+
+    def reuse(*args, **kwargs):
+        vm["log"].unlink()
+        vm["log"].write_text("other\n" + BANNER + "Kernel panic - not syncing: B panic\n")
+        save_instance(replace(first, started_at="next launch"))
+        daemon_env._scan(watch)
+        daemon_env._mark_exited(watch, "process_exited")
+        monkeypatch.setattr(lifecycle, "instance_alive", lambda inst: inst != first)
+        return subscribe(*args, **kwargs)
+
+    monkeypatch.setattr(lifecycle, "_daemon_wait_request", reuse)
+    result = cli.invoke(["wait", "--vm", name, "--timeout", "0"])
+    assert result.exit_code == 0 and result.data["reason"] == "process_exited"
+    assert result.data["console_tail"] == [BANNER.rstrip(), "booting"]
+    assert not result.data["crash"] and not result.data["cleaned"]
 
 
 @pytest.mark.parametrize("successor", [None, "stopped", "running"])
