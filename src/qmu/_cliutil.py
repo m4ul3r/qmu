@@ -23,6 +23,7 @@ from typing import Any
 
 from .config import (
     FORWARD_SPEC_HINT,
+    MAX_PORT,
     QMUConfig,
     global_config_warnings,
     parse_forward_spec,
@@ -930,6 +931,17 @@ def _add_format_opts(parser: argparse.ArgumentParser) -> None:
     )
 
 
+class _PortAction(argparse.Action):
+    """Check each pin at parse time, keeping type=int for MCP's integer handling."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if not 1 <= values <= MAX_PORT:
+            raise argparse.ArgumentError(
+                self, f"expected TCP port in range 1-{MAX_PORT}, got {values}"
+            )
+        setattr(namespace, self.dest, values)
+
+
 def _forward_spec_arg(value: str) -> str:
     """argparse `type` for `--forward`: a malformed spec is a usage error
     (exit 2) at parse time; the string is kept so it layers over
@@ -1003,8 +1015,10 @@ def _add_launch_opts(parser: argparse.ArgumentParser, *, run_mode: bool = False)
                              "path cannot report success)")
     parser.add_argument("--no-replace", action="store_true",
                         help="Don't kill existing VM with same name (default: replace)")
-    parser.add_argument("--ssh-port", type=int, default=None, help="SSH port (auto-allocated)")
-    parser.add_argument("--gdb-port", type=int, default=None, help="GDB port (auto-allocated)")
+    parser.add_argument("--ssh-port", type=int, action=_PortAction,
+                        help=f"SSH port (1-{MAX_PORT}; automatic with qmu's NIC by default)")
+    parser.add_argument("--gdb-port", type=int, action=_PortAction,
+                        help=f"GDB port (1-{MAX_PORT}; automatic with --gdb by default)")
     parser.add_argument(
         "--forward", action="append", dest="forwards", default=None,
         type=_forward_spec_arg,

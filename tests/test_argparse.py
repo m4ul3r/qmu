@@ -13,6 +13,7 @@ Findings exercised: ARG-1 / H5.
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -67,6 +68,25 @@ def test_both_orders_resolve_identically(captured_exec_args):
     cli.main(["exec", "--vm", "X", "uname"])
     after = captured_exec_args["args"].vm
     assert before == after == "X"
+
+
+@pytest.mark.parametrize("command", ["launch", "run"])
+@pytest.mark.parametrize("flag", ["--ssh-port", "--gdb-port"])
+@pytest.mark.parametrize("port", ["0", "-1", "65536"])
+def test_invalid_endpoint_is_a_usage_error_before_dispatch(command, flag, port, tmp_path, capsys):
+    # Even the missing config must not be reached, let alone replacement.
+    argv = [command, "--name", "existing", "--config", str(tmp_path / "missing.toml")]
+    argv += ["--no-net" if flag == "--ssh-port" else "--gdb", flag, port, "--format", "json"]
+    if command == "run":
+        argv += ["--", "true"]
+    with pytest.raises(SystemExit) as exc:
+        cli.main(argv)
+    assert exc.value.code == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert not payload["ok"] and payload["error_type"] == "UsageError"
+    assert flag in payload["error"] and "1-65535" in payload["error"]
+    assert payload["usage"].startswith(f"usage: qmu {command} ")
+    assert payload["hint"] == f"qmu {command} --help"
 
 
 def test_launch_arch_and_backend_overrides_reach_launch_vm(monkeypatch):

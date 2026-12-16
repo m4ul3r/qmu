@@ -310,6 +310,41 @@ def test_doctor_checks_forward_specs_without_probing_ports(doctor_env, monkeypat
     assert _check(payload, "forwards")["status"] == "ok"
 
 
+@pytest.mark.parametrize("start, forwards, fits", [
+    (65535, ["65535:80", "81"], False),
+    (65535, ["65535:80"], False),  # even SSH alone needs a slot
+    (65535, ["65534:80"], True),
+    (65534, ["81", "0.0.0.0:65535:80"], False),
+    (65533, ["81", "0.0.0.0:65535:80"], True),
+])
+def test_doctor_counts_unpinned_ports_for_ssh_and_forwards(
+    doctor_env, tmp_path, monkeypatch, capsys, start, forwards, fits
+):
+    monkeypatch.setattr(lifecycle, "resolve_config", resolve_config)
+    monkeypatch.setattr(socket.socket, "bind", lambda *a: pytest.fail("doctor bound a port"))
+    monkeypatch.setenv("QMU_CONFIG_DIR", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    global_config = tmp_path / "config.toml"
+    global_config.write_text(f"[machine]\nforwards = {json.dumps(forwards)}\n")
+    project = tmp_path / "qmu.toml"
+    project.write_text(
+        '[machine]\narch = "aarch64"\n[drive]\nrootfs = "rootfs.img"\n'
+        f'[ssh]\nkey = "id_ed25519"\nport_start = {start}\n'
+    )
+    rc, payload = _run_json_doctor(capsys)
+    row = _check(payload, "forwards")
+    if fits:
+        assert rc == 0 and payload["ok"] and row["status"] == "ok"
+        return
+    assert rc == 1 and not payload["ok"] and row["blocking"] and row["status"] == "fail"
+    assert f"{start}-65535" in row["detail"] and "SSH" in row["detail"]
+    assert str(global_config) in row["detail"] and str(project) in row["detail"]
+    assert "[ssh] port_start" in row["hint"] and row["hint"] in payload["hint"]
+    assert cli.main(["doctor"]) == 1
+    text = capsys.readouterr().out
+    assert "[!] forwards:" in text and row["hint"] in text
+
+
 def test_doctor_refuses_configured_forwards_on_passt(doctor_env, monkeypatch, capsys):
     _passt_ok(monkeypatch)
     doctor_env.config.forwards = ["80"]

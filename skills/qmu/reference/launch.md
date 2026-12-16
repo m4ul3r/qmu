@@ -27,9 +27,10 @@ qmu launch --name X --no-replace -- -no-shutdown           # raw QEMU args only 
   is recorded as the VM's rootfs (holder checks, `status.rootfs`). `--drive
   SPEC` (repeatable) suppresses the implicit drive and is not recorded;
   prefer `--rootfs` for a plain image.
-- `--no-net` without `--ssh-port` records **no** SSH endpoint (`ssh:
-  "none"`); SSH commands refuse naming the reason. With a manual NIC pass
-  `--ssh-port N` and forward `N` yourself.
+- `--ssh-port N` and `--gdb-port N` take TCP ports **1–65535**. Omit a pin
+  for automatic allocation; `0` is a usage error (exit 2), not automatic.
+  `launch --no-net` without `--ssh-port` records **no** SSH endpoint (`ssh:
+  "none"`). `run --no-net` requires `--ssh-port N`; forward `N` on your own NIC.
 - `--forward [HOST:]HPORT:GPORT` (repeatable; config `[machine] forwards =
   ["2345", "8080:80"]`, the flag replaces the list) adds a `hostfwd` for guest
   TCP port GPORT to qmu's own NIC — a long-lived `gdbserver
@@ -37,8 +38,10 @@ qmu launch --name X --no-replace -- -no-shutdown           # raw QEMU args only 
   does not manage or a `--no-net` manual NIC. HOST defaults to `127.0.0.1`; a
   bare `GPORT` auto-allocates the host port under the same port lock as SSH.
   Automatic SSH, GDB and guest forwards skip all pinned host ports regardless
-  of flag or list order. `qmu doctor` flags duplicate host ports in `[machine]
-  forwards` without binding them; use distinct host ports or bare `GPORT`s.
+  of flag or list order. `qmu doctor` checks for duplicate host ports and
+  enough unpinned ports from `[ssh] port_start` through 65535 for SSH and
+  each bare `GPORT`, without binding sockets. If short, lower `port_start`
+  or pin ports below it. `--ssh-port` can put SSH outside that range.
   Mappings are recorded in input order: `forwards: [{"host", "host_port",
   "guest_port"}]` in `launch`/`status`/`list` JSON, `Forward: 127.0.0.1:10022
   -> guest:2345` in text. A pinned port already in use is exit 1 naming it;

@@ -490,6 +490,7 @@ def find_free_port(start: int, max_tries: int = 100, exclude: Collection[int] = 
 def resolve_forwards(
     config: QMUConfig, *, no_net: bool = False, harness: bool = False,
     net_backend: str | None = None,
+    ssh_port: int | None = None, gdb_port: int | None = None,
 ) -> list[dict[str, Any]]:
     """Check the effective forward list for launch and doctor without binding.
 
@@ -531,6 +532,25 @@ def resolve_forwards(
                 hint="give each forward its own host port, or a bare GPORT to auto-allocate",
             )
         pinned.add(port)
+
+    # SSH and bare GPORTs share one non-wrapping range. Check the effective
+    # list before replacement, without probing sockets: a CLI pin outside
+    # the range can make an otherwise impossible configuration fit.
+    needed = len(forwards) - len(pinned) + int(ssh_port is None)
+    if ssh_port is not None:
+        pinned.add(ssh_port)
+    if gdb_port is not None:
+        pinned.add(gdb_port)
+    start = config.ssh_port_start
+    available = MAX_PORT - start + 1 - sum(port >= start for port in pinned)
+    if needed > available:
+        raise QMUError(
+            f"No free port would remain in range {start}-{MAX_PORT} "
+            f"([ssh] port_start from {config.source_layer('ssh_port_start')}): "
+            f"{available} unpinned, {needed} needed for {origin}"
+            f"{' and SSH' if ssh_port is None else ''}.",
+            hint="lower [ssh] port_start, remove forwards, or pin host ports below port_start",
+        )
     return forwards
 
 
@@ -959,7 +979,8 @@ def launch_vm(
     # Before the passt probe: a forward the backend cannot carry is the
     # caller's flag problem, and is refused as such.
     forwards = resolve_forwards(
-        config, no_net=no_net, harness=harness, net_backend=net_backend
+        config, no_net=no_net, harness=harness, net_backend=net_backend,
+        ssh_port=ssh_port, gdb_port=gdb_port,
     )
     resolved_qemu = _preflight_native_passt(
         config=config,

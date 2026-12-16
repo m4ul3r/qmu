@@ -367,7 +367,8 @@ def test_relaunch_cannot_cross_the_wait_ownership_check_and_unlinks(
     monkeypatch.setattr(Path, "unlink", remove)
     rc, payload, *_ = _invoke_wait(monkeypatch, capsys, tmp_path, inst=inst, alive=[False])
     assert rc == 0 and payload["cleaned"] is True
-    assert blocked == ["record read", "last unlink"]
+    # Both the first pin and the final removal check ownership under lock.
+    assert blocked == ["record read", "record read", "last unlink"]
     assert instance_mod.load_instance(inst.vm_id) is None
 
 
@@ -511,6 +512,35 @@ def test_wait_polls_with_one_connection_per_tick(monkeypatch, capsys, tmp_path):
     # 2 s at a 0.5 s tick: five polls, each on its own short-lived connection.
     assert qmp.connects == 5
     assert remove_calls == []
+
+
+def test_wait_with_no_optional_console_still_names_the_pause_recovery(
+    monkeypatch, capsys, tmp_path
+):
+    rc, payload, *_ = _invoke_wait(
+        monkeypatch, capsys, tmp_path, statuses=["paused"], serial=None, timeout=0,
+    )
+    assert rc == 124 and payload["guest"] == "paused"
+    assert "qmu cont --vm wait-vm" in payload["hint"]
+    assert payload["console_tail"] == []
+
+
+def test_missing_optional_console_cannot_open_a_successor_on_timeout(
+    monkeypatch, capsys, tmp_path
+):
+    first = _instance(tmp_path)
+
+    def reuse():
+        instance_mod.save_instance(replace(first, started_at="next launch"))
+        Path(first.serial_log).write_text(BOOT + TERMINAL_PANIC)
+        return "paused"
+
+    rc, payload, *_ = _invoke_wait(
+        monkeypatch, capsys, tmp_path, inst=first, serial=None, statuses=[reuse], timeout=0,
+    )
+    assert rc == 124 and payload["guest"] == "paused"
+    assert payload["console_tail"] == [] and payload["crash"] is None
+    assert "original" in payload["hint"] and "--vm" not in payload["hint"]
 
 
 @pytest.mark.parametrize("status", ("paused", "postmigrate", "guest-panicked"))

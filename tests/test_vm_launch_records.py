@@ -29,7 +29,7 @@ from pathlib import Path
 import pytest
 
 from qmu import cli, vm as vm_module
-from qmu.config import QMUConfig
+from qmu.config import QMUConfig, resolve_config
 from qmu.instance import QMUError, load_instance
 from qmu.paths import instance_json_path, qemu_log_path, qmp_socket_path, serial_log_path
 from qmu.vm import launch_vm
@@ -317,6 +317,56 @@ def test_launch_reserves_pinned_forwards_before_all_auto_ports(
     assert ("0.0.0.0", 26451) in probes
 
 
+@pytest.mark.parametrize("options, ssh, mappings", [
+    (["--ssh-port", "1"], 1, [(65534, 80), (65535, 81)]),
+    (["--forward", "65534:82"], 65535, [(65534, 82)]),
+])
+def test_launch_can_override_an_exhausted_forward_range(
+    boot_files, qemu_argv, monkeypatch, tmp_path, capsys, options, ssh, mappings
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "qmu.toml").write_text(
+        '[boot]\nkernel = "bzImage"\n[drive]\nrootfs = "rootfs.img"\n'
+        '[ssh]\nkey = "id_ed25519"\nport_start = 65535\n'
+        '[machine]\nforwards = ["65534:80", "81"]\n'
+    )
+    probes = []
+    monkeypatch.setattr(socket.socket, "bind", lambda sock, addr: probes.append(addr[1]))
+    argv = ["--format", "json", "launch", "--name", "edge", "--no-wait-ssh", *options]
+    assert cli.main(argv) == 0
+    assert probes == [65534, 65535]
+    payload = json.loads(capsys.readouterr().out)
+    inst = load_instance("edge")
+    assert payload["ssh_port"] == inst.ssh_port == ssh
+    assert payload["forwards"] == inst.forwards
+    assert [(f["host_port"], f["guest_port"]) for f in inst.forwards] == mappings
+    cmd, = qemu_argv
+    assert cmd[cmd.index("-netdev") + 1].split(",hostfwd=")[1:] == [
+        f"tcp:127.0.0.1:{ssh}-:22", *(f"tcp:127.0.0.1:{h}-:{g}" for h, g in mappings)
+    ]
+
+
+def test_impossible_forwards_spare_the_old_vm_and_allow_cleanup(
+    boot_files, monkeypatch, tmp_path, capsys
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "qmu.toml").write_text(
+        '[drive]\nrootfs = "rootfs.img"\n[ssh]\nkey = "id_ed25519"\nport_start = 65535\n'
+        '[machine]\nforwards = ["65535:80", "81"]\n'
+    )
+    log = serial_log_path("edge")
+    log.parent.mkdir(exist_ok=True, parents=True)
+    log.write_text("retained console")
+    with pytest.raises(QMUError, match="65535-65535"):
+        launch_vm(
+            config=resolve_config(), kernel=str(boot_files["kernel"]), name="edge",
+            before_start=lambda _: pytest.fail("replaced before checking capacity"),
+        )
+    assert log.read_text() == "retained console"
+    assert cli.main(["--format", "json", "prune", "--vm", "edge"]) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] and not log.exists()
+
+
 @pytest.mark.parametrize("claim", ["ssh", "gdb", "live"])
 def test_pinned_forward_cannot_displace_explicit_or_live_claims(
     boot_files, healthy_qemu, monkeypatch, claim
@@ -562,7 +612,9 @@ def test_missing_rootfs_and_key_errors_name_resolved_path_and_source(tmp_path):
         (["launch"], [65535]),
         (["run", "--", "true"], [65535]),
         (["launch", "--gdb"], [65535]),
-        (["launch", "--forward", "80"], [65535]),
+        (["launch", "--forward", "80"], []),  # impossible even before probing
+        (["launch", "--ssh-port", "65535", "--forward", "80"], []),
+        (["launch", "--ssh-port", "1", "--gdb-port", "65535", "--forward", "80"], []),
         (["launch", "--ssh-port", "65535", "--gdb"], []),
         (["launch", "--gdb", "--gdb-port", "65535"], []),
     ],
@@ -579,9 +631,9 @@ def test_last_port_busy_or_claimed_is_operational_exhaustion(
 
     def bind(sock, address):
         attempted.append(address[1])
-        # With GDB or a forward, SSH gets the port and the second
-        # allocation must see that claim even before QEMU has bound it.
-        if "--gdb" not in argv and "--forward" not in argv:
+        # With GDB, SSH gets the port and the second allocation must see
+        # that claim even before QEMU has bound it.
+        if "--gdb" not in argv:
             raise OSError("Address already in use")
 
     monkeypatch.setattr(socket.socket, "bind", bind)

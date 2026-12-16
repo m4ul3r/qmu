@@ -26,6 +26,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -1148,7 +1149,8 @@ class _GuestObservation:
 
 
 def _observe_guest(
-    inst: Any, *, qmp: _QMPProbe | None = None, probe_ssh: bool = False
+    inst: Any, *, qmp: _QMPProbe | None = None, probe_ssh: bool = False,
+    tail: SerialTail | None = None,
 ) -> _GuestObservation:
     """Classify what the guest is DOING — is it usable — not whether a crash exists.
 
@@ -1191,18 +1193,19 @@ def _observe_guest(
             qmp = _probe_from_daemon(state)
     daemon = qmp.daemon if qmp is not None else None
     epoch_source: str | None = None
+    log = tail if tail is not None else inst.serial_log
     if daemon is not None:
         epoch = daemon.get("epoch_offset")
         start = current_boot_offset(
-            inst.serial_log, epoch if isinstance(epoch, int) else inst.guest_epoch_serial_offset
+            log, epoch if isinstance(epoch, int) else inst.guest_epoch_serial_offset
         )
         epoch_source = daemon.get("epoch_source") if isinstance(daemon.get("epoch_source"), str) else "banner"
     else:
-        start = current_boot_offset(inst.serial_log, inst.guest_epoch_serial_offset)
-    console_bytes = max(0, serial_log_offset(inst.serial_log) - start)
+        start = current_boot_offset(log, inst.guest_epoch_serial_offset)
+    console_bytes = max(0, serial_log_offset(log) - start)
     has_endpoint = not inst.harness and inst.ssh_port is not None
 
-    if has_terminal_panic(inst.serial_log, start_offset=start):
+    if has_terminal_panic(log, start_offset=start):
         return _GuestObservation(
             GUEST_PANICKED, start, console_bytes, qmp, has_endpoint,
             ssh_ready=False if has_endpoint else None, crash_detected=True,
@@ -1211,7 +1214,7 @@ def _observe_guest(
 
     # Read once, before the usability precedence decides anything: the report
     # is a fact about the log whichever branch below wins.
-    crash_detected = extract_crash(inst.serial_log, start_offset=start) is not None
+    crash_detected = extract_crash(log, start_offset=start) is not None
 
     if qmp is None:
         qmp = _query_qmp(inst)
@@ -2334,29 +2337,54 @@ _PATTERN_POLL_INTERVAL = 0.25
 
 
 def _handle_wait(args: argparse.Namespace) -> Result:
-    if getattr(args, "pattern", None) is not None:
-        return _wait_for_pattern(args)
-    if args.vm:
-        # A VM that already exited is a FINISHED wait, not an unwaitable one. A
-        # 3 s harness beats any two-call agent to the exit, and the old refusal
-        # ("needs a running VM") turned the common outcome into an error whose
-        # answer depended on whether `wait` started a second earlier or later.
-        info = classify_vm(args.vm, orphan_pids=_orphan_serial_logs())
-        if info["state"] in (VM_STOPPED, VM_HELD_BACK):
-            return _wait_already_stopped(args, info["instance"])
-        if info["state"] == VM_ORPHANED:
+    pattern = getattr(args, "pattern", None) is not None
+    orphans = _orphan_serial_logs() if args.vm else None
+    # Select and open in the same name-handoff transaction. In particular a
+    # log-only remnant has no launch_id to check after we let a launch in.
+    # Drop the lock before any debugger bookkeeping, daemon or QMP calls.
+    with ExitStack() as files:
+        with instance_artifacts_lock():
+            info = classify_vm(args.vm, orphan_pids=orphans) if args.vm else None
+            stopped = info is not None and info["state"] in (VM_STOPPED, VM_HELD_BACK)
+            if info is not None and info["state"] == VM_ORPHANED:
+                inst = None
+            else:
+                # Explicit pattern waits and stopped VMs use the classifier's
+                # selection. Bare live waits also register their selection
+                # for the transport-error envelope.
+                if stopped or (pattern and info and info["state"] == VM_RUNNING):
+                    inst = info["instance"]
+                else:
+                    inst = choose_instance(args.vm)
+                tail = SerialTail(inst.serial_log)
+                try:
+                    files.enter_context(tail.follow(lambda: instance_alive(inst), optional=not pattern))
+                except OSError as exc:
+                    return _pattern_inconclusive(args, inst, str(exc), type(exc).__name__)
+                # A stale selection must not validate a successor's first
+                # open, even if that launch has also stopped.
+                current = load_instance(inst.vm_id)
+                selected = info["instance"] if info and info["state"] == VM_RUNNING else inst
+                replaced = current is not None and launch_identity(current) != launch_identity(selected)
+                if replaced:
+                    if pattern:
+                        return _pattern_inconclusive(
+                            args, inst, "the original launch was replaced before the log opened", "OSError",
+                        )
+                    files.close()  # Bare wait can still establish the original PID's exit.
+                    inst = selected
+        if inst is None:
             _require_running(args.vm, "wait")
-    inst = debug_mod.check_unwarned_reboot(choose_instance(args.vm))
-    start = time.monotonic()
-    deadline: float | None = (
-        start + args.timeout if args.timeout is not None else None
-    )
-
-    # Both backends read the final receipt in this client. Pin it before
-    # daemon discovery and keep it across any handoff to standalone polling.
-    tail = SerialTail(inst.serial_log)
-    with tail.follow(lambda: instance_alive(inst), optional=True):
-        daemon = _daemon_state(inst)
+            raise QMUError(f"VM '{args.vm}' changed during selection.", vm_id=args.vm, hint="qmu list")
+        if not stopped and not replaced:
+            inst = debug_mod.check_unwarned_reboot(inst)
+        if pattern:
+            return _wait_for_pattern(args, inst, tail)
+        if stopped:
+            return _wait_already_stopped(args, inst, tail)
+        start = time.monotonic()
+        deadline = start + args.timeout if args.timeout is not None else None
+        daemon = None if replaced else _daemon_state(inst)
         if daemon is not None:
             return _wait_via_daemon(args, inst, daemon, tail=tail, start=start, deadline=deadline)
         return _wait_standalone(args, inst, tail=tail, start=start, deadline=deadline, warnings=[])
@@ -2395,7 +2423,6 @@ def _wait_standalone(
     # guest burn half a core (r2-shared: 10 s user CPU); each tick now reads
     # only what QEMU appended since the last one.
     scanned = boot_offset
-    reset_warning = reset_dropped_breakpoints_warning(inst) + "\n"
 
     def scan_console() -> bool:
         """One incremental console scan; adopts a moved boot boundary.
@@ -2428,8 +2455,8 @@ def _wait_standalone(
             # commands, `debug.check_unwarned_reboot` catches it, #184).
             # Collected once for the Result (#121): `render` writes it to
             # stderr exactly once and the envelope carries it in `warnings[]`.
-            if reset_warning not in warnings and debug_session_present(inst):
-                warnings.append(reset_warning)
+            if debug_session_present(inst):
+                debug_mod.note_coherence_warnings(reset_dropped_breakpoints_warning(inst) + "\n")
         return panicked
 
     while True:
@@ -2446,7 +2473,7 @@ def _wait_standalone(
         if scan_console():
             reason = _WAIT_REASON_TERMINAL_PANIC
             guest = GUEST_PANICKED
-            _settle_console(inst)
+            _settle_console(tail)
             break
 
         probe = _query_qmp(inst)
@@ -2504,7 +2531,7 @@ def _wait_standalone(
         if scan_console():
             reason = _WAIT_REASON_TERMINAL_PANIC
             guest = GUEST_PANICKED
-            _settle_console(inst)
+            _settle_console(tail)
 
     elapsed = time.monotonic() - start
     if stopped:
@@ -2513,7 +2540,7 @@ def _wait_standalone(
         guest = None
     guest_detail: str | None = None
     if not stopped and guest is None:
-        observation = _observe_guest(inst, qmp=probe)
+        observation = _observe_guest(inst, qmp=probe, tail=tail)
         guest = observation.guest
         guest_detail = observation.detail()
     if probe is not None and probe.state == QMP_BUSY and probe.hint:
@@ -2552,20 +2579,18 @@ def _daemon_wait_request(
     *,
     pattern: str | None = None,
     start_offset: int | None = None,
-    warnings: list[str] | None = None,
+    log_id: list[int] | None = None,
 ) -> dict[str, Any]:
     """Block on the daemon's `wait` op until it answers; no polling here.
 
     QMP events the daemon observes meanwhile stream back as they happen and
     are relayed to the progress sink. A RESET under an attached debugger
-    earns the #46 warning (the breakpoint set is gone): it is appended to
-    `warnings` once, for the Result — never written here, so a structured
-    caller gets it in `warnings[]` and a terminal sees it exactly once
-    (#121). Raises `_WaitReleased` when the daemon answers `released` or
-    the connection is lost: the caller finishes the wait standalone.
+    earns the #46 warning (the breakpoint set is gone), collected once
+    for dispatch, never written here (#121). Raises `_WaitReleased` when
+    the daemon answers `released` or the connection is lost: the caller
+    finishes the wait standalone.
     """
     started = time.monotonic()
-    reset_warning = reset_dropped_breakpoints_warning(inst) + "\n"
 
     def on_event(event: dict[str, Any]) -> None:
         kind = event.get("kind")
@@ -2592,11 +2617,8 @@ def _daemon_wait_request(
             offset = event.get("boot_offset")
             if inst.gdb_port is not None and isinstance(offset, int):
                 debug_mod.mark_debugger_epoch(inst, offset, banners=1)
-            if (
-                warnings is not None and reset_warning not in warnings
-                and debug_session_present(inst)
-            ):
-                warnings.append(reset_warning)
+            if pattern is None and debug_session_present(inst):
+                debug_mod.note_coherence_warnings(reset_dropped_breakpoints_warning(inst) + "\n")
 
     conn = daemon_client.connect()
     if conn is None:
@@ -2612,6 +2634,7 @@ def _daemon_wait_request(
                 on_event=on_event,
                 vm_id=inst.vm_id,
                 launch_id=launch_identity(inst),
+                log_id=log_id,
                 pattern=pattern,
                 timeout=deadline,
                 start_offset=start_offset,
@@ -2627,8 +2650,8 @@ def _daemon_wait_request(
     if reply.get("reason") == "replaced":
         # Don't mark the successor unwatchable for future MCP requests.
         raise _WaitReleased(
-            f"[qmu] Note: the daemon no longer watches the selected launch of "
-            f"'{inst.vm_id}'; the wait finished standalone on its original log.\n"
+            f"[qmu] Note: the daemon could not serve the selected launch and console "
+            f"of '{inst.vm_id}'; the wait finished standalone on its original log.\n"
         )
     if reply.get("reason") == "released":
         daemon_client.mark_released(inst.vm_id)
@@ -2656,7 +2679,7 @@ def _wait_via_daemon(
     """
     warnings: list[str] = []
     try:
-        reply = _daemon_wait_request(args, inst, warnings=warnings)
+        reply = _daemon_wait_request(args, inst, log_id=tail.log_id())
     except daemon_client.DaemonError as exc:
         raise QMPError(str(exc)) from exc
     except _WaitReleased as released:
@@ -2680,7 +2703,7 @@ def _wait_via_daemon(
     guest_detail: str | None = None
     if reason == _WAIT_REASON_TERMINAL_PANIC:
         guest = GUEST_PANICKED
-        _settle_console(inst)
+        _settle_console(tail)
     if stopped:
         guest = None
     elif guest is None:
@@ -2688,7 +2711,7 @@ def _wait_via_daemon(
             k: reply[k]
             for k in ("running", "qemu_status", "qmp_busy", "boot_offset") if k in reply
         }})
-        observation = _observe_guest(inst, qmp=probe)
+        observation = _observe_guest(inst, qmp=probe, tail=tail)
         guest = observation.guest
         guest_detail = observation.detail()
     return _finish_wait(
@@ -2707,7 +2730,7 @@ def _wait_via_daemon(
 _CONSOLE_TAIL_LINES = 20
 
 
-def _wait_already_stopped(args: argparse.Namespace, inst: Any) -> Result:
+def _wait_already_stopped(args: argparse.Namespace, inst: Any, tail: SerialTail) -> Result:
     """Bare `wait --vm X` on a VM whose process exited before the wait began.
 
     The retained log is scanned from its last boot, like every other reader.
@@ -2722,7 +2745,7 @@ def _wait_already_stopped(args: argparse.Namespace, inst: Any) -> Result:
         stopped=True, reason=_WAIT_REASON_ALREADY_STOPPED, elapsed=0.0,
         guest=None, guest_detail=None, qmp_state=None,
         qemu_status="unknown", last_event=None, event_data=None,
-        tail=SerialTail(inst.serial_log), boot_offset=inst.guest_epoch_serial_offset or 0,
+        tail=tail, boot_offset=inst.guest_epoch_serial_offset or 0,
     )
 
 
@@ -2776,6 +2799,13 @@ def _finish_wait(
                 remove_instance(current.vm_id)
                 cleaned = True
 
+    current_name = not cleaned and _wait_target_current(inst, tail, allow_log_only=stopped)
+    if not current_name:
+        # A debugger reset warning carries resume/re-arm commands too.
+        debug_mod.reset_coherence_warnings()
+        if guest == GUEST_PAUSED:
+            guest_detail = None  # No current debugger ownership can be inferred.
+
     result = {
         "ok": stopped,
         "vm_id": inst.vm_id,
@@ -2800,7 +2830,9 @@ def _finish_wait(
         },
     }
 
-    if reason == _WAIT_REASON_TERMINAL_PANIC:
+    if not current_name and reason != "process_exited":
+        lines = [f"Original VM '{inst.vm_id}': {reason} (elapsed={elapsed:.2f}s).", _WAIT_REPLACED_HINT]
+    elif reason == _WAIT_REASON_TERMINAL_PANIC:
         lines = [
             f"VM '{inst.vm_id}' guest PANICKED ({reason}, elapsed={elapsed:.2f}s); "
             f"its QEMU process is still running.",
@@ -2808,10 +2840,14 @@ def _finish_wait(
             f"preserved for `qmu crash {vm_selector(inst.vm_id)}`.",
         ]
     elif reason == _WAIT_REASON_ALREADY_STOPPED:
+        retained = (
+            "its retained log was scanned and kept" if tail.log_id() is not None
+            else "no console was readable"
+        )
         lines = [
             f"VM '{inst.vm_id}' stopped ({reason}, elapsed={elapsed:.2f}s): it "
-            f"had exited before this wait began; its retained log was scanned "
-            f"and kept (remove with: qmu prune {vm_selector(inst.vm_id)})."
+            f"had exited before this wait began; {retained} "
+            f"(remove with: qmu prune {vm_selector(inst.vm_id)})."
         ]
     else:
         lines = [
@@ -2820,7 +2856,7 @@ def _finish_wait(
         ]
     if guest is not None:
         lines.append(f"Guest: {guest}" + (f" ({guest_detail})" if guest_detail else ""))
-    observation_suffix = "" if stopped else " (QEMU process still running)"
+    observation_suffix = "" if stopped or not current_name else " (QEMU process still running)"
     if qmp_state == QMP_BUSY and not stopped:
         lines.append(
             "QMP: busy (held by another client — another qmu command such as "
@@ -2842,6 +2878,9 @@ def _finish_wait(
         lines.append("[qmu] Instance metadata cleaned up.")
     if stopped:
         exit_code = 0
+    elif not current_name:
+        exit_code = 3 if reason == _WAIT_REASON_TERMINAL_PANIC else 124
+        result["hint"] = _WAIT_REPLACED_HINT
     elif reason == _WAIT_REASON_TERMINAL_PANIC:
         exit_code = 3
         selector = vm_selector(inst.vm_id)
@@ -2856,8 +2895,10 @@ def _finish_wait(
         selector = vm_selector(inst.vm_id)
         result["hint"] = (
             "VM still running after --timeout; raise --timeout, or check "
-            f"qmu status {selector}; qmu log {selector} --tail 50"
+            f"qmu status {selector}"
         )
+        if tail.log_id() is not None:
+            result["hint"] += f"; qmu log {selector} --tail 50"
     return Result(data=result, text=lines, stem="wait", exit_code=exit_code).warn(*warnings)
 
 
@@ -2867,22 +2908,22 @@ _CRASH_SETTLE_INTERVAL = 0.2
 _CRASH_SETTLE_MAX = 3.0
 
 
-def _settle_console(inst: Any) -> None:
+def _settle_console(tail: SerialTail) -> None:
     """Wait until the serial log stops growing before extracting a crash.
 
     Bounded: a guest that keeps printing forever must not stall the wait.
     """
     deadline = time.monotonic() + _CRASH_SETTLE_MAX
-    previous = serial_log_offset(inst.serial_log)
+    previous = serial_log_offset(tail)
     while time.monotonic() < deadline:
         time.sleep(_CRASH_SETTLE_INTERVAL)
-        current = serial_log_offset(inst.serial_log)
+        current = serial_log_offset(tail)
         if current == previous:
             break
         previous = current
 
 
-def _wait_for_pattern(args: argparse.Namespace) -> Result:
+def _wait_for_pattern(args: argparse.Namespace, inst: VMInstance, tail: SerialTail) -> Result:
     """Block until a regex matches a serial console line.
 
     This replaces the `until grep -q ... serial.log; do sleep 2; done` shell
@@ -2890,20 +2931,6 @@ def _wait_for_pattern(args: argparse.Namespace) -> Result:
     guest panics before printing the expected marker, and it hangs forever
     when the VM dies. Both terminate here with a distinguishable exit code.
     """
-    # A short-lived probe can exit before the caller starts waiting. Explicit
-    # selection may inspect its retained evidence; implicit selection remains
-    # running-only so an old stopped VM cannot silently satisfy a new wait.
-    inst = None
-    if args.vm:
-        info = classify_vm(args.vm, orphan_pids=_orphan_serial_logs())
-        if info["state"] in (VM_RUNNING, VM_STOPPED, VM_HELD_BACK):
-            inst = info["instance"]
-            if info["state"] == VM_RUNNING:
-                inst = debug_mod.check_unwarned_reboot(inst)
-    if inst is None:
-        _require_running(args.vm, "wait")
-        inst = debug_mod.check_unwarned_reboot(choose_instance(args.vm))
-
     try:
         matcher = re.compile(args.pattern)
     except re.error as exc:
@@ -2918,22 +2945,20 @@ def _wait_for_pattern(args: argparse.Namespace) -> Result:
     # `scan_scope`) so a marker that fell outside it is never a silent miss:
     # a `dmesg` replay echoed to the console reproduces the banner and moves
     # this boundary.
-    tail = SerialTail(inst.serial_log)
     try:
-        with tail.follow(lambda: instance_alive(inst)):
-            daemon = _daemon_state(inst)
-            epoch_offset = inst.guest_epoch_serial_offset or 0
-            if daemon is not None and isinstance(daemon.get("epoch_offset"), int):
-                epoch_offset = daemon["epoch_offset"]
-            banner_offset = last_boot_offset(tail, start_offset=epoch_offset)
-            start_offset = max(epoch_offset, banner_offset)
-            scan_scope = "boot-banner" if banner_offset > epoch_offset else "epoch"
-            tail.offset = start_offset
-            wait = _pattern_wait_via_daemon if daemon is not None else _pattern_wait_standalone
-            return wait(
-                args, inst, matcher, tail=tail, start=start, deadline=deadline,
-                start_offset=start_offset, scan_scope=scan_scope,
-            )
+        daemon = _daemon_state(inst)
+        epoch_offset = inst.guest_epoch_serial_offset or 0
+        if daemon is not None and isinstance(daemon.get("epoch_offset"), int):
+            epoch_offset = daemon["epoch_offset"]
+        banner_offset = last_boot_offset(tail, start_offset=epoch_offset)
+        start_offset = max(epoch_offset, banner_offset)
+        scan_scope = "boot-banner" if banner_offset > epoch_offset else "epoch"
+        tail.offset = start_offset
+        wait = _pattern_wait_via_daemon if daemon is not None else _pattern_wait_standalone
+        return wait(
+            args, inst, matcher, tail=tail, start=start, deadline=deadline,
+            start_offset=start_offset, scan_scope=scan_scope,
+        )
     except OSError as exc:
         return _pattern_inconclusive(args, inst, str(exc), type(exc).__name__)
 
@@ -2996,7 +3021,7 @@ def _pattern_wait_standalone(
             # visible several hundred ms before the panic epilogue that follows
             # it, so extracting immediately returns whichever half had landed.
             # Let the log settle first, or `crash` is a flake.
-            _settle_console(inst)
+            _settle_console(tail)
             crash = tail.crash(start_offset)
             reason = "crash"
             break
@@ -3151,7 +3176,9 @@ def _pattern_wait_via_daemon(
     here afterwards, exactly as the standalone loop reads it. A `released`
     answer hands the rest of the wait to that loop (#118)."""
     try:
-        reply = _daemon_wait_request(args, inst, pattern=args.pattern, start_offset=start_offset)
+        reply = _daemon_wait_request(
+            args, inst, pattern=args.pattern, start_offset=start_offset, log_id=tail.log_id()
+        )
     except daemon_client.DaemonError as exc:
         if exc.fields.get("inconclusive"):
             # Cleanup can fall between the client's open and the daemon's.
@@ -3174,7 +3201,7 @@ def _pattern_wait_via_daemon(
     terminal_panic_seen = bool(reply.get("terminal_panic_seen"))
     crash: str | None = None
     if reason == "crash":
-        _settle_console(inst)
+        _settle_console(tail)
     if reason in ("crash", "process_exited"):
         crash = tail.crash(start_offset)
     # A timeout can end paused even without a debugger. A busy or lost
@@ -3193,14 +3220,25 @@ def _pattern_wait_via_daemon(
     )
 
 
-def _wait_log_retained(inst: VMInstance, tail: SerialTail) -> bool:
-    """A pinned report survives unlink; advice by name must not follow it (#296)."""
+_WAIT_REPLACED_HINT = (
+    "The original record or console is no longer available under this name. "
+    "Use this wait's captured evidence, not a later command by name."
+)
+
+
+def _wait_target_current(inst: VMInstance, tail: SerialTail, *, allow_log_only: bool) -> bool:
+    """Check the target before building any by-name or debugger recovery (#296)."""
     try:
         with instance_artifacts_lock():
             current = load_instance(inst.vm_id)
-            # A log-only remnant can be read and pruned without a record.
-            return tail.still_named() and (
-                current is None or launch_identity(current) == launch_identity(inst)
+            if current is None:
+                # Retained log-only remnants still support log/crash/prune,
+                # but never a by-name resume or debugger operation.
+                return allow_log_only and tail.still_named() and not instance_alive(inst)
+            # The console is optional for a bare wait. An absent initial
+            # log does not invalidate an otherwise current VM's recovery.
+            return launch_identity(current) == launch_identity(inst) and (
+                tail.log_id() is None or tail.still_named()
             )
     except (OSError, ValueError, RecursionError):
         # Metadata failure limits follow-up advice, not the completed scan.
@@ -3250,6 +3288,15 @@ def _finish_pattern_wait(
         },
     }
 
+    current_name = (matched and not debug_mod.coherence_warnings()) or _wait_target_current(
+        inst, tail, allow_log_only=reason in ("process_exited", "crash")
+    )
+    if not current_name:
+        debug_mod.reset_coherence_warnings()
+    if halt is not None:
+        result["guest_state"] = GUEST_PAUSED
+        result["qemu_status"] = halt
+
     scope_note = (
         f"scanned from byte {start_offset}: "
         + (
@@ -3281,7 +3328,9 @@ def _finish_pattern_wait(
             f"Timed out after {elapsed:.2f}s waiting for /{args.pattern}/ "
             f"on '{inst.vm_id}' ({scope_note}).",
         ]
-        if halt is not None:
+        if halt is not None and not current_name:
+            lines_out.append(f"The original guest was halted (QEMU '{halt}').")
+        elif halt is not None:
             lines_out.append(
                 f"The guest is halted (QEMU '{halt}'): nothing reaches its "
                 "console until it is resumed."
@@ -3291,6 +3340,14 @@ def _finish_pattern_wait(
     vm, p = inst.vm_id, args.pattern
     if matched:
         exit_code = 0
+    elif not current_name:
+        exit_code = 124 if reason == "timeout" else 1
+        if crash and terminal_panic_seen:
+            exit_code = 3
+        result["hint"] = _WAIT_REPLACED_HINT
+        if reason == "process_exited":
+            result["hint"] += " For future runs, use kill --no-clean to retain logs."
+        lines_out.append(result["hint"])
     elif crash and terminal_panic_seen:
         exit_code = 3
         # A stopped VM (explicit --vm on a retained log) has nothing to kill;
@@ -3317,8 +3374,6 @@ def _finish_pattern_wait(
         # instead of a longer --timeout, which cannot help.
         exit_code = 1 if reason == "debugger_stop" else 124
         recovery, stop_text = _wait_halt_recovery(inst, halt)
-        result["guest_state"] = GUEST_PAUSED
-        result["qemu_status"] = halt
         lead = (
             f"VM '{vm}' halted at a debugger stop before /{p}/ matched"
             if reason == "debugger_stop"
@@ -3346,15 +3401,6 @@ def _finish_pattern_wait(
             f"check qmu log {vm_selector(vm)} --tail 50 for the marker (scan started at "
             f"byte {start_offset})"
         )
-    if reason in ("process_exited", "crash") and not _wait_log_retained(inst, tail):
-        # The result and any crash are from the original open file. Neither
-        # log nor prune (nor kill for a panic) can safely target it by name.
-        result["hint"] = (
-            "The original record or console is no longer available under this name. "
-            "Use this wait's captured evidence, not a later command by name. "
-            "For future runs, use kill --no-clean to retain logs."
-        )
-        lines_out.append(result["hint"])
     return Result(data=result, text=lines_out, stem="wait", exit_code=exit_code).warn(*warnings)
 
 

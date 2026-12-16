@@ -218,10 +218,10 @@ def _soft_end_links_to_fatal_panic(lines: list[str], end_index: int) -> bool:
     return False
 
 
-def serial_log_offset(log_path: str | Path) -> int:
+def serial_log_offset(log_path: str | Path | SerialTail) -> int:
     """Return the readable serial stream's current byte size, or zero."""
     try:
-        with Path(log_path).open("rb") as stream:
+        with _open_log(log_path) as stream:
             return os.fstat(stream.fileno()).st_size
     except OSError:
         return 0
@@ -267,6 +267,13 @@ class SerialTail:
                 yield self
             finally:
                 self._pinned = None
+
+    def log_id(self) -> list[int] | None:
+        """JSON-stable identity of the open file, not the current pathname."""
+        if self._pinned is None:
+            return None
+        st = os.fstat(self._pinned[0].fileno())
+        return [st.st_dev, st.st_ino]
 
     def still_named(self) -> bool:
         """Can a new reader at the log path still see this wait's evidence?"""
@@ -379,9 +386,11 @@ def _open_log(source: str | Path | SerialTail) -> AbstractContextManager[BinaryI
     Each reader seeks to its own byte boundary before reading.
     """
     if isinstance(source, SerialTail):
-        if source._pinned is not None:
-            return nullcontext(source._pinned[0])
-        source = source.path
+        if source._pinned is None:
+            # A bare wait can proceed without a console. Never retry that
+            # missing open by name: a different launch may now own the path.
+            raise FileNotFoundError(source.path)
+        return nullcontext(source._pinned[0])
     return Path(source).open("rb")
 
 
@@ -446,7 +455,7 @@ def scan_for_pattern(
 
 
 def extract_crash(
-    log_path: str | Path,
+    log_path: str | Path | SerialTail,
     *,
     start_offset: int = 0,
 ) -> str | None:
@@ -459,7 +468,7 @@ def extract_crash(
     log plainly held. Serial logs are megabytes at most; the walk is linear.
     """
     try:
-        with Path(log_path).open("rb") as stream:
+        with _open_log(log_path) as stream:
             return _crash_from_stream(stream, start_offset)
     except OSError:
         return None
@@ -832,7 +841,7 @@ def _last_boot_index(chunk: bytes) -> int:
 
 
 def count_boot_banners(
-    log_path: str | Path, *, start_offset: int = 0, end_offset: int | None = None
+    log_path: str | Path | SerialTail, *, start_offset: int = 0, end_offset: int | None = None
 ) -> int:
     """How many kernel boot banners appear in `[start_offset, end_offset)`
     (`end_offset` None = EOF).
@@ -846,7 +855,7 @@ def count_boot_banners(
     is counted once.
     """
     try:
-        with Path(log_path).open("rb") as stream:
+        with _open_log(log_path) as stream:
             size = os.fstat(stream.fileno()).st_size
             offset = start_offset if 0 <= start_offset <= size else 0
             stream.seek(offset)
@@ -947,7 +956,7 @@ def is_terminal_panic_start(line: str) -> bool:
     return bool(_headline_positions(line, _FATAL_PANIC)) and not _is_crash_end(line)
 
 
-def has_terminal_panic(log_path: str | Path, *, start_offset: int = 0) -> bool:
+def has_terminal_panic(log_path: str | Path | SerialTail, *, start_offset: int = 0) -> bool:
     """Whether the guest took a panic it cannot return from.
 
     The discriminator between a guest that DIED and one that merely reported a
@@ -957,11 +966,8 @@ def has_terminal_panic(log_path: str | Path, *, start_offset: int = 0) -> bool:
     as death tells the operator to reap a working VM.
     """
     try:
-        with Path(log_path).open("rb") as stream:
-            size = os.fstat(stream.fileno()).st_size
-            offset = start_offset if 0 <= start_offset <= size else 0
-            stream.seek(offset)
-            text = stream.read().decode("utf-8", errors="replace")
+        with _open_log(log_path) as stream:
+            text = _read_scope(stream, start_offset).decode("utf-8", errors="replace")
     except OSError:
         return False
     return _text_has_terminal_panic(text)

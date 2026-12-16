@@ -355,6 +355,27 @@ def test_integer_tool_arguments_accept_whole_numbers_without_rounding():
     run(exercise)
 
 
+def test_endpoint_tools_keep_integer_ports_and_reject_invalid_pins(tmp_path):
+    async def exercise(client):
+        tools = {t.name: t for t in (await client.list_tools()).tools}
+        for name, extra in (("qmu_launch", {}), ("qmu_run", {"command": "true"})):
+            props = tools[name].input_schema["properties"]
+            assert props["ssh_port"]["type"] == props["gdb_port"]["type"] == "integer"
+            args = {
+                **extra, "config": str(tmp_path / "missing.toml"), "no_net": True,
+                "ssh_port": 1.0, "gdb_port": 65535.0,
+            }
+            # Both whole numbers must pass argparse and reach the config gate.
+            env = (await client.call_tool(name, args)).structured_content
+            assert env["qmu_exit"] == 1 and env["error_type"] == "ConfigError"
+            for key, value in (("ssh_port", 0.0), ("gdb_port", 1.5)):
+                env = (await client.call_tool(name, {**args, key: value})).structured_content
+                assert env["qmu_exit"] == 2 and env["error_type"] == "UsageError"
+                assert "--" + key.replace("_", "-") in env["error"]
+
+    run(exercise)
+
+
 def test_empty_config_is_not_omission_on_typed_or_raw_tools(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "qmu.toml").write_text("[machine]\ncpus = 3\n")

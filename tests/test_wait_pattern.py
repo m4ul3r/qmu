@@ -300,6 +300,25 @@ def test_clean_kill_preserves_the_final_scan(wait_env, monkeypatch, capsys, last
         assert "read the retained log" not in payload["hint"]
 
 
+def test_auto_selected_launch_replaced_before_first_open_is_inconclusive(
+    wait_env, monkeypatch, capsys
+):
+    first = _instance(str(wait_env))
+    second = replace(first, started_at="next launch")
+    save_instance(first)
+
+    def select_then_replace(vm):
+        wait_env.unlink()
+        wait_env.write_text("SECOND\n")
+        save_instance(second)
+        return first
+
+    monkeypatch.setattr(lifecycle, "choose_instance", select_then_replace)
+    rc, result = _run_json(capsys, "--pattern", "^SECOND$", "--timeout", "0")
+    assert rc == 4 and result["inconclusive"] and "matched_line" not in result
+    assert load_instance(first.vm_id) == second
+
+
 @pytest.mark.parametrize("backend", ["standalone", "daemon", "released"])
 @pytest.mark.parametrize("successor", ["stopped", "same-log", "log-only"])
 @pytest.mark.parametrize("panic", [False, True])
