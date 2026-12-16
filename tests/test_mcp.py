@@ -422,7 +422,7 @@ def test_daemon_wait_request_forwards_progress_events(monkeypatch):
     calls = []
     token = daemon_client.progress_sink.set(lambda e, s, n: calls.append((e, s, n)))
     try:
-        inst = argparse.Namespace(vm_id="v")
+        inst = argparse.Namespace(vm_id="v", pid=42, pid_start="7", started_at="now", harness=False)
         args = argparse.Namespace(timeout=None, ignore_crash=False)
         reply = lifecycle._daemon_wait_request(args, inst)
     finally:

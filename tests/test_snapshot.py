@@ -119,7 +119,7 @@ class FakeQMP:
     of successive answers) and records `cont`.
     """
 
-    def __init__(self, response: str, *, listing: str = "", running=None, stopped="paused"):
+    def __init__(self, response: str, *, listing: str | Exception = "", running=None, stopped="paused"):
         self._response = response
         self._listing = listing
         self._running = list(running or [])
@@ -130,6 +130,8 @@ class FakeQMP:
     def execute_hmp(self, command_line: str, timeout: float = 30.0) -> str:
         self.calls.append(command_line)
         if command_line == "info snapshots":
+            if isinstance(self._listing, Exception):
+                raise self._listing
             return self._listing
         return self._response
 
@@ -165,23 +167,51 @@ def test_save_passes_through_warning_text_verbatim_when_listed():
     assert save_snapshot(qmp, "clean") == SnapshotResult(True, warn)
 
 
-def test_save_hmp_parse_error_is_a_failure_without_listing():
-    """`savevm has space` → HMP parse error, nothing written (audit D4)."""
-    err = 'savevm: extraneous characters at the end of line\r\nTry "help savevm" for more information'
-    qmp = FakeQMP(err, listing="")
-    result = save_snapshot(qmp, "has space")
-    assert result.ok is False
-    assert "extraneous characters" in result.message
-    assert result.reason == "bad_name"
-    assert qmp.calls == ["savevm has space"]
+@pytest.mark.parametrize("name", [
+    "", "has space", " clean", "clean\n", "clean\0suffix", '"clean"', '"clean',
+    "a" * 256, "é" * 128,
+])
+@pytest.mark.parametrize("operation", [save_snapshot, load_snapshot, delete_snapshot])
+def test_unsafe_tag_cannot_be_reinterpreted_as_a_different_checkpoint(name, operation):
+    qmp = FakeQMP("", listing=_LISTED_CLEAN)
+    result = operation(qmp, name)
+    assert not result.ok and result.reason == "bad_name"
+    assert qmp.calls == [] and qmp.qmp_calls == []
+    if operation is load_snapshot:
+        assert result.restore_state == "none" and not result.guest_paused
 
 
-def test_save_silent_but_unlisted_is_a_failure():
+@pytest.mark.parametrize("name", ["step-1", "-it's-ready", "Error:checkpoint", "é" * 127 + "a"])
+def test_literal_tags_round_trip_at_the_utf8_limit_and_after_a_dash(name):
+    qmp = FakeQMP("", listing=_LISTED_CLEAN.replace("clean", name))
+    assert save_snapshot(qmp, name).ok
+    assert load_snapshot(qmp, name).ok
+    assert delete_snapshot(qmp, name).ok
+    assert [cmd for cmd in qmp.calls if cmd != "info snapshots"] == [
+        f"savevm {name}", f"loadvm {name}", f"delvm {name}",
+    ]
+
+
+def test_numeric_tag_is_not_a_safe_restore_selector_even_if_listed():
+    # The first disk ID is 1 but the tag '1' belongs to the second image.
+    # Recent QEMU prints '--' for both IDs, so the list can't disambiguate.
+    qmp = FakeQMP("", listing=_LISTED_CLEAN + _LISTED_CLEAN.replace("clean", "1"))
+    before = []
+    result = load_snapshot(qmp, "1", before_restore=lambda: before.append(True))
+    assert not result.ok and result.restore_state == "none"
+    assert result.reason == "numeric_name" and not before
+    assert not save_snapshot(qmp, "1").ok
+    assert not any(cmd.startswith(("savevm", "loadvm")) for cmd in qmp.calls)
+    assert delete_snapshot(qmp, "1").ok
+    assert qmp.calls[-1] == "delvm 1"
+
+
+def test_save_silent_but_unlisted_cannot_be_verified():
     qmp = FakeQMP("", listing="")
     result = save_snapshot(qmp, "clean")
     assert result.ok is False
     assert "not listed" in result.message
-    assert result.reason == "hmp"
+    assert result.reason == "unverified"
 
 
 def test_load_empty_output_synthesizes_success_message():

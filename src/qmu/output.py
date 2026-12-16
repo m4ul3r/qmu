@@ -127,6 +127,15 @@ def _spill_path(stem: str, suffix: str) -> Path:
     return Path(name)
 
 
+def _mark_spill(path: Path) -> None:
+    # A rejected artifact (e.g. a date directory symlinked outside the
+    # spill root) is a delivery failure, not a failure of the handler.
+    try:
+        mark_spill_artifact(path)
+    except ValueError as exc:
+        raise OSError(str(exc)) from exc
+
+
 def _estimate_tokens(rendered: str) -> int:
     return math.ceil(len(rendered) / _CHARS_PER_TOKEN)
 
@@ -169,6 +178,58 @@ def _outcome_fields(value: Any) -> dict[str, Any]:
         for key in POINTER_OUTCOME_KEYS
         if key in value and (value[key] is None or isinstance(value[key], (bool, int, str)))
     }
+
+
+def _bounded(text: str) -> str:
+    return text if len(text) <= 512 else text[:509] + "..."
+
+
+def delivery_failure(
+    value: Any, exc: OSError, *, out_path: Path | None, operation_exit: int, dispatched: bool
+) -> dict[str, Any]:
+    """A last, inline receipt. Even the original error and warnings can be huge."""
+    if out_path is None:
+        destination = "automatic spill"
+        hint = "Check space and permissions under QMU_TEMP_DIR or use a writable --out file."
+    else:
+        destination = f"--out {_bounded(str(out_path))!r}"
+        hint = "Choose a writable file for --out or omit it."
+    if dispatched:
+        hint += " The command may have changed state; check its effects before retrying."
+    else:
+        hint += " The command was not dispatched; fix the input error first."
+
+    payload: dict[str, Any] = {
+        "ok": False,
+        "error_type": "OutputDeliveryError",
+        "error": f"Cannot write {destination}: {_bounded(exc.strerror or str(exc))}",
+        "hint": hint,
+        "dispatched": dispatched,
+        "operation_exit": operation_exit,
+    }
+    if not isinstance(value, dict):
+        return payload
+    # Keep the pointer's discriminators, but never substitute an operation's
+    # own (potentially retry-oriented) hint for the delivery recovery above.
+    for key, item in _outcome_fields(value).items():
+        if key in ("error_type", "hint"):
+            key = f"operation_{key}"
+        payload[key] = _bounded(item) if isinstance(item, str) else item
+    if isinstance(value.get("error"), str):
+        payload["operation_error"] = _bounded(value["error"])
+    # This is a path qmu already created (bounded by the filesystem), not
+    # guest output. Clipping it would lose access to the still-running command.
+    if isinstance(value.get("detached_output"), str):
+        payload["detached_output"] = value["detached_output"]
+    for key in ("autoselected", "guest_mutated"):
+        if isinstance(value.get(key), bool):
+            payload[key] = value[key]
+    warnings = value.get("warnings")
+    if isinstance(warnings, list):
+        payload["warnings"] = [_bounded(line) for line in warnings[:8]]
+        if len(warnings) > 8:
+            payload["warnings_omitted"] = len(warnings) - 8
+    return payload
 
 
 def _artifact_payload(
@@ -300,7 +361,7 @@ def write_output_result(
     spill_path = _spill_path(stem, suffix)
     try:
         spill_path.write_bytes(encoded)
-        mark_spill_artifact(spill_path)
+        _mark_spill(spill_path)
     except BaseException:
         spill_path.unlink(missing_ok=True)
         raise
@@ -362,7 +423,7 @@ def write_bytes_result(
     try:
         out_path.write_bytes(raw)
         if spilled:
-            mark_spill_artifact(out_path)
+            _mark_spill(out_path)
     except BaseException:
         if spilled:
             out_path.unlink(missing_ok=True)

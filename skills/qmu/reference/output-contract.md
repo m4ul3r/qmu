@@ -214,3 +214,23 @@ trailer. Branch on the exit code or `ok`, never on the presence of
 `artifact_path`.
 On a terminal, `rootfs cat` spills binary content to a `.bin`. Aged automatic spills are
 reclaimed by `qmu prune --runtime` (`reference/cache.md`).
+
+### Artifact delivery failed (exit 4)
+
+If `--out` or an automatic spill cannot be written, JSON/NDJSON ends with an
+inline `ok: false`, `error_type: "OutputDeliveryError"`, `error` and `hint`,
+not an `artifact_path`. The destination may be incomplete. Check free space
+and permissions; use a writable file, not a directory, for `--out`.
+
+**Check for side effects before retrying.** `dispatched: true` means qmu
+entered the handler, not that the guest necessarily ran. `operation_exit`
+is the qmu exit code before delivery failed; `vm_id`, guest `exit_code`,
+`timed_out` and the other known outcome fields remain inline. For example,
+`operation_exit: 0, exit_code: 0` on `exec` means the guest command succeeded
+even though qmu exited 4. `dispatched: false` means the config gate stopped
+the command before handler entry. Original errors and hints appear as
+`operation_error_type`, `operation_error`, `operation_hint`. This receipt
+omits bulky output and clips long strings and warning lists (`warnings_omitted`
+counts extra entries). If a debugger stop left the guest command running,
+`detached_output` gives the full path to its further output even when the
+hint is clipped. NDJSON chunks already sent stay before the receipt.

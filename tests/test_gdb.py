@@ -7,7 +7,7 @@ import pytest
 
 from qmu import cli
 from qmu.commands import qmp_cmds
-from qmu.instance import VMInstance
+from qmu.instance import VMInstance, save_instance
 
 
 _SYMBOL_FIELDS = {
@@ -49,6 +49,7 @@ def _install_gdb_seams(
     monkeypatch, gdb_vm, *, returncode=0, stdout=_LAUNCH_JSON, stderr="", attached=False
 ):
     calls = []
+    save_instance(gdb_vm)
     monkeypatch.setattr(qmp_cmds, "choose_instance", lambda vm: gdb_vm)
     monkeypatch.setattr(
         qmp_cmds.shutil,

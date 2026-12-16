@@ -74,11 +74,11 @@ from .daemon_client import (
 from .instance import (
     VMInstance,
     instance_alive,
+    launch_identity,
     list_instances,
     load_instance,
     proc_pid_start,
     save_guest_epoch_serial_offset,
-    save_ssh_severed,
 )
 from .paths import cache_home
 from .qmp import QMPBusyError, QMPClient, QMPCommandError, QMPError, QMPTimeoutError
@@ -328,6 +328,7 @@ class VMWatch:
             "watched": True,
             "vm_id": self.vm_id,
             "pid": self.inst.pid,
+            "launch_id": launch_identity(self.inst),
             "running": None if busy else self.running,
             "qemu_status": "unknown" if busy else self.qemu_status,
             "qmp_busy": busy,
@@ -587,7 +588,7 @@ class Daemon:
                 return {"watched": False, "vm_id": vm_id}
             return watch.state()
 
-    def adopt_epoch(self, vm_id: str, offset: int) -> dict[str, Any]:
+    def adopt_epoch(self, vm_id: str, offset: int, launch_id: list[Any]) -> dict[str, Any]:
         """A guest boundary a qmu command persisted with no RESET to show for it.
 
         `loadvm` rewinds the guest without a QMP RESET, so the event stream
@@ -601,7 +602,7 @@ class Daemon:
         """
         with self.cond:
             watch = self.watches.get(vm_id)
-            if watch is None or watch.exited:
+            if watch is None or watch.exited or launch_identity(watch.inst) != launch_id:
                 return {"watched": False, "vm_id": vm_id}
         size = serial_log_offset(watch.inst.serial_log)
         with self.cond:
@@ -707,16 +708,15 @@ class Daemon:
         banner without any reboot. A host reset (`qmu qmp system_reset`) was
         stamped by the qmu command that issued it.
         """
-        inst = load_instance(watch.vm_id)
-        if inst is not None:
-            try:
-                if guest_reset and inst.ssh_port is not None:
-                    inst = save_ssh_severed(inst, "guest reboot")
-                watch.inst = save_guest_epoch_serial_offset(inst, epoch, source="observed")
-            except (OSError, TypeError, ValueError) as exc:
-                _log(f"{watch.vm_id}: could not persist epoch {epoch}: {exc}")
+        try:
+            inst = save_guest_epoch_serial_offset(watch.inst, epoch, guest_reset=guest_reset)
+        except (OSError, TypeError, ValueError) as exc:
+            _log(f"{watch.vm_id}: could not persist epoch {epoch}: {exc}")
+            return
+        if inst is None:
+            return  # Removed or replaced: its namesake's SSH master is not ours.
+        watch.inst = inst
         _log(f"{watch.vm_id}: RESET observed, epoch -> {epoch}")
-        inst = watch.inst
         if not inst.harness and inst.ssh_port is not None and inst.ssh_key:
             try:
                 SSHClient(port=inst.ssh_port, key_path=inst.ssh_key, user=inst.ssh_user).close_control_master()
@@ -755,7 +755,7 @@ class Daemon:
             watch.qmp.close()
         _log(f"{watch.vm_id}: exited ({reason})")
         threading.Thread(
-            target=debug_mod.reap_bridge_on_exit, args=(watch.vm_id,), daemon=True
+            target=debug_mod.reap_bridge_on_exit, args=(watch.inst,), daemon=True
         ).start()
 
     # --- the serial tick ---------------------------------------------------------
@@ -810,7 +810,8 @@ class Daemon:
                 if watch.exited:
                     if watch.exited_at is not None and now - watch.exited_at > EXITED_RETENTION_SECONDS:
                         with self.cond:
-                            self.watches.pop(watch.vm_id, None)
+                            if self.watches.get(watch.vm_id) is watch:
+                                del self.watches[watch.vm_id]
                     continue
                 try:
                     self._scan(watch)
@@ -936,6 +937,7 @@ class Daemon:
         request_id: Any,
         vm_id: str,
         *,
+        launch_id: list[Any],
         timeout: float | None,
         pattern: str | None,
         start_offset: int | None,
@@ -943,8 +945,10 @@ class Daemon:
     ) -> dict[str, Any]:
         with self.cond:
             watch = self.watches.get(vm_id)
-        if watch is None:
-            raise _OpError(f"VM '{vm_id}' is not watched", "NotWatched")
+        # The client pinned its own log before subscribing. If the name was
+        # handed off in between, only that client can finish the original wait.
+        if watch is None or launch_identity(watch.inst) != launch_id:
+            return {"reason": "replaced"}
         start = time.monotonic()
         deadline = start + timeout if timeout is not None else None
         sent_seq = watch.event_seq
@@ -1281,7 +1285,7 @@ class _ClientSession(threading.Thread):
             offset = request.get("offset")
             if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
                 raise _OpError("epoch: 'offset' must be a non-negative integer", "ValueError")
-            return daemon.adopt_epoch(vm_id, offset)
+            return daemon.adopt_epoch(vm_id, offset, request.get("launch_id"))
         if op == "qmp":
             timeout = request.get("qmp_timeout", 30.0)
             return daemon.op_qmp(
@@ -1293,6 +1297,7 @@ class _ClientSession(threading.Thread):
             start_offset = request.get("start_offset")
             return daemon.op_wait(
                 self, request_id, vm_id,
+                launch_id=request.get("launch_id"),
                 timeout=float(timeout) if isinstance(timeout, (int, float)) else None,
                 pattern=request.get("pattern") if isinstance(request.get("pattern"), str) else None,
                 start_offset=int(start_offset) if isinstance(start_offset, int) else None,

@@ -9,7 +9,9 @@ and a real serial log under tmp_path.
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 
@@ -19,6 +21,7 @@ from qmu import cli
 from qmu import instance as instance_mod
 from qmu.commands import lifecycle
 from qmu.instance import VMInstance
+from qmu.paths import instance_json_path, qemu_log_path, qmp_socket_path, serial_log_path
 from qmu.qmp import QMPBusyError, QMPError
 
 
@@ -86,12 +89,12 @@ def _instance(tmp_path, *, harness=True, epoch=0) -> VMInstance:
         vm_id="wait-vm",
         pid=4243,
         pid_start="recorded-start",
-        qmp_socket=str(tmp_path / "wait-vm.qmp.sock"),
+        qmp_socket=str(qmp_socket_path("wait-vm")),
         ssh_port=None,
         ssh_key=None,
         gdb_port=None,
-        serial_log=str(tmp_path / "wait-vm.serial.log"),
-        kernel="/boot/bzImage",
+        serial_log=str(serial_log_path("wait-vm")),
+        kernel=str(tmp_path / "bzImage"),
         rootfs=None,
         memory="4G",
         cpus=2,
@@ -124,6 +127,7 @@ def _invoke_wait(
     last repeats) or a callable of the fake clock's time.
     """
     inst = inst or _instance(tmp_path, harness=harness, epoch=epoch)
+    instance_mod.save_instance(inst)
     if serial is not None:
         Path(inst.serial_log).write_text(serial)
     clock = FakeClock()
@@ -161,11 +165,12 @@ def _invoke_wait(
             AssertionError("wait used pid-only liveness")
         ),
     )
-    monkeypatch.setattr(
-        lifecycle,
-        "remove_instance",
-        lambda vm_id: remove_calls.append(vm_id),
-    )
+
+    def remove(vm_id):
+        remove_calls.append(vm_id)
+        instance_mod.remove_instance(vm_id)
+
+    monkeypatch.setattr(lifecycle, "remove_instance", remove)
     monkeypatch.setattr(lifecycle, "_kill_vm", forbidden_kill)
 
     argv = ["wait", "--vm", "wait-vm"]
@@ -209,6 +214,8 @@ def test_wait_returns_when_the_recorded_process_exits(
     # removed the log it came from (r2-harness finding 1).
     assert payload["console_tail"] == BOOT.rstrip("\n").splitlines()[-20:]
     assert remove_calls == ["wait-vm"]
+    assert instance_mod.load_instance("wait-vm") is None
+    assert not serial_log_path("wait-vm").exists()
     assert qmp.connects >= 1
 
 
@@ -243,7 +250,7 @@ def test_clean_kill_keeps_the_last_boot_receipt(
         with log.open("a") as stream:
             stream.write(BOOT + final)
         alive = False
-        log.unlink()
+        instance_mod.remove_instance(inst.vm_id)
 
     def daemon_reply(*args, **kwargs):
         exit_and_clean()
@@ -263,8 +270,131 @@ def test_clean_kill_keeps_the_last_boot_receipt(
         statuses=[last_probe], serial=BOOT + SURVIVED_OOPS + "old boot\n",
     )
     assert rc == 0 and payload["reason"] == "process_exited"
+    assert payload["cleaned"] is False
     assert payload["console_tail"] == (BOOT + final).splitlines()
     assert payload["crash"] == (TERMINAL_PANIC if final == TERMINAL_PANIC else None)
+
+
+@pytest.mark.parametrize("backend", ["standalone", "released"])
+@pytest.mark.parametrize("successor", ["stopped", "running", "recycled-pid", "unrecorded"])
+def test_wait_does_not_clean_a_reused_name(
+    backend, successor, monkeypatch, capsys, tmp_path
+):
+    """#270: pause the waiter after it opened A's log; reuse the name for B."""
+    first = _instance(tmp_path)
+    if successor == "running":
+        second = replace(first, pid=os.getpid(), pid_start=None)
+    elif successor == "recycled-pid":
+        second = replace(first, pid_start="different-start")
+    elif successor == "stopped":
+        second = replace(first, pid=0)
+    else:
+        second = None
+    log = Path(first.serial_log)
+    # The banner is partway into A's receipt at this byte position. Looking
+    # up B's boot offset after a handoff would silently cut off A's head.
+    other = (
+        "firmware\n" + BOOT
+        + '[ 0.1] Unknown kernel command line parameters "second=1", will be passed to user space.\n'
+    )
+    alive = True
+
+    def reuse(*args, **kwargs):
+        nonlocal alive
+        alive = False
+        instance_mod.remove_instance(first.vm_id)
+        log.write_text(other)
+        qemu_log_path(first.vm_id).write_text("second diagnostics")
+        qmp_socket_path(first.vm_id).write_text("second socket")
+        if second is not None:
+            instance_mod.save_instance(second)
+        if backend == "released":
+            raise lifecycle._WaitReleased("released")
+        return "running"
+
+    if backend == "released":
+        monkeypatch.setattr(lifecycle, "_daemon_state", lambda inst: {})
+        monkeypatch.setattr(lifecycle, "_daemon_wait_request", reuse)
+    rc, payload, *_ = _invoke_wait(
+        monkeypatch, capsys, tmp_path, inst=first, alive=lambda now: alive,
+        statuses=[reuse], serial=BOOT + "first marker\n",
+    )
+    assert rc == 0 and payload["reason"] == "process_exited"
+    assert payload["cleaned"] is False
+    assert payload["console_tail"] == [BOOT.rstrip(), "first marker"]
+    assert payload["unknown_kernel_params"] == []
+    assert instance_mod.load_instance(first.vm_id) == second
+    assert log.read_text() == other
+    assert qemu_log_path(first.vm_id).read_text() == "second diagnostics"
+    assert qmp_socket_path(first.vm_id).read_text() == "second socket"
+
+
+def test_relaunch_cannot_cross_the_wait_ownership_check_and_unlinks(
+    monkeypatch, capsys, tmp_path
+):
+    """Try a real, portless launch at both ends of the cleanup transaction.
+    Nonblocking flock makes either failure deterministic instead of a hang.
+    """
+    from qmu import vm
+    from qmu.config import QMUConfig
+
+    inst = _instance(tmp_path)
+    Path(inst.kernel).touch()
+    flock = fcntl.flock
+    unlink = Path.unlink
+    blocked = []
+
+    def try_launch(when):
+        with monkeypatch.context() as probe:
+            probe.setattr(fcntl, "flock", lambda fd, op: flock(fd, op | fcntl.LOCK_NB))
+            probe.setattr(Path, "unlink", unlink)
+            probe.setattr(vm.subprocess, "Popen", lambda *a, **kw: pytest.fail("overlap"))
+            with pytest.raises(BlockingIOError):
+                vm.launch_vm(config=QMUConfig(), kernel=inst.kernel, name=inst.vm_id, harness=True)
+        blocked.append(when)
+
+    def read_owner(name):
+        current = instance_mod.load_instance(name)
+        try_launch("record read")
+        return current
+
+    def remove(path, *args, **kwargs):
+        if path == qemu_log_path(inst.vm_id):
+            try_launch("last unlink")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(lifecycle, "load_instance", read_owner)
+    monkeypatch.setattr(Path, "unlink", remove)
+    rc, payload, *_ = _invoke_wait(monkeypatch, capsys, tmp_path, inst=inst, alive=[False])
+    assert rc == 0 and payload["cleaned"] is True
+    assert blocked == ["record read", "last unlink"]
+    assert instance_mod.load_instance(inst.vm_id) is None
+
+
+def test_wait_late_reboot_cannot_republish_a_replaced_record(monkeypatch, capsys, tmp_path):
+    first = _instance(tmp_path)
+    second = replace(first, pid=0)
+    log = Path(first.serial_log)
+    scan = lifecycle.scan_console_growth
+
+    def reboot_then_reuse(*args, **kwargs):
+        with log.open("a") as stream:
+            stream.write(BOOT + "first VM rebooted\n")
+        result = scan(*args, **kwargs)
+        log.unlink()
+        log.write_text("second VM\n")
+        instance_mod.save_instance(second)
+        return result
+
+    monkeypatch.setattr(lifecycle, "scan_console_growth", reboot_then_reuse)
+    rc, payload, *_ = _invoke_wait(
+        monkeypatch, capsys, tmp_path, inst=first, alive=[True, False],
+    )
+    assert rc == 0 and payload["reason"] == "process_exited"
+    assert payload["console_tail"] == [BOOT.rstrip(), "first VM rebooted"]
+    assert payload["cleaned"] is False
+    assert instance_mod.load_instance(first.vm_id) == second
+    assert log.read_text() == "second VM\n"
 
 
 def test_wait_non_harness_exit_does_not_auto_clean(monkeypatch, capsys, tmp_path):
@@ -288,6 +418,8 @@ def test_wait_no_clean_preserves_terminal_harness_metadata(
     assert rc == 0
     assert payload["cleaned"] is False
     assert remove_calls == []
+    assert instance_json_path("wait-vm").is_file()
+    assert serial_log_path("wait-vm").read_text() == BOOT
 
 
 @pytest.mark.parametrize(("alive", "expected_rc"), (([False], 0), ([True], 124)))
@@ -948,8 +1080,8 @@ def _stopped_record(tmp_path, *, harness, serial, epoch=0):
         _instance(tmp_path, harness=harness, epoch=epoch),
         pid=0, pid_start=None,
     )
-    Path(inst.serial_log).write_text(serial)
     instance_mod.save_instance(inst)
+    Path(inst.serial_log).write_text(serial)
     monkeypatch_targets = (lifecycle, instance_mod)
     return inst, monkeypatch_targets
 
