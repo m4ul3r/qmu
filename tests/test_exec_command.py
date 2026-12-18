@@ -216,10 +216,8 @@ def test_unquoted_dash_words_are_a_usage_error_with_a_hint(wired, capsys):
     assert exc.value.code == 2
     err = capsys.readouterr().err
     assert "unrecognized arguments: -a" in err
-    assert (
-        "Hint: quote the guest command ('uname -a') or put -- before it "
-        "(qmu exec -- uname -a); qmu flags may appear anywhere." in err
-    )
+    assert "quote the guest command ('uname -a')" in err
+    assert "qmu exec -- uname -a" in err and "not between its arguments" in err
 
 
 def test_unquoted_dash_words_hint_rides_in_the_json_envelope(wired, capsys):

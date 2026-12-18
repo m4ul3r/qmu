@@ -14,13 +14,15 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import signal
 import sys
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
+from .cache import MIN_BUILD_RESIDUE_AGE
 from .config import (
     FORWARD_SPEC_HINT,
     MAX_PORT,
@@ -85,6 +87,21 @@ def _ssh_user(inst: Any) -> str | None:
 def forward_label(forward: dict[str, Any]) -> str:
     """`127.0.0.1:12345 -> guest:2345`, one recorded `--forward`."""
     return f"{forward['host']}:{forward['host_port']} -> guest:{forward['guest_port']}"
+
+
+def _residue_prune_command(
+    trees: Sequence[str] | None, *, dry_run: bool, older_than: float = MIN_BUILD_RESIDUE_AGE
+) -> str:
+    """Keep cleanup advice scoped to the requested trees and a legal age."""
+    words = ["qmu", "prune", "--build-residue"]
+    for tree in trees or ():
+        words += ["--tree", tree]
+    if dry_run:
+        words.append("--dry-run")
+    # Unlike :g, this round-trips fractional thresholds without rounding down.
+    age = max(older_than, MIN_BUILD_RESIDUE_AGE)
+    words += ["--older-than", str(age).removesuffix(".0")]
+    return shlex.join(words)
 
 
 def _auth_refused_hint(inst: VMInstance, *, running: bool = True) -> str:

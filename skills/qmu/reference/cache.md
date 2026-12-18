@@ -106,6 +106,10 @@ qmu prune --build-residue --dry-run   # always preview first
 qmu prune --build-residue
 ```
 
+`qmu cache du --tree linux-6.9.0` suggests a dry run restricted to that
+tree. Repeat `--tree` to select several. The preview keeps the requested
+age, raised to the cleanup minimum of 600 seconds when necessary.
+
 It **never** removes `vmlinux`, `vmlinux.unstripped`, `System.map`, `Makefile`,
 `.config`, anything under `arch/*/boot/`, or any symlink. An interrupted build
 may leave the only usable outputs in its source tree; residue cleanup preserves

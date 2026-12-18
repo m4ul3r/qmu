@@ -226,12 +226,6 @@ def _requested_format(exc: _UsageError, argv: list[str], fmt: str) -> str:
     return fmt
 
 
-_GUEST_COMMAND_HINT = (
-    "Hint: quote the guest command ('uname -a') or put -- before it "
-    "(qmu exec -- uname -a); qmu flags may appear anywhere."
-)
-
-
 def _usage_hint(exc: _UsageError, subcommand: str | None) -> str | None:
     """A follow-up for the usage errors whose fix is not obvious from argparse.
 
@@ -240,7 +234,10 @@ def _usage_hint(exc: _UsageError, subcommand: str | None) -> str | None:
     alone sends callers hunting for a qmu flag named `-a`.
     """
     if exc.message.startswith("unrecognized arguments:") and subcommand in ("exec", "run"):
-        return _GUEST_COMMAND_HINT
+        return (
+            "Hint: quote the guest command ('uname -a') or put -- before it "
+            f"(qmu {subcommand} -- uname -a). {guest.GUEST_FLAG_PLACEMENT}"
+        )
     return None
 
 

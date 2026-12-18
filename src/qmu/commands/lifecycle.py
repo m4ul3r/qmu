@@ -114,6 +114,7 @@ from .._cliutil import (
     _make_ssh,
     _qmp_ctx,
     _resolve_config_from_args,
+    _residue_prune_command,
     _ssh_user,
     _stopped_guest_payload,
     forward_label,
@@ -1807,7 +1808,7 @@ def _handle_prune_build_residue(args: argparse.Namespace) -> Result:
             f"{floor}` or higher, or inspect first with "
             f"`qmu cache du --older-than {older_than:g}`.",
             hint=(
-                f"{_residue_floor_command(getattr(args, 'tree', None), dry_run=True)} "
+                f"{_residue_prune_command(getattr(args, 'tree', None), dry_run=True)} "
                 f"(the lowest threshold prune accepts; residue modified in the "
                 f"last {floor}s stays held back)"
             ),
@@ -1900,18 +1901,6 @@ def _handle_prune_build_residue(args: argparse.Namespace) -> Result:
     )
 
 
-def _residue_floor_command(trees: Sequence[str] | None, *, dry_run: bool) -> str:
-    """The prune at the 600 s floor, scoped like the invocation that asked:
-    advice given after previewing one tree must not reclaim every tree."""
-    words = ["qmu", "prune", "--build-residue"]
-    for tree in trees or ():
-        words += ["--tree", tree]
-    if dry_run:
-        words.append("--dry-run")
-    words += ["--older-than", f"{MIN_BUILD_RESIDUE_AGE:g}"]
-    return shlex.join(words)
-
-
 def _residue_lines(
     report: Any,
     *,
@@ -1958,7 +1947,7 @@ def _residue_lines(
             recovery = (
                 f"Once the build has finished, re-run with a smaller "
                 f"--older-than, down to the {floor}s floor: "
-                f"{_residue_floor_command(trees, dry_run=dry_run)}"
+                f"{_residue_prune_command(trees, dry_run=dry_run)}"
             )
         else:
             recovery = (

@@ -296,6 +296,24 @@ def test_floor_refusal_hint_is_a_command_prune_accepts(cache_root, capsys):
                      "--older-than", advised]) == 0
 
 
+@pytest.mark.parametrize("age", ["0", "1234.56789", "86400"])
+def test_cache_du_preview_keeps_every_requested_tree(cache_root, capsys, age):
+    selected = ["linux-6.9.0", "linux-Jo's test; build"]
+    for name in [*selected, "linux-unrelated"]:
+        _age_tree(_tree(cache_root, name), 200_000)
+    args = ["--tree", selected[0], "--tree", selected[1], "--older-than", age]
+    assert cli.main(["cache", "du", *args]) == 0
+    advice = capsys.readouterr().out.split("Reclaim with: ", 1)[1].splitlines()[0]
+    command, *argv = shlex.split(advice)
+    assert command == "qmu" and "--dry-run" in argv
+    assert cli.main(["--format", "json", *argv]) == 0
+    preview = _json(capsys)
+    assert preview["dry_run"] and not preview["build_residue"]["removed"]
+    residue = preview["build_residue"]
+    assert residue["older_than_seconds"] == max(float(age), cache_mod.MIN_BUILD_RESIDUE_AGE)
+    assert {entry["group"] for entry in residue["would_remove"]} == set(selected)
+
+
 def test_held_back_advice_keeps_the_tree_scope(cache_root, capsys):
     """Advice given after previewing one tree must not reclaim the others."""
     mine = _tree(cache_root, "linux-7.0")
