@@ -24,6 +24,11 @@ sparse ext4 images, so `st_size` can exceed their physical allocation;
 group goes before `cache` (`qmu --format json cache du`), not between `cache`
 and `du`.
 
+File counts include every pathname. Hardlinked names share one allocation:
+build cleanup lists every eligible name but credits the blocks only once,
+when removing the final link. A protected name or a link outside the selected
+trees can leave the reclaimable size at zero even when files are removed.
+
 ## Instance prunes (`--vm`, `--all`)
 
 `qmu prune --vm <name>` removes a stopped VM's state files — including the
@@ -92,7 +97,7 @@ is exactly that). Always `--dry-run` first there and read `would_kill[].vm_id`.
 aged definitely stale direct `cm-*` Unix sockets under the runtime root. It
 skips live/uncertain SSH controls, explicit `--out` files, unmarked lookalikes,
 symlinks, and unrelated temp names (including arbitrary `/tmp/qmu-*`). Default
-age is 86400 seconds; use `--older-than SECONDS` (non-negative). The command is
+age is 86400 seconds; use `--older-than SECONDS` (finite and non-negative). The command is
 idempotent and never recursively deletes the runtime root.
 
 ## `--build-residue`
@@ -122,8 +127,8 @@ Results are bucketed, and the buckets partition the total:
 
 `--older-than` defaults to 86400 and is **floored at 600s** for this mode:
 kbuild bind-mounts the source tree read-write for the whole build, so a lower
-value is refused rather than clamped. `qmu cache du`/`ls` accept any value (they
-never delete) and annotate when you ask for one prune would refuse.
+value is refused rather than clamped. `qmu cache du`/`ls` accept any finite,
+non-negative age and annotate values below the cleanup floor.
 
 Prevent residue at the source with `tools/kbuild.sh --keep-residue` (default is
 to clean after a successful build).

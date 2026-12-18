@@ -90,6 +90,9 @@ command (and `run`'s boot failure) also keeps the older `kernel_warning` /
   is therefore already on the terminal when the 124 / 3 narrative arrives on
   stderr (stdout stays guest bytes only).
   Detail, `--out` and the spill cut-over: `output-contract.md` → *Streaming*.
+- `exec`, `run`, and `compile --run` accept finite, non-negative `--timeout`
+  values in seconds, including fractions. Out-of-range budgets are usage
+  errors (exit 2) before launch, compilation or opening an output file.
 - `--timeout` (default 30 s; `run` 60 s): on expiry the envelope keeps the
   `stdout`/`stderr` captured so far, `exit_code: null`, `timed_out: true`,
   exit 124 — whether or not the guest still answers. One readiness probe
@@ -251,9 +254,9 @@ partial `run_stdout`/`run_stderr`, `ssh_error` from one readiness probe, and a
 answering SSH …` when it is). A report the run provoked is `crash_detected`/
 `crash` exactly as for `exec`. A lost transport during
 `--run` likewise keeps `run_exit: null` with the partial streams
-(`run_stdout_lossy` when bytes were replaced). Text mode prints `Compiled and
-ran X:` on stderr and the run's stdout on stdout, byte-exact and streamed as
-the program writes it. If compilation fails, both compiler streams go to
+(`run_stdout_lossy` when bytes were replaced). Text mode announces the
+completed build on stderr, before execution. Only the program's stdout goes
+to stdout, byte-exact and streamed. If compilation fails, both compiler streams go to
 stderr in text mode; stdout stays empty, or `--out` writes a zero-byte
 program file and prints its pointer. JSON keeps `compile_exit`,
 `compile_stdout` and `compile_stderr` separate from the run fields.

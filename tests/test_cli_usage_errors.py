@@ -11,6 +11,7 @@ its text-mode output.
 from __future__ import annotations
 
 import json
+import threading
 
 import pytest
 
@@ -22,6 +23,64 @@ def _run(argv, capsys):
         cli.main(argv)
     out, err = capsys.readouterr()
     return exit_info.value.code, out, err
+
+
+@pytest.mark.parametrize("argv", [
+    ["wait", "--vm", "absent"],
+    ["wait", "--vm", "absent", "--pattern", "done"],
+    ["exec", "--vm", "absent", "true"],
+    ["run", "--name", "absent", "--no-replace", "true"],
+    ["compile", "--vm", "absent", "--run", "missing.c"],
+])
+@pytest.mark.parametrize("limit", ["nan", "inf", "-inf", "-1", "1e100", str(threading.TIMEOUT_MAX)])
+def test_unusable_timeout_cannot_dispatch_or_truncate_output(argv, limit, tmp_path, capsys):
+    dest = tmp_path / "previous"
+    dest.write_bytes(b"preserved")
+    code, out, err = _run([*argv, "--out", str(dest), f"--timeout={limit}", "--format=json"], capsys)
+    assert code == 2 and not err
+    data = json.loads(out)
+    assert data["error_type"] == "UsageError" and "--timeout" in data["error"]
+    assert dest.read_bytes() == b"preserved"
+
+
+@pytest.mark.parametrize("command", [["launch"], ["run", "true"]])
+@pytest.mark.parametrize("limit", ["-1", "9" * 400])
+def test_unusable_ssh_deadline_is_a_usage_error(command, limit, capsys):
+    code, out, _ = _run(["--format=json", *command, "--ssh-timeout", limit], capsys)
+    assert code == 2 and "--ssh-timeout" in json.loads(out)["error"]
+
+
+@pytest.mark.parametrize("argv", [
+    ["cache", "du"], ["cache", "ls"], ["prune", "--runtime"],
+    ["prune", "--vm", "absent", "--dry-run"], ["prune", "--build-residue", "--dry-run"],
+])
+@pytest.mark.parametrize("age", ["nan", "inf", "-inf", "1e999"])
+def test_nonfinite_age_rejected_at_parse_time(argv, age, capsys):
+    code, out, err = _run(["--format=ndjson", *argv, f"--older-than={age}"], capsys)
+    assert code == 2 and not err
+    data = json.loads(out)
+    assert data["error_type"] == "UsageError" and "--older-than" in data["error"]
+
+
+@pytest.mark.parametrize("argv", [
+    ["--out", "", "--version"], ["--out=", "version"], ["version", "--out", ""],
+    ["exec", "--vm", "missing", "--out=", "true"],
+    ["dmesg", "--vm", "missing", "--out", ""],
+    ["run", "--out", "", "--no-replace", "--name", "missing", "true"],
+    ["compile", "--run", "missing.c", "--out="], ["config", "init", "--out="],
+    ["prune", "--vm", "missing", "--out="], ["cache", "du", "--ou="],
+])
+@pytest.mark.parametrize("fmt", ["text", "json", "ndjson"])
+def test_empty_output_is_never_an_implicit_stdout(argv, fmt, tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    code, out, err = _run(["--format", fmt, *argv], capsys)
+    assert code == 2 and not (tmp_path / "qmu.toml").exists()
+    if fmt == "text":
+        assert not out and "--out" in err and "non-empty" in err
+    else:
+        data = json.loads(out)
+        assert not err and data["error_type"] == "UsageError"
+        assert "--out" in data["error"] and "non-empty" in data["error"]
 
 
 def test_text_mode_usage_error_is_unchanged(capsys):

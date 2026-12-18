@@ -5,6 +5,10 @@ main skill; this file is the exact exit semantics of `qmu wait` without
 `--pattern`, the auto-clean rule, the disk/`-no-reboot` details, and the
 line/scope rules that decide whether `--pattern` can ever match.
 
+Both waits accept finite, non-negative `--timeout` values in seconds,
+including fractions. Omit it for an unlimited wait. A budget outside the
+host's supported range is a usage error (exit 2) in either daemon mode.
+
 ## `--pattern` matching rules
 
 `--pattern` is a Python regex matched per **complete line**:

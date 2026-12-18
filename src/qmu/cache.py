@@ -30,7 +30,7 @@ import os
 import re
 import stat
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Iterable
 
@@ -85,6 +85,7 @@ MIN_BUILD_RESIDUE_AGE = 600.0
 BUCKET_REFUSED = "refused"
 BUCKET_HELD_BACK = "held_back"
 BUCKET_ELIGIBLE = "eligible"
+_BUCKET_PRIORITY = {BUCKET_ELIGIBLE: 0, BUCKET_HELD_BACK: 1, BUCKET_REFUSED: 2}
 
 
 @dataclass(frozen=True)
@@ -203,17 +204,17 @@ def _iter_files(root: Path):
             yield path, st
 
 
-def _subtree_usage(path: Path, name: str) -> SubtreeUsage:
+def _subtree_usage(path: Path, name: str, seen_links: set[tuple[int, int]]) -> SubtreeUsage:
     allocated = apparent = files = 0
-    seen: set[tuple[int, int]] = set()
     for _fp, st in _iter_files(path):
-        key = (st.st_dev, st.st_ino)
-        if key in seen:
-            continue
-        seen.add(key)
+        files += 1
+        if st.st_nlink > 1:
+            key = (st.st_dev, st.st_ino)
+            if key in seen_links:
+                continue
+            seen_links.add(key)
         allocated += st.st_blocks * 512
         apparent += st.st_size
-        files += 1
     return SubtreeUsage(
         name=name,
         path=path,
@@ -353,6 +354,9 @@ def classify_residue(
         return ResidueReport(float(older_than_seconds), (), empty, empty, empty, empty)
 
     referenced = _instance_referenced_paths()
+    # Hardlinks can span source trees. Keep every candidate pathname for
+    # deletion, but charge its blocks only if all names are in scope.
+    links: dict[tuple[int, int], list[int]] = {}
 
     try:
         entries = sorted(src_root.iterdir())
@@ -373,7 +377,6 @@ def classify_residue(
 
         candidates: list[tuple[Path, os.stat_result]] = []
         newest = 0.0
-        seen: set[tuple[int, int]] = set()
         has_vmlinux = (tree / "vmlinux").is_file()
 
         for path, st in _iter_files(tree):
@@ -395,10 +398,6 @@ def classify_residue(
                     continue
             elif not is_residue_name(name):
                 continue
-            key = (st.st_dev, st.st_ino)
-            if key in seen:
-                continue
-            seen.add(key)
             candidates.append((path, st))
 
         if not candidates:
@@ -427,12 +426,22 @@ def classify_residue(
             items.append(
                 ReclaimItem(
                     path=path,
-                    bytes=st.st_blocks * 512,
+                    bytes=st.st_blocks * 512 if st.st_nlink == 1 else 0,
                     group=tree.name,
                     bucket=bucket,
                     reason=reason,
                 )
             )
+            if st.st_nlink > 1:
+                key = (st.st_dev, st.st_ino)
+                indices = links.setdefault(key, [])
+                indices.append(len(items) - 1)
+                if len(indices) == st.st_nlink:
+                    # A refused or held name keeps the allocation alive.
+                    # Otherwise the last eligible unlink reclaims it.
+                    owner = max(reversed(indices), key=lambda i: _BUCKET_PRIORITY[items[i].bucket])
+                    items[owner] = replace(items[owner], bytes=st.st_blocks * 512)
+                    del links[key]
 
     frozen = tuple(items)
     return ResidueReport(
@@ -465,6 +474,7 @@ def scan_cache(
     """One inventory pass over the cache root, plus residue classification."""
     cache_root = root or cache_home()
     subtrees: list[SubtreeUsage] = []
+    seen_links: set[tuple[int, int]] = set()
     if cache_root.is_dir():
         try:
             children = sorted(cache_root.iterdir())
@@ -477,7 +487,7 @@ def scan_cache(
                 continue
             if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
                 continue
-            subtrees.append(_subtree_usage(child, child.name))
+            subtrees.append(_subtree_usage(child, child.name, seen_links))
 
     residue = classify_residue(
         older_than_seconds=older_than_seconds, now=now, root=cache_root,
@@ -583,7 +593,10 @@ def remove_items(items: Iterable[ReclaimItem]) -> tuple[list[ReclaimItem], list[
         except OSError as exc:
             failed.append((item, exc.strerror or str(exc)))
             continue
-        removed.append(item)
+        # The preview's last link might not be the actual last link: a
+        # sibling unlink may have failed, or a new link may have appeared.
+        freed = st.st_blocks * 512 if st.st_nlink == 1 else 0
+        removed.append(item if item.bytes == freed else replace(item, bytes=freed))
 
     return removed, failed
 

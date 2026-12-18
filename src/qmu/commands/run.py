@@ -45,6 +45,7 @@ from ..ssh import PROBE_AUTH_FAILED, SSHAuthError, SSHClient, probe_refused_auth
 from ..vm import _lock_vm_name, launch_vm
 from .._cliutil import (
     Result,
+    _TimeoutAction,
     _add_common_opts,
     _add_launch_opts,
     _auth_refused_error,
@@ -112,6 +113,7 @@ def _add_run(sub: argparse._SubParsersAction) -> None:
     p.add_argument(
         "--timeout",
         type=float,
+        action=_TimeoutAction,
         default=60.0,
         help="Guest command timeout in seconds (default: 60); on expiry the "
              "output produced so far is still reported (exit 124)",

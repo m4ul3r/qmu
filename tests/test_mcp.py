@@ -239,6 +239,22 @@ def test_argv_managed_options_are_forced_after_parsing(tmp_path):
     assert not out.exists()
 
 
+def test_invalid_budgets_and_empty_output_are_usage_errors_over_mcp():
+    async def exercise(client):
+        for name, arguments, option in (
+            ("qmu_wait", {"vm": "absent", "timeout": 1e100}, "--timeout"),
+            ("qmu_argv", {"argv": ["exec", "--timeout=nan", "true"]}, "--timeout"),
+            ("qmu_argv", {"argv": ["cache", "du", "--older-than=inf"]}, "--older-than"),
+            ("qmu_argv", {"argv": ["--out=", "--version"]}, "--out"),
+        ):
+            result = await client.call_tool(name, arguments)
+            data = result.structured_content
+            assert result.is_error and data["qmu_exit"] == 2
+            assert data["error_type"] == "UsageError" and option in data["error"]
+
+    run(exercise)
+
+
 def test_argv_abbreviations_of_other_options_still_work():
     short = _call("qmu_argv", {"argv": ["status", "--v", "nope"]}).structured_content
     full = _call("qmu_argv", {"argv": ["status", "--vm", "nope"]}).structured_content

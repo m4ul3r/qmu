@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import signal
 import sys
+import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -933,6 +935,12 @@ def _kill_vm(inst: VMInstance, force: bool = False, clean: bool = True) -> bool:
     return False
 
 
+def _output_path(value: str) -> str:
+    if not value:
+        raise argparse.ArgumentTypeError("expected a non-empty file path; omit --out for stdout")
+    return value
+
+
 def _add_top_level_common_opts(parser: argparse.ArgumentParser) -> None:
     """Register --vm/--format/--out on the TOP-LEVEL parser with real defaults.
 
@@ -943,7 +951,7 @@ def _add_top_level_common_opts(parser: argparse.ArgumentParser) -> None:
     """
     parser.add_argument("--vm", default=None, help="VM instance ID (auto-selects if only one)")
     parser.add_argument("--format", choices=["text", "json", "ndjson"], default="text")
-    parser.add_argument("--out", default=None, help="Write output to file instead of stdout")
+    parser.add_argument("--out", type=_output_path, default=None, help="Write output to file instead of stdout")
 
 
 def _add_format_opts(parser: argparse.ArgumentParser) -> None:
@@ -954,9 +962,35 @@ def _add_format_opts(parser: argparse.ArgumentParser) -> None:
         "--format", choices=["text", "json", "ndjson"], default=argparse.SUPPRESS,
     )
     parser.add_argument(
-        "--out", default=argparse.SUPPRESS,
+        "--out", type=_output_path, default=argparse.SUPPRESS,
         help="Write output to file instead of stdout",
     )
+
+
+def _nonnegative_seconds(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a number of seconds") from exc
+    if not math.isfinite(seconds) or seconds < 0:
+        raise argparse.ArgumentTypeError("must be non-negative and finite")
+    return seconds
+
+
+# Daemon waits and QMP calls give their reply sockets five extra seconds.
+# Use the same ceiling standalone so changing backends cannot break a budget.
+MAX_TIMEOUT_SECONDS = threading.TIMEOUT_MAX - 5.0
+
+
+class _TimeoutAction(argparse.Action):
+    """Check every deadline before dispatch, preserving int/float for MCP."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if not 0 <= values <= MAX_TIMEOUT_SECONDS:
+            raise argparse.ArgumentError(
+                self, f"must be non-negative and finite (maximum {MAX_TIMEOUT_SECONDS:.0f} seconds)"
+            )
+        setattr(namespace, self.dest, values)
 
 
 class _PortAction(argparse.Action):
@@ -1072,7 +1106,8 @@ def _add_launch_opts(parser: argparse.ArgumentParser, *, run_mode: bool = False)
             "log after ~10 s of running vCPUs (no-console-output) or an SSH "
             "login refusal (auth-failed) ends the wait early with exit 4."
         )
-    parser.add_argument("--ssh-timeout", type=int, default=60, help=ssh_timeout_help)
+    parser.add_argument("--ssh-timeout", type=int, action=_TimeoutAction, default=60,
+                        help=ssh_timeout_help)
     reboot = parser.add_mutually_exclusive_group()
     reboot.add_argument(
         "--no-reboot", dest="no_reboot", action="store_true",
@@ -1138,10 +1173,4 @@ def _add_common_opts(
     top-level defaults (None/"text") guarantee the attributes always exist.
     """
     parser.add_argument("--vm", default=argparse.SUPPRESS, help=vm_help)
-    parser.add_argument(
-        "--format", choices=["text", "json", "ndjson"], default=argparse.SUPPRESS,
-    )
-    parser.add_argument(
-        "--out", default=argparse.SUPPRESS,
-        help="Write output to file instead of stdout",
-    )
+    _add_format_opts(parser)

@@ -486,6 +486,10 @@ def load_config_file(path: Path) -> dict[str, Any]:
     try:
         with source.open("rb") as file:
             raw = tomllib.load(file)
+    except UnicodeDecodeError as exc:
+        raise ConfigError(
+            source, f"invalid UTF-8 at byte {exc.start}", hint="Save the TOML file as UTF-8."
+        ) from exc
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(source, f"failed to parse TOML: {exc}") from exc
     except OSError as exc:

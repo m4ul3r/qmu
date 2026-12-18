@@ -264,6 +264,54 @@ def _age_tree(src, seconds):
         os.utime(path, (stamp, stamp), follow_symlinks=False)
 
 
+@pytest.mark.parametrize("layout", ["same", "two-trees", "filtered", "protected", "external"])
+def test_hardlink_preview_and_removal_charge_only_the_final_name(cache_root, capsys, layout):
+    src = cache_root / "kernels" / "src"
+    tree = src / "linux-6.9.1"
+    tree.mkdir(parents=True)
+    first = tree / "a.o"
+    first.write_bytes(b"x" * 13_000)
+    blocks = first.stat().st_blocks * 512
+    other = {
+        "same": tree / "b.o",
+        "two-trees": src / "linux-6.9.2" / "b.o",
+        "filtered": src / "linux-6.9.2" / "b.o",
+        "protected": tree / "vmlinux",
+        "external": cache_root / "targets" / "b.o",
+    }[layout]
+    other.parent.mkdir(parents=True, exist_ok=True)
+    other.hardlink_to(first)
+    _age_tree(src, 200_000)
+    scope = ["--tree", tree.name] if layout == "filtered" else []
+    both = layout in ("same", "two-trees")
+    names = {str(first), str(other)} if both else {str(first)}
+    expected = blocks if both else 0
+
+    def query(*args):
+        assert cli.main(["--format", "json", *args, *scope]) == 0
+        return _json(capsys)
+
+    before = query("cache", "du")
+    assert before["total_bytes"] == blocks
+    listing = query("cache", "ls")["build_residue"]["eligible"]
+    preview = query("prune", "--build-residue", "--dry-run")["build_residue"]
+    assert listing["bytes"] == preview["eligible"]["bytes"] == expected
+    assert listing["files"] == preview["eligible"]["files"] == len(names)
+    assert before["build_residue"]["eligible"] == preview["eligible"]
+    assert {i["path"] for i in preview["would_remove"]} == names
+    assert sum(i["bytes"] for i in preview["would_remove"]) == expected
+    assert first.samefile(other)
+
+    real = query("prune", "--build-residue")["build_residue"]
+    assert {i["path"] for i in real["removed"]} == names
+    assert real["files_removed"] == len(names)
+    assert real["bytes_removed"] == sum(i["bytes"] for i in real["removed"]) == expected
+    assert before["total_bytes"] - query("cache", "du")["total_bytes"] == expected
+    assert not first.exists() and other.exists() == (not both)
+    again = query("prune", "--build-residue")["build_residue"]
+    assert again["files_removed"] == again["bytes_removed"] == 0
+
+
 def _advised_older_than(text):
     found = re.findall(r"qmu prune --build-residue[^\n]*?--older-than (\d+)", text)
     assert found, text

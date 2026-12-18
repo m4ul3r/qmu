@@ -602,6 +602,22 @@ def test_missing_source_points_to_the_exact_local_file(wired, host, capsys, tmp_
     assert not ssh.pushes and not ssh.runs
 
 
+@pytest.mark.parametrize("host", [False, True])
+def test_output_open_failure_does_not_claim_execution(wired, source, tmp_path, capsys, host):
+    install, _ = wired
+    install()
+    args = ["compile", "--run", "--out", str(tmp_path), str(source)]
+    if host:
+        args.append("--host")
+
+    assert cli.main(args) == 4
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "Compiled exploit.c" in captured.err and "[qmu] Error:" in captured.err
+    assert "and ran" not in captured.err
+    assert str(tmp_path) in captured.err
+
+
 def test_run_text_mode_stdout_is_the_program_output_only(wired, source, capsys):
     """`compile --run ... > out.txt` must hold only what the program printed:
     the banner, the program's stderr and the `[exit code]` trailer are stderr,
@@ -615,7 +631,7 @@ def test_run_text_mode_stdout_is_the_program_output_only(wired, source, capsys):
     captured = capsys.readouterr()
     assert rc == 1
     assert captured.out == "sizeof(void*)=8\n"
-    assert captured.err == "Compiled and ran exploit.c:\nwarn\n[exit code: 3]\n"
+    assert captured.err == "Compiled exploit.c; preparing to run.\nwarn\n[exit code: 3]\n"
 
 
 @pytest.mark.parametrize("guest_exit", [0, 7])
@@ -662,7 +678,7 @@ def test_run_phase_streams_the_program_output_but_not_compile_diagnostics(
     assert callbacks["chmod +x /root/exploit"] is None
     assert callbacks["seen_live"] == "sizeof(void*)=8\n"
     assert captured.out == "sizeof(void*)=8\n"
-    assert captured.err == "Compiled and ran exploit.c:\n"
+    assert captured.err == "Compiled exploit.c; preparing to run.\n"
 
 
 def test_compile_without_run_keeps_stdout_empty_in_text_mode(wired, source, capsys):

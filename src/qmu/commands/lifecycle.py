@@ -106,12 +106,15 @@ from ..vm import (
 )
 from .._cliutil import (
     Result,
+    _TimeoutAction,
     _add_common_opts,
     _add_launch_opts,
     _auth_refused_error,
     _auth_refused_hint,
     _kill_vm,
     _make_ssh,
+    _nonnegative_seconds,
+    _output_path,
     _qmp_ctx,
     _resolve_config_from_args,
     _ssh_user,
@@ -1606,16 +1609,6 @@ def _reap_recorded_bridge(inst: Any) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _nonnegative_seconds(value: str) -> float:
-    try:
-        seconds = float(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("must be a number of seconds") from exc
-    if seconds < 0:
-        raise argparse.ArgumentTypeError("must be non-negative")
-    return seconds
-
-
 def _add_prune(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser(
         "prune",
@@ -1688,7 +1681,7 @@ def _add_prune(sub: argparse._SubParsersAction) -> None:
         "--format", choices=["text", "json", "ndjson"], default=argparse.SUPPRESS,
     )
     p.add_argument(
-        "--out", default=argparse.SUPPRESS,
+        "--out", type=_output_path, default=argparse.SUPPRESS,
         help="Write output to file instead of stdout",
     )
     p.set_defaults(handler=_handle_prune)
@@ -2331,8 +2324,8 @@ def _add_wait(sub: argparse._SubParsersAction) -> None:
         "serial console"
     )
     p = sub.add_parser("wait", help=description, description=description)
-    p.add_argument("--timeout", type=float, default=None,
-                   help="Max seconds to wait (default: no timeout)")
+    p.add_argument("--timeout", type=float, action=_TimeoutAction, default=None,
+                   help="Max seconds to wait (finite, non-negative; default: no timeout)")
     p.add_argument("--pattern", default=None,
                    help="Block until this regex matches a serial console line, instead of "
                         "waiting for the VM to exit. With explicit --vm, also reads retained "

@@ -879,7 +879,7 @@ def test_compile_run_timeout_on_a_serving_guest_is_124_with_partial_output(
         assert "command" not in payload
     else:
         assert captured.out == "before-timeout\n"
-        assert captured.err.startswith("Compiled and ran slow.c:\n")
+        assert captured.err.startswith("Compiled slow.c; preparing to run.\n")
         assert "timed out" in captured.err
 
 
