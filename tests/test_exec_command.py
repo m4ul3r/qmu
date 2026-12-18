@@ -102,6 +102,8 @@ class WatchedSSH:
         self.pulls: list[tuple[str, str]] = []
 
     def run(self, command, timeout=30.0, check=False, **kwargs):
+        if command.startswith(("mkdir -m 700 ", "rm -rf ")) and ".qmu-compile-" in command:
+            return 0, "", ""
         self.runs.append(command)
         self.timeouts.append(timeout)
         if self._append:
@@ -543,14 +545,13 @@ def test_compile_run_and_dmesg_are_watched_too(wired, tmp_path, capsys, command)
     if command == "compile":
         source = tmp_path / "x.c"
         source.write_text("int main(void){return 0;}\n")
-        # First run() is the guest compile (no watcher); the second is the
-        # executable, which the panic lands under.
+        # Only append the panic on the program's session, not during setup.
         fake._append, pending = "", PANIC
         original = fake.run
 
         def run(cmd, *a, **kw):
             nonlocal pending
-            if cmd.startswith("/root/x"):
+            if kw.get("detach_to") is not None:
                 fake._append, pending = pending, ""
             return original(cmd, *a, **kw)
 
@@ -755,7 +756,7 @@ def test_the_guest_compile_step_is_watched_too(wired, monkeypatch, tmp_path, cap
 
     assert rc == 1
     assert fake.predicate_answers == [True]
-    assert [cmd.startswith("gcc") for cmd in fake.runs] == [True]
+    assert len(fake.runs) == 1 and "gcc " in fake.runs[0]
     assert calls  # QMP was consulted
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is False
@@ -849,7 +850,7 @@ def test_compile_run_timeout_on_a_serving_guest_is_124_with_partial_output(
     original = fake.run
 
     def run(cmd, *a, **kw):
-        if cmd.startswith("/root/slow"):
+        if kw.get("detach_to") is not None:
             fake.runs.append(cmd)
             raise SSHError(
                 f"SSH command timed out after 1.0s: {cmd}", stdout="before-timeout\n"
@@ -865,7 +866,7 @@ def test_compile_run_timeout_on_a_serving_guest_is_124_with_partial_output(
 
     captured = capsys.readouterr()
     assert rc == 124
-    assert fake.runs[-1] == "/root/slow"
+    assert str(Path(fake.pushes[0][1]).with_suffix("")) in fake.runs[-1]
     if fmt == "json":
         payload = json.loads(captured.out)
         assert payload["ok"] is False
@@ -894,7 +895,7 @@ def test_a_panic_under_the_guest_compile_step_is_the_crash_class(wired, tmp_path
     rc = cli.main(["--format", "json", "compile", "--vm", "exec-vm", str(source), "--run"])
 
     assert rc == 3
-    assert [cmd.startswith("gcc") for cmd in fake.runs] == [True]
+    assert len(fake.runs) == 1 and "gcc " in fake.runs[0]
     payload = json.loads(capsys.readouterr().out)
     assert payload["ssh_error"] is True
     assert payload["crash_detected"] is True
@@ -927,7 +928,8 @@ def test_a_panic_under_the_source_push_is_the_crash_class(wired, tmp_path, capsy
     payload = json.loads(capsys.readouterr().out)
     assert payload["crash_detected"] is True
     assert payload["operation"] == "push"
-    assert payload["remote"] == "/root/x.c"
+    assert payload["remote"] == fake.pushes[0][1]
+    assert Path(payload["remote"]).name == "x.c"
 
 
 # --- envelope key consistency -----------------------------------------------
@@ -957,11 +959,16 @@ def test_every_guest_command_envelope_carries_vm_id(wired, tmp_path, capsys, sce
     elif outcome == "timeout":
         kw = {"raises": SSHError("timed out", stdout="p\n")}
     if outcome == "run" or outcome.startswith("run-"):
-        # compile --run: compile succeeds (first run), the executable's result
-        # is the scenario's.
-        results = iter([(0, "", ""), (7 if outcome.endswith("nonzero") else 0, "out\n", "")])
+        # Only the executable's session returns the scenario's exit status.
         fake = wired()
-        fake.run = lambda cmd, *a, **k: (fake.runs.append(cmd), next(results))[1]
+
+        def run(cmd, *a, **kw):
+            fake.runs.append(cmd)
+            if kw.get("detach_to") is not None:
+                return (7 if outcome.endswith("nonzero") else 0), "out\n", ""
+            return 0, "", ""
+
+        fake.run = run
     else:
         fake = wired(**kw)
 

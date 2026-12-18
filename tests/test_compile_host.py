@@ -20,8 +20,10 @@ from __future__ import annotations
 import argparse
 import json
 import shlex
+import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -87,6 +89,8 @@ class FakeSSH:
             raise self.push_raises
 
     def run(self, command, timeout=None, **kwargs):
+        if command.startswith(("mkdir -m 700 ", "rm -rf ")):
+            return 0, "", ""
         self.runs.append(command)
         self._panic()
         if self._run_results:
@@ -125,6 +129,155 @@ def source(tmp_path):
 
 # --- the host path ---------------------------------------------------------
 
+@pytest.fixture
+def shell_guest(wired, tmp_path):
+    """Execute the actual build/run shell lines against an isolated guest tree."""
+    install, _ = wired
+    ssh = install()
+    root = tmp_path / "guest"
+    root.mkdir()
+
+    def push(local, remote, **kwargs):
+        assert remote.startswith("/root/")
+        shutil.copyfile(local, root / remote.removeprefix("/root/"))
+
+    def run(command, timeout, **kwargs):
+        proc = subprocess.run(
+            ["sh", "-c", command.replace("/root/", "./")],
+            cwd=root, capture_output=True, text=True, timeout=timeout,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+
+    ssh.push = push
+    ssh.run = run
+    return ssh, root
+
+
+@pytest.mark.parametrize("host", [False, True])
+@pytest.mark.parametrize("overlap", ["after upload", "before run"])
+def test_overlapping_compiles_run_their_own_program(shell_guest, tmp_path, host, overlap):
+    """Interleave B deterministically while A has uploaded or is blocked before exec."""
+    ssh, root = shell_guest
+    args = ["--format", "json", "compile", "--cc=cc", "--cflags=-O0", "--run"]
+    if host:
+        args.append("--host")
+
+    def build(label):
+        source = tmp_path / label / "-Jo's marker.c"
+        source.parent.mkdir()
+        source.write_text(
+            '#include <stdio.h>\nint main(int n, char **v) {'
+            f'printf("{label}: %s %s\\n", v[1], v[2]); return 0; }}\n'
+        )
+        result = cli.invoke([*args, str(source), "--", "-flag", "Jo's words"])
+        assert result.exit_code == 0, result.data
+        return result.data["run_stdout"]
+
+    second = []
+    if overlap == "after upload":
+        push = ssh.push
+
+        def interleave(*a, **kw):
+            push(*a, **kw)
+            ssh.push = push
+            second.append(build("B"))
+
+        ssh.push = interleave
+    else:
+        run = ssh.run
+
+        def interleave(*a, **kw):
+            if kw.get("detach_to") is not None:
+                ssh.run = run
+                second.append(build("B"))
+            return run(*a, **kw)
+
+        ssh.run = interleave
+
+    assert build("A") == "A: -flag Jo's words\n"
+    assert second == ["B: -flag Jo's words\n"]
+    assert not list(root.iterdir())
+
+
+@pytest.mark.parametrize("host", [False, True])
+@pytest.mark.parametrize("flag", ["-fsyntax-only", "-c"])
+def test_only_a_fresh_executable_can_run_or_replace_an_install(shell_guest, source, host, flag):
+    _, root = shell_guest
+    args = ["--format", "json", "compile", "--cc=cc", str(source)]
+    if host:
+        args.append("--host")
+    source.write_text('int main(void) { return 7; }\n')
+    installed = cli.invoke([*args, "--cflags=-O0"])
+    assert installed.exit_code == 0, installed.data
+    binary = root / source.stem
+    assert subprocess.run([binary], cwd=root).returncode == 7
+    expected = {binary}
+    if not host:
+        published = root / source.name
+        assert published.read_bytes() == source.read_bytes()
+        expected.add(published)
+
+    source.write_text("int main(void) { return 0; }\n")
+    for mode in (["--run"], []):
+        failure = cli.invoke([*args, f"--cflags={flag}", *mode])
+        assert failure.exit_code == 1, failure.data
+        assert not failure.data.get("compiled") and "run_exit" not in failure.data
+        assert failure.data["compile_exit"] != 0
+        assert "no usable executable" in failure.data["compile_stderr"]
+        assert failure.data["compiled_on"] == ("host" if host else "guest")
+        assert set(root.iterdir()) == expected
+        assert subprocess.run([binary], cwd=root).returncode == 7
+
+
+def test_detached_run_owns_its_files_until_the_guest_exits(shell_guest, source, tmp_path):
+    ssh, root = shell_guest
+    run = ssh.run
+    pending = []
+
+    def stop(command, timeout, **kwargs):
+        if kwargs.get("detach_to") is not None:
+            pending.append(command)
+            raise SSHAborted("halted", detached_output=tmp_path / "detached")
+        return run(command, timeout, **kwargs)
+
+    ssh.run = stop
+    source.write_text('int main(void) { return 7; }\n')
+    result = cli.invoke(["--format", "json", "compile", "--run", "--cflags=-O0", str(source)])
+    assert result.exit_code == 1 and result.data["detached_output"]
+    # Resume the command only after qmu has returned to its caller.
+    assert run(pending.pop(), 5) == (7, "", "")
+    assert not list(root.iterdir())
+
+
+def test_failed_upload_cleans_only_the_new_build(shell_guest, source):
+    ssh, root = shell_guest
+    sentinel = root / source.stem
+    sentinel.write_bytes(b"installed")
+    push = ssh.push
+
+    def fail_after_copy(local, remote, **kwargs):
+        push(local, remote, **kwargs)
+        raise SSHError("SCP push timed out")
+
+    ssh.push = fail_after_copy
+    with pytest.raises(SSHError, match="SCP push timed out"):
+        cli.invoke(["--format", "json", "compile", "--run", str(source)])
+    assert list(root.iterdir()) == [sentinel]
+    assert sentinel.read_bytes() == b"installed"
+
+
+@pytest.mark.parametrize("host", [False, True])
+def test_user_runs_the_private_program_outside_root(wired, source, host):
+    install, _ = wired
+    ssh = install()
+    args = ["--format", "json", "compile", "--run", "--user", "nobody"]
+    result = cli.invoke([*args, *(["--host"] if host else []), str(source)])
+    assert result.exit_code == 0 and result.data["run_as"] == "nobody"
+    remote = Path(ssh.pushes[0][1]).with_name(source.stem)
+    assert remote.parent.parent == Path("/tmp")
+    assert "runuser -u nobody" in ssh.runs[-1] and str(remote) in ssh.runs[-1]
+
+
 def test_host_build_never_invokes_gcc_in_the_guest(wired, source, capsys):
     install, _state = wired
     ssh = install()
@@ -132,7 +285,7 @@ def test_host_build_never_invokes_gcc_in_the_guest(wired, source, capsys):
     rc = cli.main(["compile", "--host", str(source)])
 
     assert rc == 0, capsys.readouterr().out
-    assert not any(cmd.startswith("gcc") for cmd in ssh.runs), ssh.runs
+    assert not any("gcc " in cmd for cmd in ssh.runs), ssh.runs
 
 
 def test_host_build_pushes_the_binary_and_makes_it_executable(wired, source):
@@ -147,20 +300,21 @@ def test_host_build_pushes_the_binary_and_makes_it_executable(wired, source):
     assert len(ssh.pushes) == 1
     local, remote = ssh.pushes[0]
     assert local.endswith("/exploit")        # the built binary, not the .c
-    assert remote == "/root/exploit"
-    assert ssh.runs == ["chmod +x /root/exploit"]
+    assert remote.endswith("/exploit")
+    assert f"chmod +x {remote}" in ssh.runs[0]
 
 
 def test_guest_path_still_pushes_source_and_compiles_in_guest(wired, source):
-    """The default path is unchanged: --host is opt-in."""
+    """Without --host, the guest gets the source rather than a binary."""
     install, _state = wired
     ssh = install()
 
     rc = cli.main(["compile", str(source)])
 
     assert rc == 0
-    assert ssh.pushes == [(str(source), "/root/exploit.c")]
-    assert ssh.runs[0].startswith("gcc ")
+    [(local, remote)] = ssh.pushes
+    assert local == str(source) and remote.endswith("/exploit.c")
+    assert "gcc " in ssh.runs[0] and remote in ssh.runs[0]
 
 
 @pytest.mark.parametrize("mode", ["push", "guest", "host"])
@@ -205,14 +359,15 @@ def test_dash_leading_local_operands(monkeypatch, wired, tmp_path, capsys, mode,
         assert remote == "root@localhost:/tmp/"
         assert payload["local"] == operands[-1]
     else:
-        remote_bin = f"/root/{source.stem}"
+        uploaded = remote.removeprefix("root@localhost:")
+        remote_bin = str(Path(uploaded).with_name(source.stem))
         if mode == "host":
-            assert remote == f"root@localhost:{remote_bin}"
+            assert uploaded == remote_bin
             assert source.samefile(shlex.split(payload["compile_cmd"])[-1])
         else:
-            assert remote == f"root@localhost:/root/{name}"
-            assert shlex.split(ssh.runs[0])[-2:] == [remote_bin, f"/root/{name}"]
-        assert shlex.split(ssh.runs[-1]) == [remote_bin, "-arg"]
+            assert Path(uploaded).name == name
+            assert shlex.split(payload["compile_cmd"])[-2:] == [remote_bin, uploaded]
+        assert shlex.join([remote_bin, "-arg"]) in ssh.runs[-1]
 
 
 @pytest.mark.parametrize(
@@ -247,6 +402,7 @@ def test_compiler_is_selected_from_the_guest_arch(monkeypatch, wired, source, ca
 
     def _fake_compile(src, out, cflags, cc, timeout=120.0):
         out.write_bytes(b"\x7fELF fake")
+        out.chmod(0o755)
         return 0, "", "", [*cc, "-o", str(out), str(src)]
 
     monkeypatch.setattr(guest, "resolve_host_cc", _fake_resolve)
@@ -288,7 +444,7 @@ def test_cc_flag_is_honored_by_the_guest_compile_too(wired, source, capsys):
     payload = json.loads(capsys.readouterr().out)
     assert payload["compiled_on"] == "guest"
     assert payload["compile_cmd"].startswith("gcc -O2 -static -lpthread -o ")
-    assert ssh.runs == [payload["compile_cmd"]]
+    assert payload["compile_cmd"] in ssh.runs[0]
 
 
 @pytest.mark.parametrize("fmt", ["json", "ndjson"])
@@ -380,9 +536,13 @@ def test_chmod_failure_is_reported_as_a_compile_failure(
     with an error that points at the guest instead of at the transfer."""
     install, _state = wired
     install(run_results=[(1, "", "chmod: Read-only file system")])
-    monkeypatch.setattr(
-        guest, "host_compile", lambda *args: (0, "", "compiler warning\n", ["cc"])
-    )
+
+    def compile_with_warning(src, out, cflags, cc):
+        out.write_bytes(b"#!/bin/sh\nexit 0\n")
+        out.chmod(0o755)
+        return 0, "", "compiler warning\n", [*cc, "-o", str(out), str(src)]
+
+    monkeypatch.setattr(guest, "host_compile", compile_with_warning)
 
     rc = cli.main(["compile", "--host", "--format", "json", str(source)])
 
@@ -508,7 +668,9 @@ def test_host_build_then_run_executes_the_pushed_binary(wired, source, capsys):
     rc = cli.main(["compile", "--host", "--run", str(source)])
 
     assert rc == 0
-    assert ssh.runs == ["chmod +x /root/exploit", "/root/exploit"]
+    remote = ssh.pushes[0][1]
+    assert f"chmod +x {remote}" in ssh.runs[0]
+    assert remote in shlex.split(ssh.runs[-1])
     assert "pwned" in capsys.readouterr().out
 
 
@@ -530,7 +692,7 @@ def test_run_passes_program_arguments_one_token_each(wired, source, capsys, form
     rc = cli.main(["--format", "json", "compile", *argv])
 
     assert rc == 0
-    assert ssh.runs[-1] == "/root/exploit /tmp/target -1 'two words'"
+    assert shlex.join([ssh.pushes[0][1], "/tmp/target", "-1", "two words"]) in ssh.runs[-1]
     payload = json.loads(capsys.readouterr().out)
     assert payload["run_args"] == ["/tmp/target", "-1", "two words"]
 
@@ -648,7 +810,7 @@ def test_run_phase_streams_the_program_output_but_not_compile_diagnostics(
 
     def run(command, timeout=None, **kwargs):
         callbacks[command] = kwargs.get("on_chunk")
-        if command == "/root/exploit":
+        if kwargs.get("detach_to") is not None:
             kwargs["on_chunk"]("stdout", b"sizeof(void*)=8\n")
             callbacks["seen_live"] = sys.stdout.getvalue()
         return original(command, timeout, **kwargs)
@@ -659,7 +821,7 @@ def test_run_phase_streams_the_program_output_but_not_compile_diagnostics(
 
     captured = capsys.readouterr()
     assert rc == 0
-    assert callbacks["chmod +x /root/exploit"] is None
+    assert callbacks[ssh.runs[0]] is None
     assert callbacks["seen_live"] == "sizeof(void*)=8\n"
     assert captured.out == "sizeof(void*)=8\n"
     assert captured.err == "Compiled and ran exploit.c:\n"

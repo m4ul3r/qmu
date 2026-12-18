@@ -48,6 +48,8 @@ line/scope rules that decide whether `--pattern` can ever match.
   retained stopped logs (including log-only remnants) and returns the same
   match/no-match outcomes without auto-cleaning them. A missing/unreadable
   retained log is an inconclusive error, not evidence the operation failed.
+  `prune --keep-logs` preserves the snapshot/reset boundary of the retained
+  console. Use `log --full` or `crash --full-history` for discarded timelines.
   Without a selector, only running instances are candidates, so an old
   stopped VM cannot silently satisfy a new wait.
 - **Debugged VMs.** Never poll a debugged VM by re-attaching pry

@@ -427,6 +427,20 @@ def test_invalid_prune_flags_are_refused_before_removing_logs():
         assert paths.serial_log_path("retained").read_text() == "boot: retained\n"
 
 
+def test_raw_prune_cannot_override_a_vm_with_global_cleanup():
+    from qmu.runtime import mark_spill_artifact
+
+    spill = paths.spill_root() / "unrelated.txt"
+    spill.write_text("another VM's output")
+    mark_spill_artifact(spill, created_at=1.0)
+    argv = ["--vm", "missing", "prune", "--runtime", "--older-than", "0"]
+    result = _call("qmu_argv", {"argv": argv})
+    env = result.structured_content
+    assert result.is_error and env["qmu_exit"] == 2 and env["error_type"] == "UsageError"
+    assert "--runtime" in env["error"] and "--vm" in env["error"]
+    assert spill.read_text() == "another VM's output"
+
+
 def test_list_tool_filters_retained_vms_by_exact_id():
     _retain_logs("daily", "daily check")
     all_vms = _call("qmu_list").structured_content

@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
+from dataclasses import replace
 
 import pytest
 
 from qmu import cli
 from qmu.commands import lifecycle
-from qmu.instance import VMInstance, load_instance, save_instance
-from qmu.ssh import PROBE_AUTH_FAILED, SSHClient
+from qmu.instance import VMInstance, load_instance, proc_pid_start, save_instance
+from qmu.ssh import PROBE_AUTH_FAILED, PROBE_DOWN, PROBE_READY, SSHClient
 
 
 @pytest.fixture
@@ -19,13 +21,14 @@ def launch_env(tmp_path, monkeypatch):
     serial = tmp_path / "readiness.serial.log"
     serial.write_text("boot observation retained\n")
     inst = VMInstance(
-        vm_id="readiness", pid=0, qmp_socket=str(tmp_path / "unused.qmp"),
+        vm_id="readiness", pid=os.getpid(), pid_start=proc_pid_start(os.getpid()),
+        qmp_socket=str(tmp_path / "unused.qmp"),
         ssh_port=10021, ssh_key=str(tmp_path / "unused-key"), gdb_port=None,
         serial_log=str(serial), kernel="Image", rootfs=None, memory="128M",
         cpus=1, cmdline="console=ttyS0", profile="exploit-dev",
         started_at="2026-09-14T00:00:00Z",
     )
-    state = {"ready": False, "forbid_probe": False}
+    state = {"ready": False, "forbid_probe": False, "probes": 0}
 
     def launch(**kwargs):
         kwargs["before_start"](None)
@@ -38,6 +41,7 @@ def launch_env(tmp_path, monkeypatch):
     class SSH:
         def is_ready(self, timeout=2):
             assert not state["forbid_probe"], "an opted-out readiness probe ran"
+            state["probes"] += 1
             return state["ready"]
 
     monkeypatch.setattr(lifecycle, "launch_vm", launch)
@@ -52,12 +56,13 @@ def test_requested_ssh_timeout_fails_and_retains_vm(launch_env, capsys, output_f
     `run` exits for the same condition — not the SSH-transport class (4). The
     VM, its metadata and serial log are retained; the envelope says
     `timed_out: true` and names the follow-up commands."""
-    inst, serial, _ = launch_env
+    inst, serial, state = launch_env
 
     rc = cli.main(["launch", "--ssh-timeout", "0", "--format", output_format])
     output = capsys.readouterr()
 
     assert rc == 124
+    assert state["probes"] == 1
     if output_format == "text":
         assert "SSH" in output.out
         assert "timeout" in output.out
@@ -84,13 +89,130 @@ def test_successful_ssh_readiness_remains_success(launch_env, capsys):
     _, _, state = launch_env
     state["ready"] = True
 
-    rc = cli.main(["launch", "--format", "json"])
+    rc = cli.main(["launch", "--ssh-timeout", "0", "--format", "json"])
     payload = json.loads(capsys.readouterr().out)
 
     assert rc == 0
+    assert state["probes"] == 1
     assert payload["ok"] is True
     assert payload["ssh_status"] == "ready"
     assert "error" not in payload
+
+
+@pytest.mark.parametrize("fmt", ["json", "text"])
+def test_dead_launch_never_probes_a_recycled_port(launch_env, capsys, monkeypatch, fmt):
+    inst, _, state = launch_env
+    state["forbid_probe"] = True
+    monkeypatch.setattr(lifecycle, "instance_alive", lambda i: False)
+
+    rc = cli.main(["launch", "--append", "kasan.faul=panic", "--format", fmt])
+    output = capsys.readouterr()
+    assert rc == 1
+    if fmt == "json":
+        payload = json.loads(output.out)
+        assert not payload["ok"] and payload["error_type"] == "QMUError"
+        assert payload["vm_id"] == inst.vm_id and payload["pid"] == inst.pid
+        assert payload["ssh_status"] == "vm-exited" and "timed_out" not in payload
+        assert any("kasan.faul" in warning for warning in payload["warnings"])
+        message = payload["error"] + payload["hint"]
+    else:
+        assert not output.out
+        message = output.err
+    assert inst.vm_id in message and f"pid={inst.pid}" in message
+    assert "QEMU exited" in message and "--no-replace" in message
+    assert "--vm" not in message and "retained" not in message
+
+
+def test_exit_during_record_read_invalidates_readiness(launch_env, capsys, monkeypatch):
+    inst, _, state = launch_env
+    state["ready"] = True
+    owned = lifecycle.owns_instance
+    successor = replace(inst, started_at="next launch")
+
+    def read_record(selected):
+        if state["probes"]:
+            save_instance(successor)
+            monkeypatch.setattr(lifecycle, "instance_alive", lambda i: False)
+        return owned(selected)
+
+    monkeypatch.setattr(lifecycle, "owns_instance", read_record)
+    assert cli.main(["launch", "--format", "json"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["pid"] == inst.pid and result["ssh_status"] == "vm-exited"
+    assert load_instance(inst.vm_id) == successor
+
+
+@pytest.mark.parametrize("reply", [PROBE_READY, PROBE_AUTH_FAILED, PROBE_DOWN])
+@pytest.mark.parametrize("loss", ["exit", "handoff"])
+def test_launch_rejects_an_inflight_probe_after_target_loss(
+    launch_env, capsys, monkeypatch, reply, loss
+):
+    inst, serial, _ = launch_env
+    # Same name, PID and port, but a different launch even if the host
+    # could not supply a new process start tick.
+    successor = replace(inst, started_at="2026-09-15T00:00:00Z")
+
+    class SSH(SSHClient):
+        def probe(self, timeout=2):
+            if loss == "exit":
+                monkeypatch.setattr(lifecycle, "instance_alive", lambda i: False)
+            else:
+                save_instance(successor)
+            self.last_probe = reply
+            return reply
+
+    monkeypatch.setattr(lifecycle, "_make_ssh", lambda i: SSH(port=i.ssh_port, key_path=i.ssh_key))
+    rc = cli.main(["launch", "--ssh-timeout", "0", "--format", "json"])
+    output = capsys.readouterr()
+    payload = json.loads(output.out)
+
+    assert rc == 1 and payload["ok"] is False
+    assert payload["vm_id"] == inst.vm_id and payload["pid"] == inst.pid
+    assert payload["ssh_status"] == ("vm-exited" if loss == "exit" else "vm-unverified")
+    assert "timed_out" not in payload and "ssh_error" not in payload
+    assert "--vm" not in output.out + output.err and str(serial) not in output.out
+    assert load_instance(inst.vm_id) == (inst if loss == "exit" else successor)
+
+
+def test_handoff_between_probes_stops_before_another_login(launch_env, capsys, monkeypatch):
+    inst, _, state = launch_env
+
+    def handoff(_):
+        save_instance(replace(inst, pid=inst.pid + 1))
+        state["forbid_probe"] = True
+
+    monkeypatch.setattr(lifecycle.time, "sleep", handoff)
+    assert cli.main(["launch", "--ssh-timeout", "600", "--format", "json"]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["pid"] == inst.pid and payload["ssh_status"] == "vm-unverified"
+    assert state["probes"] == 1
+
+
+@pytest.mark.parametrize("ready", [False, True])
+def test_launch_discards_a_successors_console_diagnostics(launch_env, capsys, monkeypatch, ready):
+    inst, serial, state = launch_env
+    state["ready"] = ready
+    serial.write_text("")
+    successor = replace(inst, pid=inst.pid + 1)
+
+    def qmp(_):
+        save_instance(successor)
+        return lifecycle._QMPProbe(lifecycle.QMP_CONNECTED, status="running", running=True)
+
+    def read_params(*args, **kwargs):
+        save_instance(successor)
+        return ["successor-only=1"]
+
+    monkeypatch.setattr(lifecycle, "_query_qmp", qmp)
+    monkeypatch.setattr(lifecycle, "NO_CONSOLE_OUTPUT_SECONDS", 0.0)
+    monkeypatch.setattr(lifecycle, "extract_unknown_params", read_params)
+    assert cli.main(["launch", "--ssh-timeout", "0", "--format", "json"]) == 1
+    output = capsys.readouterr()
+    payload = json.loads(output.out)
+    assert payload["ssh_status"] == "vm-unverified" and payload["pid"] == inst.pid
+    assert load_instance(inst.vm_id) == successor
+    for stale in ("successor-only", "no-console-output", "--vm"):
+        assert stale not in output.out + output.err
 
 
 @pytest.mark.parametrize("mode", ["--no-wait-ssh", "--harness"])
@@ -564,6 +686,7 @@ def test_matching_or_lone_vm_selector_still_names_the_launch(
 
     def launch(**kwargs):
         seen.update(kwargs)
+        save_instance(inst)
         return inst
 
     monkeypatch.setattr(lifecycle, "launch_vm", launch)

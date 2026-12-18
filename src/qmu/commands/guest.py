@@ -26,7 +26,9 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -1449,6 +1451,7 @@ def _run_guest_command(
     timeout: float,
     sink: _TextStreamSink | _NdjsonStreamSink | None = None,
     user: str | None = None,
+    cleanup: str | None = None,
 ) -> tuple[int, dict[str, Any], str, list[str], list[str | bytes]]:
     """Run `command` in the guest — as `user` when given (#150) — and
     classify the outcome (see :func:`_classify_guest_command`).
@@ -1459,6 +1462,11 @@ def _run_guest_command(
     """
     run_as = user or inst.ssh_user
     wire = _as_user(command, user) if user and user != inst.ssh_user else command
+    if cleanup:
+        # The guest owns a compile --run directory until the command actually
+        # exits, even when qmu detaches at a breakpoint. Keep the trap in the
+        # login shell: _as_user execs, and the target user cannot remove it.
+        wire = f"trap {shlex.quote(cleanup)} EXIT; ( {wire} )"
     status, data, stdout, text, notes = _classify_guest_command(
         ssh, command, inst, timeout=timeout, sink=sink, wire=wire
     )
@@ -1756,22 +1764,25 @@ def _add_compile(sub: argparse._SubParsersAction) -> None:
     p.set_defaults(handler=_handle_compile, trailing_positionals="program_args")
 
 
+_NO_EXECUTABLE = (
+    "Compiler produced no usable executable. Check --cc and --cflags: "
+    "the build must link a program."
+)
+
+
 def _compile_on_host(
     args: argparse.Namespace,
     inst: VMInstance,
-    ssh: SSHClient,
     source: Path,
-    remote_bin: str,
+    push: Callable[[str], None],
 ) -> tuple[int, dict[str, Any]]:
-    """Build `source` on the host for the guest arch and push it to `remote_bin`.
+    """Build `source` on the host and deliver only a fresh executable.
 
     Returns (compile rc, partial result dict) using the SAME key names as the
     in-guest path, so a JSON consumer does not have to branch on where the build
     happened; ``compiled_on`` records which path ran.
     """
     cc = resolve_host_cc(inst.arch, args.cc)
-    # Delivery is watched like every other guest session (panic or halted vCPU).
-    watcher = _guest_abort_watcher(inst, start_offset=serial_log_offset(inst.serial_log))
     with tempfile.TemporaryDirectory(prefix="qmu-compile-") as tmpdir:
         local_bin = Path(tmpdir) / source.stem
         rc, stdout, stderr, argv = host_compile(
@@ -1796,36 +1807,65 @@ def _compile_on_host(
         if rc != 0:
             return rc, result
 
-        ssh.push(str(local_bin), remote_bin, abort_when=watcher)
-
-    # scp does not preserve the mode (no -p in SSHClient._scp_base), so the
-    # pushed binary lands non-executable and --run would fail with a bare
-    # "Permission denied" that reads like a guest problem. chmod is part of
-    # delivering a *runnable* artifact, so its failure is a compile failure.
-    chmod_rc, chmod_out, chmod_err = ssh.run(
-        f"chmod +x {shlex.quote(remote_bin)}", timeout=15, abort_when=watcher
-    )
-    # ...unless the guest vanished under it. rc=255 is both a legal exit code and
-    # what ssh returns when a panic drops the transport, so confirm with the same
-    # liveness probe exec uses and hand the caller the transport-loss path:
-    # reporting a kernel panic as "compilation failed" would bury it. ssh's own
-    # never-connected failure, read from its own log, needs no probe: chmod
-    # never ran (#177).
-    if chmod_rc == 255 and (
-        _never_started(ssh, inst) or _transport_lost(ssh, inst)
-    ):
-        raise _DeliveryTransportLost(
-            "SSH transport lost (rc=255) while delivering the host-built "
-            "binary — guest likely crashed"
-        )
-    if chmod_rc != 0:
-        result["compile_exit"] = chmod_rc
-        result["compile_stderr"] = (
-            (stderr + "\n" if stderr and not stderr.endswith("\n") else stderr)
-            + f"pushed {remote_bin} but could not make it executable: {chmod_err.strip()}"
-        )
-        return chmod_rc, result
+        # Do not let scp diagnose a missing build output or chmod turn an
+        # object file into an apparent executable. A cross-built binary need
+        # not be executable *on this host* (e.g. a noexec temporary mount).
+        try:
+            info = local_bin.lstat()
+        except FileNotFoundError:
+            info = None
+        if not (info and stat.S_ISREG(info.st_mode) and info.st_size and info.st_mode & 0o111):
+            result["compile_exit"] = 1
+            result["compile_stderr"] = _build_diagnostic(stderr, _NO_EXECUTABLE)
+            return 1, result
+        push(str(local_bin))
     return 0, result
+
+
+def _build_diagnostic(stderr: str, message: str) -> str:
+    return (stderr + "\n" if stderr and not stderr.endswith("\n") else stderr) + message
+
+
+def _discard_build(ssh: SSHClient, cleanup: str, watcher: _GuestWatcher) -> None:
+    # Only needed if delivery or opening the output failed before a guest
+    # shell took ownership. Never replace the original error with an SSH
+    # failure trying to clean an unreachable guest.
+    if watcher.halt is not None or watcher():
+        return
+    try:
+        ssh.run(cleanup, timeout=2, abort_when=watcher)
+    except (SSHError, OSError):
+        pass
+
+
+def _build_script(
+    command: str, directory: str, binary: str, source: str | None,
+    *, run: bool, drop_user: bool,
+) -> str:
+    """Check this invocation's output before publishing it or allowing a run."""
+    out = shlex.quote(binary)
+    steps = [
+        f"trap 'rm -rf {directory}' EXIT",
+        # Keep an exec/exit in a caller-supplied --cc inside the build step.
+        f"( {command}\n) || exit $?",
+        f"[ -f {out} ] && [ ! -L {out} ] && [ -s {out} ] && [ -x {out} ] || "
+        f"{{ echo {shlex.quote(_NO_EXECUTABLE)} >&2; exit 1; }}",
+    ]
+    if run:
+        if drop_user:
+            # Give NAME traversal, never write access to the directory.
+            if source:
+                steps.append(f"rm -f {shlex.quote(source)} || exit $?")
+            steps.append(f"chmod 755 {out} && chmod 711 {directory} || exit $?")
+        steps.append("trap - EXIT")  # hand off to the run shell
+    else:
+        # Rename on the same filesystem, never truncate a sibling's binary
+        # in place or treat an existing directory as a successful install.
+        for path in (source, binary):
+            if path:
+                dest = f"/root/{posixpath.basename(path)}"
+                steps.append(f"mv -fT {shlex.quote(path)} {shlex.quote(dest)} || exit $?")
+    return "\n".join(steps)
 
 
 def _compiler_notes(stdout: str, stderr: str) -> list[str | bytes]:
@@ -1887,31 +1927,74 @@ def _handle_compile(args: argparse.Namespace) -> Result:
             vm_id=inst.vm_id,
         )
 
+    if source.stem in ("", ".", ".."):
+        raise QMUError(
+            f"Invalid executable name: {source.stem!r}",
+            hint="Rename the source to a file such as program.c", vm_id=inst.vm_id,
+        )
+    with ExitStack() as cleanup:
+        return _compile_and_run(args, inst, source, cleanup)
+
+
+def _compile_and_run(
+    args: argparse.Namespace, inst: VMInstance, source: Path, cleanup: ExitStack,
+) -> Result:
     ssh = _make_ssh(inst)
-    name = source.stem
-    # The SSH user's home (/root) is unreadable to another account, so a
-    # binary that runs as --user is built into /tmp (#150).
-    remote_dir = "/tmp" if args.user and args.user != inst.ssh_user else "/root"
-    remote_src = f"{remote_dir}/{source.name}"
-    remote_bin = f"{remote_dir}/{name}"
+    drop_user = bool(args.user and args.user != inst.ssh_user)
+    parent = "/tmp" if drop_user else "/root"
+    directory = f"{parent}/.qmu-compile-{uuid.uuid4().hex}"
+    remote_bin = f"{directory}/{source.stem}"
+    # Even an extensionless source passed with -x c must not be the output.
+    remote_src = f"{directory}/{source.name if source.suffix else 'input.c'}"
+    remote = remote_bin if args.host_build else remote_src
+    discard = f"rm -rf {directory}"
 
     # The host path delivers a binary (including chmod); the guest path
     # delivers the source. Neither has program output if delivery fails.
     delivery_offset = serial_log_offset(inst.serial_log)
+    watcher = _guest_abort_watcher(inst, start_offset=delivery_offset)
+
+    def push(local: str) -> None:
+        # Claim an empty directory atomically. Never clean up a name that
+        # mkdir refused, nor allocate guest files for a failed host build.
+        rc, _, err = ssh.run(f"mkdir -m 700 {directory}", timeout=15, abort_when=watcher)
+        if rc == 255:
+            _never_started(ssh, inst)  # raises on a refused login
+            raise _DeliveryTransportLost("SSH transport lost creating the guest build directory")
+        if rc:
+            raise QMUError(
+                f"Could not create guest build directory {directory}: {err.strip()}",
+                hint=f"Check free space and write access to {parent} in the guest",
+                vm_id=inst.vm_id,
+            )
+        cleanup.callback(_discard_build, ssh, discard, watcher)
+        ssh.push(local, remote, abort_when=watcher)
+
     try:
         if args.host_build:
-            rc, result = _compile_on_host(args, inst, ssh, source, remote_bin)
+            rc, result = _compile_on_host(args, inst, source, push)
+            if not rc:
+                # scp need not preserve the executable bit.
+                command = f"chmod +x {shlex.quote(remote_bin)}"
+                script = _build_script(
+                    command, directory, remote_bin, None, run=args.run, drop_user=drop_user,
+                )
+                rc, _, err = ssh.run(script, timeout=15, abort_when=watcher)
+                if rc == 255 and (_never_started(ssh, inst) or _transport_lost(ssh, inst)):
+                    raise _DeliveryTransportLost("SSH transport lost delivering the host-built binary")
+                if rc:
+                    result["compile_exit"] = rc
+                    result["compile_stderr"] = _build_diagnostic(
+                        result["compile_stderr"],
+                        f"Pushed {remote_bin} but could not make it executable or install it: {err.strip()}",
+                    )
         else:
-            ssh.push(
-                args.source,
-                remote_src,
-                abort_when=_guest_abort_watcher(inst, start_offset=delivery_offset),
-            )
+            push(args.source)
     except SSHError as exc:
         failure = _classify_transfer_failure(
             exc, inst=inst, start_offset=delivery_offset, operation="push",
             local=f"{source.name} (host-built binary)" if args.host_build else str(source),
-            remote=remote_bin if args.host_build else remote_src, stem="compile",
+            remote=remote, stem="compile",
         )
         return _guest_result(
             data=failure.data, text=failure.text, stem="compile", exit_code=failure.exit_code,
@@ -1925,6 +2008,10 @@ def _handle_compile(args: argparse.Namespace) -> Result:
             f"{args.cc or 'gcc'} {args.cflags} -o {shlex.quote(remote_bin)} "
             f"{shlex.quote(remote_src)}"
         )
+        script = _build_script(
+            compile_cmd, directory, remote_bin, remote_src if args.run or source.suffix else None,
+            run=args.run, drop_user=drop_user,
+        )
         # Watched like the run: a breakpoint armed on a syscall the login shell
         # makes (`uname`) halts the vCPU under gcc, and an unwatched 30 s
         # budget then expired into a bare infra error.
@@ -1932,9 +2019,10 @@ def _handle_compile(args: argparse.Namespace) -> Result:
         watcher = _guest_abort_watcher(inst, start_offset=compile_start_offset)
         try:
             rc, stdout, stderr = ssh.run(
-                compile_cmd, timeout=30, abort_when=watcher
+                script, timeout=30, abort_when=watcher
             )
         except SSHError as exc:
+            cleanup.pop_all()  # the guest shell cleans up when it resumes
             # A halted vCPU (breakpoint under gcc) is the paused envelope, a
             # terminal panic appended under it the crash class with the
             # report; a gcc that merely outran its budget stays infra.
@@ -1964,6 +2052,9 @@ def _handle_compile(args: argparse.Namespace) -> Result:
             "crash_detected": False,
         }
 
+    if rc or not args.run:
+        cleanup.pop_all()  # the build shell's EXIT trap removed its directory
+
     # Every guest-command envelope names its VM, on every path.
     result["vm_id"] = inst.vm_id
 
@@ -1971,7 +2062,7 @@ def _handle_compile(args: argparse.Namespace) -> Result:
         result["ok"] = False
         where = "on the host" if args.host_build else "in the guest"
         result["hint"] = (
-            f"The compiler exited {rc} {where} — fix the errors in "
+            f"Build failed {where} (exit {rc}) — fix the errors in "
             "compile_stderr; pass --cflags/--cc to change the build line"
             + (
                 ""
@@ -2002,7 +2093,7 @@ def _handle_compile(args: argparse.Namespace) -> Result:
         # of `compile` with or without --run collects the same thing.
         return _guest_result(
             data=result,
-            notes=[f"Compiled {source.name} -> {remote_bin}{built_by}"],
+            notes=[f"Compiled {source.name} -> /root/{source.stem}{built_by}"],
             stem="compile",
             exit_code=0,
         )
@@ -2029,8 +2120,9 @@ def _handle_compile(args: argparse.Namespace) -> Result:
     run_cmd = shlex.join([remote_bin, *run_args])
     status, data, stdout, text, notes = _run_guest_command(
         ssh, run_cmd, inst, timeout=args.timeout, sink=sink,
-        user=args.user,
+        user=args.user, cleanup=discard,
     )
+    cleanup.pop_all()  # the run shell's EXIT trap owns it, including on detach
     run_stderr = data.get("stderr", "")
     data = {**result, **_as_run_fields(data), "run_args": run_args}
     return _guest_result(
@@ -2042,9 +2134,8 @@ def _handle_compile(args: argparse.Namespace) -> Result:
 def _as_run_fields(data: dict[str, Any]) -> dict[str, Any]:
     """Rename exec's stream/exit keys to the compile envelope's `run_*` ones.
 
-    `command` is dropped: the envelope already names what ran
-    (`compile_cmd`, and the binary is `/root/<stem>`, or `/tmp/<stem>` under
-    `--user`); `run_as` stays as is.
+    `command` is dropped: the binary path is private to this invocation;
+    `compile_cmd`, `run_args` and `run_as` identify the build and run.
     """
     renamed = dict(data)
     renamed.pop("command", None)

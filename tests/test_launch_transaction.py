@@ -287,6 +287,43 @@ def test_portless_launch_excludes_only_its_own_name(
     assert qmp_socket_path(name).exists()
 
 
+def test_reuse_retires_the_kept_console_scope_only_on_commit(tmp_path, monkeypatch):
+    from qmu.instance import find_instance, remove_instance, save_guest_epoch_serial_offset
+    from qmu.paths import serial_epoch_path
+
+    name = "kept"
+    options = dict(config=QMUConfig(), kernel=str(_kernel(tmp_path)), name=name, harness=True)
+    serial = serial_log_path(name)
+
+    def spawn(*args, **kwargs):
+        qmp_socket_path(name).touch()
+        serial.write_text("first\nsecond\n")
+        return FakeProcess(pid=0)
+
+    monkeypatch.setattr(vm_module.subprocess, "Popen", spawn)
+    monkeypatch.setattr(vm_module, "QMPClient", FakeQMP)
+    original = launch_vm(**options)
+    save_guest_epoch_serial_offset(original, len("first\n"))
+    remove_instance(name, keep_logs=True)
+    assert find_instance(name).guest_epoch_serial_offset == len("first\n")
+
+    def failed(*args, **kwargs):
+        serial.write_text("unsuccessful\n")
+        raise FileNotFoundError("missing qemu")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(vm_module.subprocess, "Popen", failed)
+        with pytest.raises(FileNotFoundError, match="missing qemu"):
+            launch_vm(**options)
+    assert find_instance(name).guest_epoch_serial_offset == len("first\n")
+    assert serial.read_text() == "first\nsecond\n"
+
+    launch_vm(**options)
+    assert not serial_epoch_path(name).exists()
+    remove_instance(name, keep_logs=True)
+    assert find_instance(name).guest_epoch_serial_offset == 0
+
+
 @pytest.mark.parametrize("failure", ["callback", "spawn", "exit", "save"])
 def test_failed_relaunch_restores_retained_vm_and_releases_name(
     tmp_path, monkeypatch, failure

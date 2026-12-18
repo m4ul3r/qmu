@@ -232,6 +232,18 @@ use `qmu compile --vm X --run ./-flags.c` or
 `qmu compile --vm X --run -- -flags.c` (also with `--host`). If you supply
 program arguments without `--run`, the error's `hint` gives a corrected command.
 
+Without `--run`, `compile` installs the executable at `/root/<stem>` (for
+example, `/root/exploit`); an in-guest build also leaves `/root/exploit.c`.
+`--run` instead runs a private copy and removes its build directory when
+the program exits, including after a debugger stop. Overlapping builds of
+the same filename do not replace each other's programs. To keep a binary
+for later, compile without `--run` and use `qmu exec` to run it.
+
+Both toolchains must produce a new, nonempty executable. Flags such as
+`--cflags=-fsyntax-only` or `--cflags=-c` therefore fail the build (exit 1,
+`compile_stderr`, no `run_exit`), even if the compiler itself exited 0.
+An older installed program is neither run nor replaced on that failure.
+
 Default CFLAGS `-static -lpthread`. `--cflags` is spliced verbatim into the
 remote `gcc` line (guest shell word-splits it, so `\"` reaches gcc as `"`);
 the `--host` path splits it with `shlex`. A define whose value contains a

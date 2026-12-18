@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 import pytest
 
@@ -58,8 +58,9 @@ def _case(case: str, tmp_path, fmt: str):
         return (
             ["--format", fmt, "compile", "--vm", "state-vm", str(source)],
             [
-                ("ssh", "push", str(source), "/root/x.c"),
-                ("ssh", "run", "gcc -static -lpthread -o /root/x /root/x.c", 30),
+                ("ssh", "run", ANY, 15),  # reserve the build directory
+                ("ssh", "push", str(source), ANY),
+                ("ssh", "run", ANY, 30),
             ],
         )
     if case == "dmesg":
@@ -692,14 +693,12 @@ def test_compile_run_transport_loss_names_the_same_follow_up_as_exec(
     class CompileSSH(LostSSH):
         def __init__(self):
             super().__init__(serial, append=DMESG_PANIC if panicked else "")
-            self._compiled = False
 
         def push(self, local, remote, **kwargs):
             pass
 
         def run(self, command, timeout=30.0, check=False, **kwargs):
-            if not self._compiled:
-                self._compiled = True
+            if kwargs.get("detach_to") is None:
                 return 0, "", ""
             return super().run(command, timeout=timeout)
 
