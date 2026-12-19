@@ -8,11 +8,12 @@ the offline `rootfs` tools.
 
 One positional argument is handed to the guest shell verbatim — quote it to
 use pipes and redirects. Several arguments are shell-quoted and joined
-(`qmu exec --vm X echo hi` runs `echo hi`). Unquoted dash-words belong to qmu
-unless they follow a bare `--`, so `qmu exec --vm X uname -a` is exit 2 with
-`Hint: quote the guest command ('uname -a') or put -- before it (qmu exec --
-uname -a); qmu flags may appear anywhere.` qmu flags (`--vm`, `--timeout`,
-`--format`, `--out`) may appear before or after the command.
+(`qmu exec --vm X echo hi` runs `echo hi`). Keep the guest command and
+its arguments together. Put qmu flags before or after the whole command:
+`qmu exec --vm X --timeout 3 printf hello` and
+`qmu exec --vm X printf hello --timeout 3` work, but
+`qmu exec --vm X printf --timeout 3 hello` exits 2.
+Put all qmu flags before a bare `--`: everything after it goes to the guest.
 
 ```bash
 qmu exec --vm X 'cat /proc/slabinfo | grep kmalloc-192'
@@ -293,8 +294,9 @@ boot.
 
 ```bash
 qmu push --vm X exploit.c                  # → /root/
-qmu push --vm X exploit.c /tmp/exploit.c   # destination file name
-qmu push --vm X exploit.c /tmp/            # trailing / = into that directory
+qmu push --vm X exploit.c /tmp/new.c       # rename the file
+qmu push --vm X exploit.c /tmp             # existing directory → /tmp/exploit.c
+qmu push --vm X exploit.c /tmp/            # require an existing directory
 qmu push --vm X -- -dash /tmp/            # same local file as ./-dash
 qmu pull --vm X /root/output.txt           # → CWD
 qmu pull --vm X /root/output.txt ./results/

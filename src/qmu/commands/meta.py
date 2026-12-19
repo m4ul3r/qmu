@@ -34,6 +34,7 @@ from .. import rootfs as rootfs_mod
 from ..version import VERSION
 from .._cliutil import (
     Result,
+    _residue_prune_command,
     _add_common_opts,
     _add_format_opts,
     _nonnegative_seconds,
@@ -191,10 +192,8 @@ def _handle_cache_du(args: argparse.Namespace) -> Result:
             lines.append(f"  {'':<10}   {reason}")
     if residue.eligible.bytes:
         lines.append("")
-        lines.append(
-            f"Reclaim with: qmu prune --build-residue "
-            f"--older-than {max(older_than, MIN_BUILD_RESIDUE_AGE):g} --dry-run"
-        )
+        preview = _residue_prune_command(trees, older_than=older_than, dry_run=True)
+        lines.append(f"Reclaim with: {preview}")
     if note:
         lines.append(note)
 

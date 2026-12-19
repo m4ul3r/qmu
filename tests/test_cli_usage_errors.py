@@ -168,16 +168,23 @@ def test_format_after_double_dash_is_a_guest_argument(capsys):
     assert "qmu: error: unrecognized arguments: --bogus" in err
 
 
+def test_push_help_explains_directory_and_filename_destinations(capsys):
+    code, out, err = _run(["push", "--help"], capsys)
+    assert code == 0 and not err
+    help_text = " ".join(out.split())
+    assert "with or without a trailing slash" in help_text
+    assert "a trailing slash requires a directory" in help_text
+    assert "To rename the file" in help_text
+
+
 def test_guest_command_dash_words_get_a_hint_in_text_and_json(capsys):
     """`qmu exec uname -a` is "unrecognized arguments: -a"; the hint names the
     two working forms. Other subcommands' usage errors fall back to the
     `<prog> --help` default (#74) and print no hint line in text mode."""
-    hint = (
-        "Hint: quote the guest command ('uname -a') or put -- before it "
-        "(qmu exec -- uname -a); qmu flags may appear anywhere."
-    )
     code, out, err = _run(["exec", "--vm", "x", "uname", "-a"], capsys)
     assert code == 2
+    assert "Hint: quote the guest command" in err and "qmu exec -- uname -a" in err
+    hint = err.splitlines()[-1]
     assert out == ""
     assert err.rstrip().endswith(f"qmu: error: unrecognized arguments: -a\n{hint}")
 
@@ -196,6 +203,18 @@ def test_guest_command_dash_words_get_a_hint_in_text_and_json(capsys):
     code, _, err = _run(["launch", "--bogus"], capsys)
     assert code == 2
     assert "Hint" not in err and "--help" not in err.splitlines()[-1]
+
+
+@pytest.mark.parametrize("verb", ["exec", "run"])
+@pytest.mark.parametrize("flag,value", [("--timeout", "3"), ("--user", "nobody")])
+def test_interleaved_guest_flag_error_explains_placement(verb, flag, value, capsys):
+    code, out, err = _run(["--format", "json", verb, "printf", flag, value, "hello"], capsys)
+    assert code == 2 and not err
+    data = json.loads(out)
+    assert data["error_type"] == "UsageError" and "hello" in data["error"]
+    assert "before or after the whole command" in data["hint"]
+    assert "not between its arguments" in data["hint"]
+    assert f"qmu {verb} -- uname -a" in data["hint"]
 
 
 def test_missing_subcommand_under_json_is_an_envelope(capsys):

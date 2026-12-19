@@ -65,7 +65,7 @@ Detail (envelope shapes, `hint`/`warnings[]`, result-style failures, spilling, `
 | `ssh_status: "timeout"`, `timed_out: true` (launch exit 124) | `--ssh-timeout` expired with the guest still booting — or QEMU itself still initialising (`error` says so; then the empty console is not a `console=` problem); nothing broke | VM is retained: `qmu log --vm X --tail 50`, `qmu status --vm X` re-probes SSH, or relaunch with a longer `--ssh-timeout` |
 | `[qmu] Warning: 'console=…' names …` / `'root=/dev/sda' names …` / `'root=/dev/vda' names …` | arch-cmdline lint (also in launch `warnings[]`): `/dev/sda` on x86_64, `/dev/vda` on aarch64/arm | fix before trusting a silent console |
 | `[!] kernel: ./bzImage (CHANGE ME placeholder; not found)` | the starter `qmu.toml` was never edited | set `[boot] kernel`; `[!]` rows drive exit 1 |
-| `Hint: quote the guest command … or put -- before it` (exit 2) | unquoted dash-word in `exec`/`run` | `qmu exec --vm X 'uname -a'` or `qmu exec --vm X -- uname -a` |
+| `Hint: quote the guest command … or put -- before it` (exit 2) | guest dash-word or a qmu flag between guest arguments in `exec`/`run` | Keep the command together: `qmu exec --vm X --timeout 3 -- uname -a` |
 | `inconclusive: true` (`wait --pattern`, exit 4) | the serial log could not be read; not a no-match | fix the log path/permissions; never record as negative |
 | `logs_preserved: true` from `kill` | a crash report is waiting; `.json` + logs stay, `status --vm X` is exit 0 `status: "stopped"` | `qmu crash --vm X`; `qmu prune --vm X` when done (not age-gated) |
 | `held_back` in `prune`/`status`, `held_reason: "age"` | a metadata-free `.qemu.log`/`.qmp.sock` remnant younger than `--older-than` (24 h); `list` shows it `[stopped]` (`profile=? kernel=?`); kill-preserved logs are never held back | `qmu prune --vm X --older-than 0` |
@@ -180,10 +180,10 @@ reflexively. Exit 0 proves the regex matched, not the claim in its text
 ```bash
 qmu exec --vm X "uname -a"                           # quote the command
 qmu exec --vm X -- uname -a                          # or put -- before it
-qmu exec --vm X "./exploit" --timeout 120            # flags before or after; default 30 s
+qmu exec --vm X "./exploit" --timeout 120            # flags before or after the whole command
 qmu compile --vm X exploit.c --run --timeout 120     # push + gcc in guest + run (CFLAGS -static -lpthread)
 qmu compile --vm X poc.c --host --run -- /tmp/t 1 A # host cross-compile, push, run with argv
-qmu push --vm X exploit.c /tmp/exploit.c             # one regular file; trailing / = into that dir
+qmu push --vm X exploit.c /tmp                       # existing directory → /tmp/exploit.c
 qmu pull --vm X /root/output.txt ./results/
 qmu dmesg --vm X --tail 50                           # guest dmesg over SSH; no SSH → qmu log
 ```

@@ -217,6 +217,24 @@ def test_push_preserves_literal_destinations_after_protocol_selection(local_scp,
     assert client.scp_legacy == (protocol == "legacy")
 
 
+def test_push_directory_and_explicit_filename(local_scp, tmp_path):
+    client, _ = local_scp
+    source = tmp_path / "input.bin"
+    directory = Path("existing")
+    directory.mkdir()
+    for destination, target in (
+        ("existing", directory / source.name),
+        ("existing/", directory / source.name),
+        ("renamed.bin", Path("renamed.bin")),
+    ):
+        source.write_bytes(destination.encode() + b"\x00\xff")
+        client.push(str(source), destination)
+        assert target.read_bytes() == source.read_bytes()
+    with pytest.raises(SCPFileError):
+        client.push(str(source), "absent/")
+    assert not Path("absent").exists()
+
+
 @pytest.mark.parametrize("kind", ["symlink", "dangling", "hardlink"])
 def test_pull_updates_the_local_referent(local_scp, tmp_path, kind):
     client, _ = local_scp

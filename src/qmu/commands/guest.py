@@ -366,8 +366,9 @@ def _add_push(sub: argparse._SubParsersAction) -> None:
     )
     p.add_argument("local", help="Local file path (a single regular file; archive directories first)")
     p.add_argument("remote", nargs="?", default="/root/",
-                   help="Remote path (default: /root/); a trailing / means 'into that directory', "
-                        "otherwise it is the destination file name")
+                   help="An existing directory (default: /root/) keeps the local filename "
+                        "with or without a trailing slash; a trailing slash requires a directory. "
+                        "To rename the file, specify a file path such as /tmp/new-name.")
     _add_common_opts(p)
     p.set_defaults(handler=_handle_push)
 
@@ -509,13 +510,19 @@ def _pull(args: argparse.Namespace) -> Result:
 # ---------------------------------------------------------------------------
 
 
+GUEST_FLAG_PLACEMENT = (
+    "Put qmu flags before or after the whole command, not between its arguments. "
+    "If using --, put all qmu flags before it."
+)
+
+
 GUEST_COMMAND_HELP = (
     "Command to run in the guest. ONE argument is handed to the guest shell "
     "verbatim (quote it to use pipes/redirects: 'cat /proc/slabinfo | grep "
     "kmalloc'); SEVERAL arguments are shell-quoted and joined, so `echo hi` "
-    "runs `echo hi`. qmu flags may appear anywhere (`qmu exec \"./exploit\" "
-    "--timeout 120`). Unquoted dash-words belong to qmu unless they follow "
-    "a bare -- (`qmu exec -- uname -a`)."
+    "runs `echo hi`. "
+    f"{GUEST_FLAG_PLACEMENT} "
+    "Use -- to pass dash-words to the guest (`qmu exec -- uname -a`)."
 )
 
 
