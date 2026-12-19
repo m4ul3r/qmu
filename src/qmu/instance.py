@@ -413,17 +413,52 @@ def _log_identity(log: Path) -> list[int]:
     return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
 
 
+_MAX_EPOCH_BYTES = 4096  # Four stat fields and one offset, normally under 150 bytes.
+
+
 def _retained_epoch(vm_id: str, log: Path) -> int:
-    """A kept log has no VM record. Never apply its scope to a different log."""
+    """Only an absent sidecar or a *different* log permits an unscoped scan."""
     try:
-        scope = json.loads(serial_epoch_path(vm_id).read_text())
-        if isinstance(scope, dict) and scope.get("log") == _log_identity(log):
-            offset = scope.get("offset")
-            if type(offset) is int and offset >= 0:
-                return offset
-    except (FileNotFoundError, ValueError):
-        pass
-    return 0
+        fd = os.open(serial_epoch_path(vm_id), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return 0  # Legacy log, or no snapshot/reset boundary to preserve.
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("not a regular file")
+        raw = os.read(fd, _MAX_EPOCH_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > _MAX_EPOCH_BYTES:
+        raise ValueError("epoch metadata too large")
+    scope = json.loads(raw.decode("utf-8"))
+    identity = scope.get("log") if isinstance(scope, dict) else None
+    if (
+        not isinstance(identity, list) or len(identity) != 4
+        or any(type(n) is not int for n in identity) or min(identity[:3]) < 0
+    ):
+        raise ValueError("invalid retained log identity")
+    offset = scope.get("offset")
+    # A zero epoch has no sidecar. Never accept a reset to the start of
+    # discarded history from one that claims to carry a saved boundary.
+    if type(offset) is not int or not 0 < offset <= identity[2]:
+        raise ValueError("invalid retained log offset")
+    current = _log_identity(log)
+    if identity[:2] != current[:2]:
+        return 0  # A replacement at the same path has its own history.
+    if identity != current:
+        raise ValueError("retained log size or modification time changed")
+    return offset
+
+
+@dataclass(kw_only=True)
+class _RetainedVM(VMInstance):
+    # Discovery must still serve unscoped readers and cleanup. Keep the
+    # diagnostic on the remnant, not in the persisted VM record schema.
+    scope_error: str | None = None
+
+
+def retained_scope_error(inst: VMInstance) -> str | None:
+    return inst.scope_error if isinstance(inst, _RetainedVM) else None
 
 
 def _synthesize_orphan(vm_id: str, log_path: Path | None) -> VMInstance:
@@ -433,7 +468,7 @@ def _synthesize_orphan(vm_id: str, log_path: Path | None) -> VMInstance:
     names the conventional path, which readers already treat as "no log"
     when it does not exist.
     """
-    return VMInstance(
+    inst = _RetainedVM(
         vm_id=vm_id,
         pid=0,
         qmp_socket="",
@@ -441,7 +476,6 @@ def _synthesize_orphan(vm_id: str, log_path: Path | None) -> VMInstance:
         ssh_key=None,
         gdb_port=None,
         serial_log=str(log_path if log_path is not None else serial_log_path(vm_id)),
-        guest_epoch_serial_offset=_retained_epoch(vm_id, log_path) if log_path else 0,
         kernel="",
         rootfs=None,
         memory="",
@@ -452,6 +486,12 @@ def _synthesize_orphan(vm_id: str, log_path: Path | None) -> VMInstance:
         harness=False,
         nic_model=None,
     )
+    if log_path is not None:
+        try:
+            inst.guest_epoch_serial_offset = _retained_epoch(vm_id, log_path)
+        except (OSError, ValueError, RecursionError) as exc:
+            inst.scope_error = f"{serial_epoch_path(vm_id)}: {exc}"
+    return inst
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -732,7 +772,12 @@ def remove_instance(vm_id: str, *, keep_logs: bool = False) -> None:
     if not keep_logs:
         serial_log_path(vm_id).unlink(missing_ok=True)
         qemu_log_path(vm_id).unlink(missing_ok=True)
-        serial_epoch_path(vm_id).unlink(missing_ok=True)
+        try:
+            serial_epoch_path(vm_id).unlink(missing_ok=True)
+        except IsADirectoryError:
+            # A directory at the sidecar path isn't a qmu artifact. Leave
+            # its contents alone without aborting the rest of `prune --all`.
+            pass
 
 
 # Keep the resolved ID for errors raised below the handler (e.g. QMP/SSH)

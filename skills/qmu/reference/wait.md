@@ -49,7 +49,13 @@ line/scope rules that decide whether `--pattern` can ever match.
   match/no-match outcomes without auto-cleaning them. A missing/unreadable
   retained log is an inconclusive error, not evidence the operation failed.
   `prune --keep-logs` preserves the snapshot/reset boundary of the retained
-  console. Use `log --full` or `crash --full-history` for discarded timelines.
+  console. If the saved boundary is unreadable or invalid, or the same
+  log has changed since it was kept, both forms of `wait` and default
+  `crash` return **4** (`inconclusive: true`) rather than scanning discarded
+  history. `status` and `list` still describe that VM, with `crash_detected:
+  null`, `inconclusive: true` and `scope_error`. Use `log --full` or
+  `crash --full-history` to inspect all timelines. A replacement log or
+  a legacy log with no saved boundary still uses the latest boot banner.
   Without a selector, only running instances are candidates, so an old
   stopped VM cannot silently satisfy a new wait.
 - **Debugged VMs.** Never poll a debugged VM by re-attaching pry
@@ -139,6 +145,7 @@ use `kill --no-clean`.
 | `3` | `terminal_panic` | `Kernel panic - not syncing` while QEMU still runs: `stopped: false`, `guest: "panicked"`, `crash` populated. `qmu kill --vm X` preserves the report for `qmu crash --vm X` |
 | `124` | `timeout` | `--timeout` elapsed with the process alive; `ok: false`, `stopped: false` |
 | `4` | — | `QMPError`: QMP unreachable for more than 1 s with the pid alive (EOF alone is never success; a persistent failure never cleans the live VM) |
+| `4` | — | `inconclusive: true`: the retained console's saved scope cannot be verified; no crash or console tail is inferred |
 
 - Use `stopped` and `reason` for liveness, **not `qmp`**. On `process_exited`
   the wait keeps the last QMP observation, e.g. `connected` standalone or
@@ -228,4 +235,4 @@ only the `--pattern` codes; the bare-wait table above is the contract.
 | `3` | a terminal panic appeared first (`crash`); a *survived* Oops does not abort; `--ignore-crash` suppresses even the terminal abort |
 | `1` | the VM exited without the pattern and without terminal-panic evidence (a survived report stays in `crash`); or `reason: "debugger_stop"`: the guest halted at a breakpoint/watchpoint/step stop (QEMU `debug`), with `guest_state: "paused"`, `qemu_status` and the resume `hint` |
 | `124` | `--timeout` elapsed while QEMU was alive. An observed halt, with or without `--gdb`, adds `guest_state: "paused"`, `qemu_status` and a recovery `hint`. |
-| `4` | `inconclusive: true`: the serial log is missing or unreadable — on a running VM (removed from under it) as on a stopped one (`error`, `error_type`, `serial_log`; text `[qmu] Error: Cannot inspect serial log … inconclusive.` on stderr). Never the exit 1 of a genuine no-match, nor a `124` timeout |
+| `4` | `inconclusive: true`: the serial log is missing or unreadable, or its retained scope cannot be verified (`error`, `error_type`, `serial_log`; text error on stderr). Never the exit 1 of a genuine no-match, nor a `124` timeout |

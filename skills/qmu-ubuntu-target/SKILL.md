@@ -237,8 +237,16 @@ exists at another uid — including `nobody`, 65534 — fails the build). Keep
 program's exit status, and records `run_as: "ubuntu"` with `command` as given:
 
 ```bash
-qmu compile ./poc.c --vm ubu --run --user ubuntu   # builds into /tmp (/root is 0700), runs as ubuntu
-qmu exec --vm ubu --user ubuntu -- /tmp/poc arg1   # rerun without rebuilding
+qmu compile ./hello.c --vm ubu --run --user ubuntu   # one run; the private build is removed
+```
+
+For repeated runs, install a separate copy accessible to `ubuntu` (`/root`
+is 0700). Only run it after both the build and installation succeed:
+
+```bash
+qmu compile ./hello.c --vm ubu &&
+qmu exec --vm ubu -- install -m 755 /root/hello /usr/local/bin/hello &&
+qmu exec --vm ubu --user ubuntu -- /usr/local/bin/hello arg1
 ```
 
 ## Debug symbols and GDB

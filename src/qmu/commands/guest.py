@@ -83,6 +83,7 @@ from .._cliutil import (
     _preflight_ssh_guest,
     _qmp_stopped_status,
     _require_ssh,
+    _retained_scope_failure,
     _stdout_is_terminal,
     _stopped_guest_payload,
     _stream_failed,
@@ -1451,7 +1452,7 @@ def _run_guest_command(
     timeout: float,
     sink: _TextStreamSink | _NdjsonStreamSink | None = None,
     user: str | None = None,
-    cleanup: str | None = None,
+    build_dir: str | None = None,
 ) -> tuple[int, dict[str, Any], str, list[str], list[str | bytes]]:
     """Run `command` in the guest — as `user` when given (#150) — and
     classify the outcome (see :func:`_classify_guest_command`).
@@ -1462,11 +1463,11 @@ def _run_guest_command(
     """
     run_as = user or inst.ssh_user
     wire = _as_user(command, user) if user and user != inst.ssh_user else command
-    if cleanup:
+    if build_dir:
         # The guest owns a compile --run directory until the command actually
         # exits, even when qmu detaches at a breakpoint. Keep the trap in the
         # login shell: _as_user execs, and the target user cannot remove it.
-        wire = f"trap {shlex.quote(cleanup)} EXIT; ( {wire} )"
+        wire = f"{_own_build(build_dir)}; ( {wire} )"
     status, data, stdout, text, notes = _classify_guest_command(
         ssh, command, inst, timeout=timeout, sink=sink, wire=wire
     )
@@ -1826,13 +1827,24 @@ def _build_diagnostic(stderr: str, message: str) -> str:
     return (stderr + "\n" if stderr and not stderr.endswith("\n") else stderr) + message
 
 
-def _discard_build(ssh: SSHClient, cleanup: str, watcher: _GuestWatcher) -> None:
-    # Only needed if delivery or opening the output failed before a guest
-    # shell took ownership. Never replace the original error with an SSH
-    # failure trying to clean an unreachable guest.
+def _build_lock(directory: str) -> str:
+    # Reuse the random basename so no fixed name is reserved for the program.
+    return f"{directory}/{posixpath.basename(directory)}"
+
+
+def _own_build(directory: str) -> str:
+    # A timeout may precede the login shell, or leave it running. Compete
+    # atomically with fallback cleanup before touching any of the files.
+    return f"mkdir {_build_lock(directory)} || exit $?; trap 'rm -rf {directory}' EXIT"
+
+
+def _discard_build(ssh: SSHClient, directory: str, watcher: _GuestWatcher) -> None:
+    # A shell that won the mkdir will do its own cleanup. Never replace
+    # the original error with an SSH failure on an unreachable guest.
     if watcher.halt is not None or watcher():
         return
     try:
+        cleanup = f"mkdir -m 700 {_build_lock(directory)} && rm -rf {directory}"
         ssh.run(cleanup, timeout=2, abort_when=watcher)
     except (SSHError, OSError):
         pass
@@ -1845,7 +1857,7 @@ def _build_script(
     """Check this invocation's output before publishing it or allowing a run."""
     out = shlex.quote(binary)
     steps = [
-        f"trap 'rm -rf {directory}' EXIT",
+        _own_build(directory),
         # Keep an exec/exit in a caller-supplied --cc inside the build step.
         f"( {command}\n) || exit $?",
         f"[ -f {out} ] && [ ! -L {out} ] && [ -s {out} ] && [ -x {out} ] || "
@@ -1857,14 +1869,15 @@ def _build_script(
             if source:
                 steps.append(f"rm -f {shlex.quote(source)} || exit $?")
             steps.append(f"chmod 755 {out} && chmod 711 {directory} || exit $?")
+        steps.append(f"rmdir {_build_lock(directory)} || exit $?")
         steps.append("trap - EXIT")  # hand off to the run shell
     else:
-        # Rename on the same filesystem, never truncate a sibling's binary
-        # in place or treat an existing directory as a successful install.
+        # The private files already have their final basenames. Move into
+        # the parent so a directory at /root/<name> is an error even on
+        # older BusyBox guests whose mv has no -T.
         for path in (source, binary):
             if path:
-                dest = f"/root/{posixpath.basename(path)}"
-                steps.append(f"mv -fT {shlex.quote(path)} {shlex.quote(dest)} || exit $?")
+                steps.append(f"mv -f {shlex.quote(path)} /root/ || exit $?")
     return "\n".join(steps)
 
 
@@ -1947,7 +1960,6 @@ def _compile_and_run(
     # Even an extensionless source passed with -x c must not be the output.
     remote_src = f"{directory}/{source.name if source.suffix else 'input.c'}"
     remote = remote_bin if args.host_build else remote_src
-    discard = f"rm -rf {directory}"
 
     # The host path delivers a binary (including chmod); the guest path
     # delivers the source. Neither has program output if delivery fails.
@@ -1967,7 +1979,7 @@ def _compile_and_run(
                 hint=f"Check free space and write access to {parent} in the guest",
                 vm_id=inst.vm_id,
             )
-        cleanup.callback(_discard_build, ssh, discard, watcher)
+        cleanup.callback(_discard_build, ssh, directory, watcher)
         ssh.push(local, remote, abort_when=watcher)
 
     try:
@@ -2004,9 +2016,11 @@ def _compile_and_run(
         # Compile. The remote paths are quoted (a source name with a space or shell
         # metacharacter must not detonate the root shell); --cflags and --cc are
         # intentionally left unquoted — they are shell command words.
+        # Preserve quoted includes next to the old upload location without
+        # adding that directory to the search path for system headers.
         compile_cmd = (
-            f"{args.cc or 'gcc'} {args.cflags} -o {shlex.quote(remote_bin)} "
-            f"{shlex.quote(remote_src)}"
+            f"{args.cc or 'gcc'} -iquote {parent}/ {args.cflags} "
+            f"-o {shlex.quote(remote_bin)} {shlex.quote(remote_src)}"
         )
         script = _build_script(
             compile_cmd, directory, remote_bin, remote_src if args.run or source.suffix else None,
@@ -2022,7 +2036,8 @@ def _compile_and_run(
                 script, timeout=30, abort_when=watcher
             )
         except SSHError as exc:
-            cleanup.pop_all()  # the guest shell cleans up when it resumes
+            if watcher.halt is not None:
+                cleanup.pop_all()  # the guest shell cleans up when it resumes
             # A halted vCPU (breakpoint under gcc) is the paused envelope, a
             # terminal panic appended under it the crash class with the
             # report; a gcc that merely outran its budget stays infra.
@@ -2036,6 +2051,16 @@ def _compile_and_run(
             data.update(_stream_fields(exc.stdout, exc.stderr))
             return _guest_result(
                 data=data, text=text, notes=_compiler_notes(exc.stdout, exc.stderr),
+                stem="compile", exit_code=status,
+            )
+
+        if rc == 255 and _never_started(ssh, inst):
+            status, data, text = _ssh_lost_payload(
+                compile_cmd, inst, start_offset=compile_start_offset, connected=False,
+            )
+            data.update(_stream_fields(stdout, stderr))
+            return _guest_result(
+                data=data, text=text, notes=_compiler_notes(stdout, stderr),
                 stem="compile", exit_code=status,
             )
 
@@ -2120,9 +2145,12 @@ def _compile_and_run(
     run_cmd = shlex.join([remote_bin, *run_args])
     status, data, stdout, text, notes = _run_guest_command(
         ssh, run_cmd, inst, timeout=args.timeout, sink=sink,
-        user=args.user, cleanup=discard,
+        user=args.user, build_dir=directory,
     )
-    cleanup.pop_all()  # the run shell's EXIT trap owns it, including on detach
+    # A transport failure or expired deadline is not a receipt that the
+    # run shell started. A detached session, however, may still start later.
+    if data["exit_code"] is not None or data.get("guest_state") == "paused":
+        cleanup.pop_all()
     run_stderr = data.get("stderr", "")
     data = {**result, **_as_run_fields(data), "run_args": run_args}
     return _guest_result(
@@ -2281,6 +2309,8 @@ def _handle_crash(args: argparse.Namespace) -> Result:
     # non-exempt verb before dispatching (#37).
     inst = find_instance(args.vm)
     history = args.full_history
+    if not history and (failure := _retained_scope_failure(inst, stem="crash")):
+        return failure
     scope = "history" if history else "current"
     # The current scope is the current BOOT — the later of the recorded epoch
     # and the newest boot banner — the same primitive `status`/`list` and the

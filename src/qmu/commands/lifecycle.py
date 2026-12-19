@@ -62,6 +62,7 @@ from ..instance import (
     owns_instance,
     prune_refusal,
     remove_instance,
+    retained_scope_error,
     save_guest_epoch_serial_offset,
     vm_selector,
 )
@@ -117,6 +118,7 @@ from .._cliutil import (
     _make_ssh,
     _qmp_ctx,
     _resolve_config_from_args,
+    _retained_scope_failure,
     _ssh_user,
     _stopped_guest_payload,
     forward_label,
@@ -1314,7 +1316,7 @@ def _observe_guest(
 
 def _guest_state(inst: Any) -> str:
     """The guest-usability axis alone; see `_observe_guest` for the rules."""
-    if inst is None:
+    if inst is None or retained_scope_error(inst):
         return GUEST_UNKNOWN
     return _observe_guest(inst).guest
 
@@ -1371,25 +1373,25 @@ def _held_hint(
 
 
 
-def _retained_logs(inst: Any) -> dict[str, Any]:
+def _retained_logs(inst: Any, *, include_qemu: bool = True) -> dict[str, Any]:
     """What a stopped VM left behind, in the words `status`/`kill`/`list` share.
 
     `crash_detected` is scoped to the last boot like every other reader, so
     a kill that preserved a report and a `list` that marks it agree.
     """
     serial = inst.serial_log if inst.serial_log and os.path.exists(inst.serial_log) else None
-    qemu = qemu_log_path(inst.vm_id)
-    qemu_log = str(qemu) if qemu.exists() else None
+    data = {"serial_log": serial, "logs_retained": serial is not None}
+    if include_qemu:
+        qemu = qemu_log_path(inst.vm_id)
+        data["qemu_log"] = str(qemu) if qemu.exists() else None
+    if cause := retained_scope_error(inst):
+        return {**data, "crash_detected": None, "inconclusive": True, "scope_error": cause}
     crash_detected = False
     if serial is not None:
         scope = current_boot_offset(serial, inst.guest_epoch_serial_offset)
         crash_detected = extract_crash(serial, start_offset=scope) is not None
-    return {
-        "serial_log": serial,
-        "qemu_log": qemu_log,
-        "logs_retained": serial is not None,
-        "crash_detected": crash_detected,
-    }
+    data["crash_detected"] = crash_detected
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -2476,6 +2478,12 @@ def _handle_wait(args: argparse.Namespace) -> Result:
                     inst = info["instance"]
                 else:
                     inst = choose_instance(args.vm)
+                if stopped:
+                    failure = _retained_scope_failure(inst, stem="wait")
+                    if failure is not None:
+                        if pattern:
+                            failure.data["pattern"] = args.pattern
+                        return failure
                 tail = SerialTail(inst.serial_log)
                 try:
                     files.enter_context(tail.follow(lambda: instance_alive(inst), optional=not pattern))
@@ -3663,7 +3671,7 @@ def _handle_list(args: argparse.Namespace) -> Result:
             })
         for inst in stopped:
             orphan_pid = orphan_logs.get(inst.serial_log)
-            retained = _retained_logs(inst)
+            retained = _retained_logs(inst, include_qemu=False)
             # `status` and `prune` call a young log-only remnant `held_back`;
             # `list` must not present the same artifacts as a plain `stopped`
             # — and must name the same refusal reason they do (#109).
@@ -3694,9 +3702,7 @@ def _handle_list(args: argparse.Namespace) -> Result:
                 "profile_applied": not inst.cmdline_override,
                 "arch": inst.arch,
                 "kvm": inst.kvm,
-                "serial_log": retained["serial_log"],
-                "logs_retained": retained["logs_retained"],
-                "crash_detected": retained["crash_detected"],
+                **retained,
                 "held_back": held_back,
                 "held_reason": held_reason,
                 "held_path": held["held_path"],
@@ -3742,7 +3748,9 @@ def _handle_list(args: argparse.Namespace) -> Result:
                 GUEST_CRASHED: ", crash report waiting, run `qmu crash`",
             }.get(_guest_state(inst), "")
             state = f"[ORPHANED — process alive{suffix}]"
-        elif _retained_logs(inst)["crash_detected"]:
+        elif retained_scope_error(inst):
+            state = f"[stopped — crash result inconclusive; see `qmu status {vm_selector(inst.vm_id)}`]"
+        elif _retained_logs(inst, include_qemu=False)["crash_detected"]:
             # `kill` kept this report on purpose and said so; a bare
             # [stopped] here hid that from the one command that lists it.
             state = "[stopped — crash report retained]"
@@ -3870,10 +3878,11 @@ def describe_non_running(
         else:
             remove = f"Remove them with `qmu prune {selector}`."
         if retained["logs_retained"]:
+            history = " --full-history" if retained.get("inconclusive") else ""
             return (
                 f"VM '{vm_id}' is stopped; only its logs remain, so {verb}. "
                 f"Read them with `qmu log {selector}` or "
-                f"`qmu crash {selector}`. {remove} "
+                f"`qmu crash {selector}{history}`. {remove} "
                 f"Serial log: {retained['serial_log']}"
             )
         # A `.qemu.log`/`.qmp.sock`-only remnant (#104): no console to read,
@@ -3914,10 +3923,7 @@ def _status_non_running(args: argparse.Namespace, info: dict[str, Any]) -> Resul
         "pid": orphan_pid if orphan_pid is not None else (inst.pid or None),
         "pid_alive": orphan_pid is not None,
         "harness": inst.harness,
-        "serial_log": retained["serial_log"],
-        "qemu_log": retained["qemu_log"],
-        "logs_retained": retained["logs_retained"],
-        "crash_detected": retained["crash_detected"],
+        **retained,
         # Why prune withholds it, or null. A malformed-metadata refusal must
         # never be presented as the age gate (#109).
         "held_reason": info.get("held_reason"),
@@ -3955,6 +3961,11 @@ def _status_non_running(args: argparse.Namespace, info: dict[str, Any]) -> Resul
                 f"not prunable as-is: {held_hint})" if held_hint
                 else f"remove with: qmu prune {selector})"
             )
+        )
+    if retained.get("inconclusive"):
+        text += (
+            f" Crash result inconclusive ({retained['scope_error']}); inspect all "
+            f"boots with `qmu crash {selector} --full-history`."
         )
     return Result(data=data, text=text, stem="status")
 

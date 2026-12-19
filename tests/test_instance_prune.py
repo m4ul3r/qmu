@@ -337,6 +337,54 @@ def test_kept_epoch_follows_only_its_original_log():
     assert not list(instances_dir().glob("scope.serial.epoch"))
 
 
+@pytest.mark.parametrize("damage", [
+    "mtime", "size", "identity", "negative", "zero", "past-eof", "boolean", "missing",
+    "encoding", "oversized", "nested",
+])
+def test_kept_epoch_rejects_untrustworthy_boundaries(damage, capsys):
+    inst = _instance("scope", pid=0)
+    serial = _touch("scope", ".serial.log")
+    serial.write_text("discarded\n")
+    inst.guest_epoch_serial_offset = serial.stat().st_size
+    save_instance(inst)
+    remove_instance("scope", keep_logs=True)
+    wait = ["--format", "json", "wait", "--vm", "scope", "--pattern", "discarded"]
+    # Exactly EOF is a valid restore with no new console output.
+    assert cli.main(wait) == 1
+    assert json.loads(capsys.readouterr().out)["scan_offset"] == inst.guest_epoch_serial_offset
+
+    epoch = serial.with_suffix(".epoch")
+    scope = json.loads(epoch.read_text())
+    if damage in ("mtime", "size"):
+        mtime = serial.stat().st_mtime_ns
+        if damage == "size":
+            serial.write_text("discarded\nmore\n")
+        else:
+            mtime += 2_000_000_000
+        os.utime(serial, ns=(mtime, mtime))
+    elif damage == "encoding":
+        epoch.write_bytes(b"\xff")
+    elif damage == "oversized":
+        epoch.write_text(json.dumps(scope) + " " * 65536)
+    elif damage == "nested":
+        epoch.write_text("[" * 1500 + "]" * 1500)
+    else:
+        if damage == "identity":
+            scope["log"][1] = True  # Not proof of a different file.
+        elif damage == "missing":
+            del scope["offset"]
+        else:
+            scope["offset"] = {
+                "boolean": True, "negative": -1, "zero": 0, "past-eof": serial.stat().st_size + 1,
+            }[damage]
+        epoch.write_text(json.dumps(scope))
+
+    assert cli.main(wait) == 4
+    result = json.loads(capsys.readouterr().out)
+    assert result["inconclusive"] is True and "matched" not in result
+    assert epoch.name in result["error"]
+
+
 def test_failed_epoch_publication_does_not_drop_metadata(monkeypatch):
     inst = _instance("scope", pid=0)
     inst.guest_epoch_serial_offset = 2

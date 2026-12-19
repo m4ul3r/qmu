@@ -153,6 +153,38 @@ def shell_guest(wired, tmp_path):
     return ssh, root
 
 
+@pytest.mark.parametrize("run", [False, True])
+def test_private_build_finds_headers_pushed_next_to_the_source(shell_guest, source, run):
+    _, root = shell_guest
+    (root / "defs.h").write_text('#define MESSAGE "guest header"\n')
+    other = root / "other"
+    other.mkdir()
+    (other / "defs.h").write_text('#error wrong search order\n')
+    source.write_text(
+        '#include "defs.h"\n#include <stdio.h>\n'
+        'int main(void) { puts(MESSAGE); return 0; }\n'
+    )
+    args = ["--format", "json", "compile", "--cflags=-iquote other", str(source)]
+    result = cli.invoke([*args, *(["--run"] if run else [])])
+    assert result.exit_code == 0, result.data
+    if run:
+        assert result.data["run_stdout"] == "guest header\n"
+    else:
+        assert subprocess.check_output([root / source.stem]) == b"guest header\n"
+
+
+@pytest.mark.parametrize("host", [False, True])
+def test_install_refuses_an_existing_directory(shell_guest, source, host):
+    _, root = shell_guest
+    target = root / source.stem
+    target.mkdir()
+    args = ["--format", "json", "compile", "--cflags=-O0", str(source)]
+    result = cli.invoke([*args, *(["--host"] if host else [])])
+    assert result.exit_code == 1 and result.data["compile_exit"] != 0
+    assert not list(target.iterdir())
+    assert not list(root.glob(".qmu-compile-*"))
+
+
 @pytest.mark.parametrize("host", [False, True])
 @pytest.mark.parametrize("overlap", ["after upload", "before run"])
 def test_overlapping_compiles_run_their_own_program(shell_guest, tmp_path, host, overlap):
@@ -246,6 +278,73 @@ def test_detached_run_owns_its_files_until_the_guest_exits(shell_guest, source, 
     assert result.exit_code == 1 and result.data["detached_output"]
     # Resume the command only after qmu has returned to its caller.
     assert run(pending.pop(), 5) == (7, "", "")
+    assert not list(root.iterdir())
+
+
+@pytest.mark.parametrize("phase", ["guest-build", "host-install", "guest-run", "host-run"])
+@pytest.mark.parametrize("timeout", [False, True])
+def test_unstarted_shell_does_not_strand_private_files(shell_guest, source, phase, timeout, capsys):
+    ssh, root = shell_guest
+    run = ssh.run
+    sentinel = root / source.stem
+    sentinel.write_bytes(b"previous install")
+    push = ssh.push
+    before_run = phase.endswith("run")
+
+    def upload(*args, **kwargs):
+        push(*args, **kwargs)
+        ssh.run = interrupt
+
+    def interrupt(command, **kwargs):
+        if before_run == ("detach_to" in kwargs):
+            ssh.run = run  # allow the cleanup connection through
+            if timeout:
+                raise SSHError("SSH command timed out")
+            ssh.last_client_log = "Connection timed out during banner exchange"
+            return 255, "", ssh.last_client_log
+        return run(command, **kwargs)
+
+    ssh.push = upload
+    args = ["--format", "json", "compile", "--run", "--cflags=-O0", str(source)]
+    if phase.startswith("host"):
+        args.append("--host")
+    assert cli.main(args) == (124 if timeout and before_run else 4)
+    result = json.loads(capsys.readouterr().out)
+    assert not result["ok"] and result.get("run_exit") is None
+    if before_run:
+        assert result["compiled"] and (result["timed_out"] if timeout else result["ssh_error"])
+    assert list(root.iterdir()) == [sentinel]
+    assert sentinel.read_bytes() == b"previous install"
+
+
+def test_timeout_preserves_a_running_program_until_its_shell_exits(shell_guest, source):
+    ssh, root = shell_guest
+    run = ssh.run
+    source.write_text(
+        '#include <stdio.h>\nint main(void) { puts("started"); fflush(stdout); '
+        'getchar(); return 0; }\n'
+    )
+    running = []
+
+    def interrupt(command, **kwargs):
+        if "detach_to" not in kwargs:
+            return run(command, **kwargs)
+        proc = subprocess.Popen(
+            ["sh", "-c", command.replace("/root/", "./")],
+            cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )
+        running.append(proc)
+        assert proc.stdout.readline() == b"started\n"
+        raise SSHError("SSH command timed out", stdout="started\n")
+
+    ssh.run = interrupt
+    try:
+        result = cli.invoke(["--format", "json", "compile", "--run", "--cflags=-O0", str(source)])
+        assert result.exit_code == 124 and result.data["run_stdout"] == "started\n"
+        assert next(root.iterdir()).joinpath(source.stem).is_file()
+    finally:
+        for proc in running:
+            proc.communicate(timeout=5)
     assert not list(root.iterdir())
 
 
@@ -443,7 +542,7 @@ def test_cc_flag_is_honored_by_the_guest_compile_too(wired, source, capsys):
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["compiled_on"] == "guest"
-    assert payload["compile_cmd"].startswith("gcc -O2 -static -lpthread -o ")
+    assert shlex.split(payload["compile_cmd"])[:2] == ["gcc", "-O2"]
     assert payload["compile_cmd"] in ssh.runs[0]
 
 

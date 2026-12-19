@@ -379,6 +379,73 @@ def test_keep_logs_preserves_the_snapshot_scope_for_every_reader(
     assert read_result("crash", "--vm", VM, "--full-history")["crash_detected"]
 
 
+@pytest.mark.parametrize("failure", ["malformed", "unreadable", "directory"])
+def test_untrusted_retained_scope_is_local_and_inconclusive(
+    failure, cache, monkeypatch, capsys
+):
+    discarded = "OLD-MARK\n" + TERMINAL_PANIC
+    body = discarded + "RESTORED-MARK\n"
+    inst = _vm_with_log(cache, VM, body)
+    inst.pid = 0
+    inst.guest_epoch_serial_offset = len(discarded.encode())
+    save_instance(inst)
+    instance_mod.remove_instance(VM, keep_logs=True)
+    epoch = Path(inst.serial_log).with_suffix(".epoch")
+    if failure == "malformed":
+        epoch.write_text("{")
+    elif failure == "directory":
+        epoch.unlink()
+        epoch.mkdir()
+        (epoch / "unrelated").write_text("preserve me")
+    else:
+        # Fails to open even as root, unlike chmod 000.
+        epoch.unlink()
+        epoch.symlink_to(epoch.name)
+
+    decoy = _decoy_running(monkeypatch)
+    decoy.serial_log = str(cache / "decoy.log")
+    Path(decoy.serial_log).write_text("healthy\n")
+    _qmp(monkeypatch, True)
+    for mod in (instance_mod, lifecycle):
+        monkeypatch.setattr(mod, "find_orphan_qemus", lambda: [])
+    _write_remnant(cache, "legacy").write_text("LEGACY-MARK\n")
+
+    def read_result(*argv, rc=0):
+        assert cli.main(["--format", "json", *argv]) == rc
+        return json.loads(capsys.readouterr().out)
+
+    for command in (["wait"], ["wait", "--pattern", "OLD-MARK"], ["crash"]):
+        result = read_result(*command, "--vm", VM, rc=4)
+        assert result["ok"] is False and result["vm_id"] == VM
+        assert result["inconclusive"] is True and epoch.name in result["error"]
+        assert "--full-history" in result["hint"]
+        assert not {"matched", "crash", "console_tail", "scan_offset"} & result.keys()
+    assert cli.main(["wait", "--vm", VM]) == 4
+    refusal = capsys.readouterr()
+    assert not refusal.out and "inconclusive" in refusal.err and "--full-history" in refusal.err
+
+    rows = {row["vm_id"]: row for row in read_result("list")["vms"]}
+    for row in (rows[VM], read_result("status", "--vm", VM)):
+        assert row["status"] == "stopped" and row["logs_retained"] is True
+        assert row["crash_detected"] is None and row["inconclusive"] is True
+        assert epoch.name in row["scope_error"]
+    for row in (rows["decoy"], rows["legacy"]):
+        assert row["crash_detected"] is False and "inconclusive" not in row
+    for command in ("status", "list"):
+        assert cli.main([command, "--vm", VM]) == 0
+        text = capsys.readouterr().out
+        assert "inconclusive" in text and "crash report" not in text
+
+    assert read_result("wait", "--vm", "legacy", "--pattern", "LEGACY-MARK")["matched"]
+    assert read_result("log", "--vm", VM, "--full")["log"] == body
+    assert read_result("crash", "--vm", VM, "--full-history")["crash_detected"]
+    assert read_result("kill", "--vm", VM)["already_stopped"]
+    assert read_result("prune", "--vm", VM)["pruned"] == [VM]
+    assert not Path(inst.serial_log).exists()
+    if failure == "directory":
+        assert (epoch / "unrelated").read_text() == "preserve me"
+
+
 @pytest.mark.parametrize("boundary", ["recorded-epoch", "kernel-banner"])
 def test_stopped_pattern_wait_does_not_reuse_previous_boot_evidence(
     cache, monkeypatch, capsys, boundary
