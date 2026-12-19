@@ -85,7 +85,8 @@ TOML settings are table-scoped. The accepted schema is:
 ## Config validation rules
 
 Every loaded global, project, or explicit `--config` file is validated before
-its values are applied. Malformed TOML, unknown keys, misplaced keys, wrong
+its values are applied. Save TOML as UTF-8; undecodable files follow
+the same rules as malformed TOML. Unknown keys, misplaced keys, wrong
 section shapes, and wrong value types fail with the source path and offending
 key. Flat `arch`, `rootfs`, or `ssh_key` entries are invalid and the error
 names the canonical destination (`[machine] arch`, `[drive] rootfs`, `[ssh] key`).

@@ -36,6 +36,7 @@ from .._cliutil import (
     Result,
     _add_common_opts,
     _add_format_opts,
+    _nonnegative_seconds,
 )
 
 
@@ -96,11 +97,11 @@ def _add_cache_age_opt(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--older-than",
-        type=_nonnegative_float,
+        type=_nonnegative_seconds,
         default=86400.0,
         help="Age threshold in seconds used to bucket residue (default: 86400). "
              "Matches `qmu prune --older-than` so both commands report the same "
-             "buckets. Read-only commands accept any non-negative value.",
+             "buckets. Read-only commands accept any finite non-negative value.",
     )
 
 
@@ -122,16 +123,6 @@ def _validate_trees(names: list[str] | None) -> list[str] | None:
             f"Present: {listed}."
         )
     return names
-
-
-def _nonnegative_float(value: str) -> float:
-    try:
-        seconds = float(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("must be a number of seconds") from exc
-    if seconds < 0:
-        raise argparse.ArgumentTypeError("must be non-negative")
-    return seconds
 
 
 def _age_annotation(older_than: float) -> str | None:

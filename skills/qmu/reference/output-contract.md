@@ -11,6 +11,8 @@ json`). `--vm` and `--out` are accepted in both positions too. `qmu --version`
 (and `qmu version`) prints `qmu <ver>`; under `--format json` given before it,
 `{"ok": true, "version": "…"}`. Put `--out PATH` before `--version` to
 write that result to a file and print the same pointer as `qmu version`.
+An explicitly empty path (`--out ''` or `--out=`) is a usage error (exit 2)
+before dispatch. Omit the option to use stdout.
 
 Once a single VM is resolved its `vm_id` stays in structured results, including
 snapshot successes, raw `qmp`/`monitor` replies, and SSH preflight refusals.
@@ -119,7 +121,8 @@ for byte** — no decode, no added newline (`printf x` arrives as the single
 byte `78`; a `0xff` byte passes through; `qmu exec … > out.txt` is
 checksum-comparable with what the guest wrote). Guest stderr goes to host
 stderr verbatim, followed by `[exit code: N]` **only when N ≠ 0**; `exec true`
-prints nothing at all. `compile --run`'s `Compiled and ran X:` banner,
+prints nothing at all. `compile --run` announces `Compiled X; preparing to run.`
+on stderr before opening the output stream. This confirms the build only.
 `dmesg`'s `(empty dmesg)` / `[dmesg failed, exit N]`, the report of a crash
 the guest survived during the command (`Kernel crash report from command
 serial output (the guest kept running):`), the ssh-lost / timeout / paused

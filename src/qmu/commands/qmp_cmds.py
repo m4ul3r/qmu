@@ -15,7 +15,6 @@ import re
 import shlex
 import shutil
 import subprocess
-import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -83,6 +82,7 @@ from ..debug import (
     stop_bridge_for_save,
 )
 from .._cliutil import (
+    MAX_TIMEOUT_SECONDS,
     Result,
     _add_common_opts,
     _refusal,
@@ -275,19 +275,14 @@ class _SaveStop:
 # ---------------------------------------------------------------------------
 
 
-# The daemon waits on an Event; DaemonQMP.execute gives the reply socket
-# five extra seconds. Keep both representable before a save cuts SSH (#295).
-_MAX_SNAPSHOT_SECONDS = threading.TIMEOUT_MAX - 5.0
-
-
 def _snapshot_seconds(value: str) -> float:
     try:
         seconds = float(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError("must be a number of seconds") from exc
-    if not 0 < seconds <= _MAX_SNAPSHOT_SECONDS:
+    if not 0 < seconds <= MAX_TIMEOUT_SECONDS:
         raise argparse.ArgumentTypeError(
-            f"must be positive and finite (maximum {_MAX_SNAPSHOT_SECONDS:.0f} seconds)"
+            f"must be positive and finite (maximum {MAX_TIMEOUT_SECONDS:.0f} seconds)"
         )
     return seconds
 
@@ -412,7 +407,7 @@ def _snapshot_save_timeout(
     (`may_have_landed: true`) and names the one command that settles it with
     a budget that will outlast the save.
     """
-    follow_up = min(max(2 * timeout, 300.0), _MAX_SNAPSHOT_SECONDS)
+    follow_up = min(max(2 * timeout, 300.0), MAX_TIMEOUT_SECONDS)
     selector = vm_selector(inst.vm_id)
     error = (
         f"snapshot save '{args.name}' on VM '{inst.vm_id}' did not finish within "

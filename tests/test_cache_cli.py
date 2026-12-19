@@ -264,6 +264,177 @@ def _age_tree(src, seconds):
         os.utime(path, (stamp, stamp), follow_symlinks=False)
 
 
+@pytest.mark.parametrize("layout", ["same", "two-trees", "filtered", "protected", "external"])
+def test_hardlink_preview_and_removal_charge_only_the_final_name(cache_root, capsys, layout):
+    src = cache_root / "kernels" / "src"
+    tree = src / "linux-6.9.1"
+    tree.mkdir(parents=True)
+    first = tree / "a.o"
+    first.write_bytes(b"x" * 13_000)
+    blocks = first.stat().st_blocks * 512
+    other = {
+        "same": tree / "b.o",
+        "two-trees": src / "linux-6.9.2" / "b.o",
+        "filtered": src / "linux-6.9.2" / "b.o",
+        "protected": tree / "vmlinux",
+        "external": cache_root / "targets" / "b.o",
+    }[layout]
+    other.parent.mkdir(parents=True, exist_ok=True)
+    other.hardlink_to(first)
+    _age_tree(src, 200_000)
+    scope = ["--tree", tree.name] if layout == "filtered" else []
+    both = layout in ("same", "two-trees")
+    names = {str(first), str(other)} if both else {str(first)}
+    expected = blocks if both else 0
+
+    def query(*args):
+        assert cli.main(["--format", "json", *args, *scope]) == 0
+        return _json(capsys)
+
+    before = query("cache", "du")
+    assert before["total_bytes"] == blocks
+    listing = query("cache", "ls")["build_residue"]["eligible"]
+    preview = query("prune", "--build-residue", "--dry-run")["build_residue"]
+    assert listing["bytes"] == preview["eligible"]["bytes"] == expected
+    assert listing["files"] == preview["eligible"]["files"] == len(names)
+    assert before["build_residue"]["eligible"] == preview["eligible"]
+    assert {i["path"] for i in preview["would_remove"]} == names
+    assert sum(i["bytes"] for i in preview["would_remove"]) == expected
+    assert first.samefile(other)
+
+    real = query("prune", "--build-residue")["build_residue"]
+    assert {i["path"] for i in real["removed"]} == names
+    assert real["files_removed"] == len(names)
+    assert real["bytes_removed"] == sum(i["bytes"] for i in real["removed"]) == expected
+    assert before["total_bytes"] - query("cache", "du")["total_bytes"] == expected
+    assert not first.exists() and other.exists() == (not both)
+    again = query("prune", "--build-residue")["build_residue"]
+    assert again["files_removed"] == again["bytes_removed"] == 0
+
+
+@pytest.mark.parametrize("fail", [(0,), (1,), (0, 1)])
+@pytest.mark.parametrize("protected", [False, True])
+def test_hardlink_refusal_charges_only_surviving_names(cache_root, capsys, monkeypatch, fail, protected):
+    # Separate trees fix the unlink order and expose stale group membership.
+    src = cache_root / "kernels" / "src"
+    names = [src / "linux-a" / "a.o", src / "linux-b" / "b.o"]
+    for name in names:
+        name.parent.mkdir(parents=True)
+    names[0].write_bytes(b"x" * 13_000)
+    names[1].hardlink_to(names[0])
+    if protected:
+        (names[0].parent / "vmlinux").hardlink_to(names[0])
+    _age_tree(src, 200_000)
+    expected = 0 if protected else names[0].stat().st_blocks * 512
+    survivors = [names[i] for i in fail]
+    removed = [p for p in names if p not in survivors]
+    unlink = cache_mod.Path.unlink
+
+    def refuse(path):
+        if path in survivors:
+            raise PermissionError("busy")
+        unlink(path)
+
+    monkeypatch.setattr(cache_mod.Path, "unlink", refuse)
+    args = ["prune", "--build-residue"]
+    assert cli.main([*args, "--dry-run", "--format", "json"]) == 0
+    preview = _json(capsys)["build_residue"]
+    assert preview["eligible"]["files"] == 2
+    assert preview["eligible"]["bytes"] == expected
+    assert cli.main([*args, "--format", "json"]) == 0
+    real = _json(capsys)["build_residue"]
+    assert real["total"] == preview["total"]
+    assert real["files_removed"] == real["eligible"]["files"] == len(removed)
+    assert real["bytes_removed"] == real["eligible"]["bytes"] == 0
+    assert real["eligible"]["groups"] == [p.parent.name for p in removed]
+    assert [i["path"] for i in real["removed"]] == [str(p) for p in removed]
+    assert real["refused"] == {
+        "groups": [p.parent.name for p in survivors], "files": len(survivors),
+        "bytes": expected, "reasons": ["busy"],
+    }
+    assert [p for p in names if p.exists()] == survivors
+
+    for path in removed:
+        path.hardlink_to(survivors[0])
+    assert cli.main(args) == 0
+    text = capsys.readouterr().out
+    groups = ", ".join(p.parent.name for p in survivors)
+    assert f"Refused {cache_mod.human_bytes(expected)} ({len(survivors)} files) in {groups}: busy" in text
+    if removed:
+        assert f"Reclaimed 0B of build residue (1 files) from 1 source tree(s): {removed[0].parent.name}" in text
+    else:
+        assert "No build residue was eligible" not in text
+
+
+def test_prune_reconciles_missing_and_replaced_files(cache_root, capsys, monkeypatch):
+    from qmu.commands import lifecycle
+
+    src = cache_root / "kernels" / "src"
+    keep, gone, changed = [src / f"linux-{n}" / "file.o" for n in "abc"]
+    for path in (keep, gone, changed):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"x" * 4096)
+    _age_tree(src, 200_000)
+    blocks = keep.stat().st_blocks * 512
+    replacement = cache_root / "replacement"
+    replacement.write_bytes(b"new data")
+
+    def race(items):
+        gone.unlink()
+        replacement.replace(changed)
+        return cache_mod.remove_items(items)
+
+    monkeypatch.setattr(lifecycle, "remove_items", race)
+    assert cli.main(["prune", "--build-residue", "--format", "json"]) == 0
+    real = _json(capsys)["build_residue"]
+    assert not keep.exists() and not gone.exists()
+    assert changed.read_bytes() == b"new data"
+    assert real["total"]["files"] == 2
+    assert real["total"]["groups"] == ["linux-a", "linux-c"]
+    assert real["total"]["bytes"] == real["bytes_removed"] == real["eligible"]["bytes"] == blocks
+    assert real["files_removed"] == real["eligible"]["files"] == 1
+    assert real["refused"]["files"] == 1 and real["refused"]["bytes"] == 0
+    assert real["refused"]["groups"] == ["linux-c"]
+
+
+@pytest.mark.parametrize("barrier", ["held_back", "refused"])
+def test_hardlink_failure_recounts_mixed_survivors(cache_root, capsys, monkeypatch, barrier):
+    src = cache_root / "kernels" / "src"
+    first = src / "linux-a" / "a.o"
+    retained = src / "linux-b" / "b.o"
+    for path in (first, retained):
+        path.parent.mkdir(parents=True)
+    first.write_bytes(b"x" * 13_000)
+    retained.hardlink_to(first)
+    blocks = first.stat().st_blocks * 512
+    other = first.parent / "other.o"
+    other.write_bytes(b"data")
+    _age_tree(src, 200_000)
+    if barrier == "held_back":
+        (retained.parent / "live").touch()
+    else:
+        monkeypatch.setattr(cache_mod, "_instance_referenced_paths", lambda: {retained.resolve()})
+
+    unlink = cache_mod.Path.unlink
+
+    def refuse(path):
+        if path == other:
+            # An out-of-scope name appeared after the preview.
+            (cache_root / "external").hardlink_to(other)
+        if path in (first, other):
+            raise PermissionError("busy")
+        unlink(path)
+
+    monkeypatch.setattr(cache_mod.Path, "unlink", refuse)
+    assert cli.main(["prune", "--build-residue", "--format", "json"]) == 0
+    real = _json(capsys)["build_residue"]
+    assert real["eligible"]["files"] == real["files_removed"] == real["bytes_removed"] == 0
+    assert real["refused"]["files"] == (3 if barrier == "refused" else 2)
+    assert real["refused"]["files"] + real["held_back"]["files"] == real["total"]["files"] == 3
+    assert real["held_back"]["bytes"] == 0
+    assert real["refused"]["bytes"] == real["total"]["bytes"] == blocks
+
+
 def _advised_older_than(text):
     found = re.findall(r"qmu prune --build-residue[^\n]*?--older-than (\d+)", text)
     assert found, text

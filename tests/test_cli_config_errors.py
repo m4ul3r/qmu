@@ -148,6 +148,35 @@ def test_broken_global_config_does_not_fail_commands(
         assert payload["ok"] is True
 
 
+@pytest.mark.parametrize("source_kind", ["project", "explicit"])
+@pytest.mark.parametrize("bad", [b"[machine]\n# \xff", "[machine]\ncpus = 2".encode("utf-16")])
+def test_undecodable_config_names_the_rejected_source(config_cli_env, source_kind, bad, capsys):
+    source = config_cli_env[source_kind]
+    source.write_bytes(bad)
+    flags = ["--config", str(source)] if source_kind == "explicit" else []
+    assert cli.main(["--format", "json", "config", "show", *flags]) == 1
+    data = json.loads(capsys.readouterr().out)
+    assert data["error_type"] == "ConfigError"
+    assert data["source"] == data["errors"][0]["source"] == str(source.resolve())
+    assert "UTF-8" in data["hint"] and "UTF-8" in data["error"]
+
+
+def test_undecodable_global_config_warns_and_leaves_explicit_layer_usable(config_cli_env, capsys):
+    source = config_cli_env["global"]
+    source.write_bytes("[machine]\ncpus = 2".encode("utf-16"))
+    valid, flags = _install_source(config_cli_env, "explicit", "[machine]\ncpus = 7\n")
+    assert cli.main(["--format", "json", "config", "show", *flags]) == 0
+    out, err = capsys.readouterr()
+    data = json.loads(out)
+    assert data["machine"]["cpus"] == 7
+    assert len(data["warnings"]) == 1 and str(source) in data["warnings"][0]
+    assert "UTF-8" in err and str(valid) not in err
+    assert cli.main(["--format", "json", "doctor", *flags]) == 1
+    report = json.loads(capsys.readouterr().out)
+    row = next(row for row in report["checks"] if row["check"] == "global config")
+    assert row["blocking"] and str(source) in row["detail"] and "UTF-8" in row["detail"]
+
+
 @pytest.mark.parametrize("command", ["config-show", "doctor", "launch"])
 def test_config_error_ndjson_is_one_object(
     config_cli_env, monkeypatch, capsys, command

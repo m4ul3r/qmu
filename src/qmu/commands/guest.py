@@ -75,6 +75,7 @@ from ..ssh import (
 )
 from .._cliutil import (
     Result,
+    _TimeoutAction,
     _add_common_opts,
     _auth_refused_error,
     _auth_refused_hint,
@@ -569,7 +570,7 @@ def _add_exec(sub: argparse._SubParsersAction) -> None:
         ),
     )
     p.add_argument("command", nargs="+", help=GUEST_COMMAND_HELP)
-    p.add_argument("--timeout", type=float, default=30.0,
+    p.add_argument("--timeout", type=float, action=_TimeoutAction, default=30.0,
                    help="Guest command timeout in seconds (default: 30); on expiry the "
                         "output produced so far is still reported (exit 124)")
     _add_user_opt(p)
@@ -1743,7 +1744,8 @@ def _add_compile(sub: argparse._SubParsersAction) -> None:
     )
     p.add_argument("--run", action="store_true", help="Run after compiling")
     p.add_argument("--cflags", default=_COMPILE_DEFAULT_CFLAGS, help="Compiler flags")
-    p.add_argument("--timeout", type=float, default=_COMPILE_DEFAULT_TIMEOUT, help="Execution timeout")
+    p.add_argument("--timeout", type=float, action=_TimeoutAction, default=_COMPILE_DEFAULT_TIMEOUT,
+                   help="Execution timeout in seconds")
     p.add_argument(
         "--host",
         action="store_true",
@@ -2125,11 +2127,9 @@ def _compile_and_run(
 
     # Run (quoted: the binary path is interpolated into a root shell command).
     if getattr(args, "format", "text") == "text":
-        # The banner precedes the program's output on a terminal, and lives on
-        # stderr so `compile --run ... > out.txt` holds only what the program
-        # printed. It used to be a trailing stderr note, so it landed AFTER
-        # the output and read as a footer of the wrong stream.
-        sys.stderr.write(f"Compiled and ran {source.name}:\n")
+        # Opening --out can block or fail before the first SSH run request.
+        # Announce the completed build, not execution we have not observed.
+        sys.stderr.write(f"Compiled {source.name}; preparing to run.\n")
         sys.stderr.flush()
 
     # The run is `exec`'s classification under the compile envelope: watched

@@ -294,6 +294,55 @@ def test_negative_age_is_rejected(cache_root):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("barrier", ["held_back", "refused"])
+def test_link_in_an_ineligible_tree_keeps_the_blocks(cache_root, monkeypatch, barrier):
+    src = cache_root / "kernels" / "src"
+    eligible = src / "linux-a" / "first.o"
+    retained = src / "linux-b" / "last.o"
+    for path in (eligible, retained):
+        path.parent.mkdir(parents=True)
+    eligible.write_bytes(b"allocated" * 1000)
+    retained.hardlink_to(eligible)
+    os.utime(eligible, (1, 1))
+    if barrier == "held_back":
+        (retained.parent / "live").touch()
+    else:
+        monkeypatch.setattr(cache, "_instance_referenced_paths", lambda: {retained.resolve()})
+    report = cache.classify_residue(older_than_seconds=600)
+    assert report.eligible.files == 1 and report.eligible.bytes == 0
+    assert report.total.bytes == getattr(report, barrier).bytes == retained.stat().st_blocks * 512
+    removed, failed = cache.remove_items(report.bucket_items(cache.BUCKET_ELIGIBLE))
+    assert not failed and [i.bytes for i in removed] == [0]
+    assert retained.is_file() and not eligible.exists()
+
+
+@pytest.mark.parametrize("change", ["extra-link", "failed-unlink"])
+def test_actual_reclamation_checks_links_at_unlink(cache_root, monkeypatch, change):
+    tree = cache_root / "kernels" / "src" / "linux-a"
+    tree.mkdir(parents=True)
+    first = tree / "a.o"
+    first.write_bytes(b"data" * 1000)
+    (tree / "b.o").hardlink_to(first)
+    plan = cache.classify_residue(older_than_seconds=0).bucket_items(cache.BUCKET_ELIGIBLE)
+    if change == "extra-link":
+        survivor = tree / "other"
+        survivor.hardlink_to(first)
+    else:
+        survivor = plan[0].path
+        unlink = cache.Path.unlink
+
+        def refuse(path):
+            if path == survivor:
+                raise PermissionError("busy")
+            unlink(path)
+
+        monkeypatch.setattr(cache.Path, "unlink", refuse)
+    removed, failed = cache.remove_items(plan)
+    assert len(failed) == (1 if change == "failed-unlink" else 0)
+    assert len(removed) == 2 - len(failed) and sum(i.bytes for i in removed) == 0
+    assert survivor.read_bytes() == b"data" * 1000
+
+
 def test_remove_items_reports_what_happened_not_what_was_planned(cache_root):
     src = _tree(cache_root, "linux-7.0")
     report = cache.classify_residue(older_than_seconds=0.0)
@@ -308,8 +357,10 @@ def test_remove_items_reports_what_happened_not_what_was_planned(cache_root):
 def test_remove_items_refuses_paths_outside_the_cache(cache_root, tmp_path):
     outside = tmp_path.parent / "not-the-cache.o"
     outside.write_bytes(b"x" * 10)
+    st = outside.stat()
     item = cache.ReclaimItem(
-        path=outside, bytes=10, group="x", bucket=cache.BUCKET_ELIGIBLE, reason=""
+        path=outside, bytes=10, group="x", bucket=cache.BUCKET_ELIGIBLE, reason="",
+        identity=(st.st_dev, st.st_ino),
     )
     removed, failed = cache.remove_items([item])
     assert removed == []
