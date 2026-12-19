@@ -224,6 +224,17 @@ class TestPruneVmPlacement:
             cli.main(["prune", "--vm", "foo", "--all"])
         assert exc.value.code == 2
 
+    @pytest.mark.parametrize("mode", ["--all", "--orphans", "--runtime", "--build-residue"])
+    @pytest.mark.parametrize("prefix", [True, False])
+    def test_prune_modes_exclude_vm_in_either_position(self, mode, prefix, capsys):
+        argv = ["--vm=one", "prune"] if prefix else ["prune", "--vm", "one"]
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["--format", "json", *argv, mode, "--dry-run"])
+        payload = json.loads(capsys.readouterr().out)
+        assert exc.value.code == 2 and payload["error_type"] == "UsageError"
+        assert mode in payload["error"] and "--vm" in payload["error"]
+        assert payload["hint"] == "qmu prune --help"
+
     def test_runtime_is_mutually_exclusive_with_vm(self, capsys):
         with pytest.raises(SystemExit) as exc:
             cli.main(["prune", "--vm", "foo", "--runtime"])

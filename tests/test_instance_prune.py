@@ -276,6 +276,131 @@ def test_remove_instance_is_idempotent_for_qemu_log_and_qmp_only_bundle():
     assert not qmp.exists()
 
 
+@pytest.mark.parametrize("keep", [False, True])
+@pytest.mark.parametrize("successor", ["live", "stopped", "log-only", "busy"])
+@pytest.mark.parametrize("all_vms", [False, True])
+def test_delayed_prune_never_removes_a_successor(
+    monkeypatch, capsys, keep, successor, all_vms
+):
+    from contextlib import ExitStack
+    from qmu import vm
+
+    old = _instance("same", pid=0)
+    if successor != "log-only":
+        save_instance(old)
+    serial = _touch("same", ".serial.log")
+    other = _touch("unrelated", ".serial.log")
+    scan = lifecycle._unmanaged_cache
+    with ExitStack() as pending:
+        def handoff():
+            if successor == "busy":
+                pending.enter_context(vm._lock_vm_name("same", wait=False))
+            else:
+                serial.rename(serial.with_suffix(".previous"))
+                serial.write_text("second launch")
+                if successor != "log-only":
+                    new = _instance("same", pid=os.getpid() if successor == "live" else 0)
+                    new.started_at = "next launch"
+                    save_instance(new)
+            return scan()
+
+        monkeypatch.setattr(lifecycle, "_unmanaged_cache", handoff)
+        selector = ["--all"] if all_vms else ["--vm", "same"]
+        flags = ["--keep-logs"] if keep else []
+        rc = cli.main(["--format", "json", "prune", *selector, *flags])
+    result = json.loads(capsys.readouterr().out)
+    assert rc == 1 and not result["ok"]
+    assert result["held_back"] == ["same"] and result["hint"]
+    assert result["pruned"] == (["unrelated"] if all_vms else [])
+    assert other.exists() == (keep or not all_vms)
+    assert serial.read_text() == ("x" if successor == "busy" else "second launch")
+    now = instance_module.load_instance("same")
+    if successor == "log-only":
+        assert now is None
+    else:
+        assert now.started_at == (old.started_at if successor == "busy" else "next launch")
+
+
+def test_kept_epoch_follows_only_its_original_log():
+    inst = _instance("scope", pid=0)
+    inst.guest_epoch_serial_offset = len("old\n")
+    save_instance(inst)
+    serial = _touch("scope", ".serial.log")
+    serial.write_text("old\nnew\n")
+    for _ in range(2):
+        assert cli.main(["prune", "--vm", "scope", "--keep-logs"]) == 0
+        assert instance_module.find_instance("scope").guest_epoch_serial_offset == 4
+    serial.rename(serial.with_suffix(".previous"))
+    serial.write_text("now\nnew\n")
+    assert cli.main(["wait", "--vm", "scope", "--pattern", "^now$"]) == 0
+    assert cli.main(["prune", "--vm", "scope"]) == 0
+    assert not list(instances_dir().glob("scope.serial.epoch"))
+
+
+@pytest.mark.parametrize("damage", [
+    "mtime", "size", "identity", "negative", "zero", "past-eof", "boolean", "missing",
+    "encoding", "oversized", "nested",
+])
+def test_kept_epoch_rejects_untrustworthy_boundaries(damage, capsys):
+    inst = _instance("scope", pid=0)
+    serial = _touch("scope", ".serial.log")
+    serial.write_text("discarded\n")
+    inst.guest_epoch_serial_offset = serial.stat().st_size
+    save_instance(inst)
+    remove_instance("scope", keep_logs=True)
+    wait = ["--format", "json", "wait", "--vm", "scope", "--pattern", "discarded"]
+    # Exactly EOF is a valid restore with no new console output.
+    assert cli.main(wait) == 1
+    assert json.loads(capsys.readouterr().out)["scan_offset"] == inst.guest_epoch_serial_offset
+
+    epoch = serial.with_suffix(".epoch")
+    scope = json.loads(epoch.read_text())
+    if damage in ("mtime", "size"):
+        mtime = serial.stat().st_mtime_ns
+        if damage == "size":
+            serial.write_text("discarded\nmore\n")
+        else:
+            mtime += 2_000_000_000
+        os.utime(serial, ns=(mtime, mtime))
+    elif damage == "encoding":
+        epoch.write_bytes(b"\xff")
+    elif damage == "oversized":
+        epoch.write_text(json.dumps(scope) + " " * 65536)
+    elif damage == "nested":
+        epoch.write_text("[" * 1500 + "]" * 1500)
+    else:
+        if damage == "identity":
+            scope["log"][1] = True  # Not proof of a different file.
+        elif damage == "missing":
+            del scope["offset"]
+        else:
+            scope["offset"] = {
+                "boolean": True, "negative": -1, "zero": 0, "past-eof": serial.stat().st_size + 1,
+            }[damage]
+        epoch.write_text(json.dumps(scope))
+
+    assert cli.main(wait) == 4
+    result = json.loads(capsys.readouterr().out)
+    assert result["inconclusive"] is True and "matched" not in result
+    assert epoch.name in result["error"]
+
+
+def test_failed_epoch_publication_does_not_drop_metadata(monkeypatch):
+    inst = _instance("scope", pid=0)
+    inst.guest_epoch_serial_offset = 2
+    save_instance(inst)
+    serial = _touch("scope", ".serial.log")
+    serial.write_text("a\nb\n")
+
+    def disk_full(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(instance_module.os, "replace", disk_full)
+    assert cli.main(["prune", "--vm", "scope", "--keep-logs"]) == 4
+    assert instance_module.load_instance("scope") == inst
+    assert serial.read_text() == "a\nb\n"
+
+
 def test_prune_all_removes_aged_qemu_log_only_bundle(capsys):
     qemu = _touch("old-log", ".qemu.log", mtime=1.0)
 

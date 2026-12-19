@@ -344,6 +344,108 @@ def test_stopped_pattern_ignores_pre_epoch_panic_tail(cache, monkeypatch, capsys
     assert payload["crash"] is None
 
 
+@pytest.mark.parametrize("selector", [["--vm", VM], ["--all"]])
+def test_keep_logs_preserves_the_snapshot_scope_for_every_reader(
+    selector, cache, monkeypatch, capsys
+):
+    discarded = "OLD-MARK\n" + TERMINAL_PANIC
+    current = "RESTORED-MARK\n"
+    inst = _vm_with_log(cache, VM, discarded + current)
+    inst.pid = 0
+    inst.guest_epoch_serial_offset = len(discarded.encode())
+    save_instance(inst)
+    _decoy_running(monkeypatch)
+    for mod in (instance_mod, lifecycle):
+        monkeypatch.setattr(mod, "find_orphan_qemus", lambda: [])
+
+    def read_result(*argv, rc=0):
+        assert cli.main(["--format", "json", *argv]) == rc
+        return json.loads(capsys.readouterr().out)
+
+    prune = ["prune", *selector, "--keep-logs"]
+    assert read_result(*prune, "--dry-run")["would_prune"] == [VM]
+    assert instance_mod.load_instance(VM) == inst
+    assert read_result(*prune)["pruned"] == [VM]
+    assert instance_mod.load_instance(VM) is None
+    assert Path(inst.serial_log).read_bytes() == (discarded + current).encode()
+    wait = ["wait", "--vm", VM]
+    miss = read_result(*wait, "--pattern", "OLD-MARK", rc=1)
+    assert not miss["matched"] and miss["scan_offset"] == inst.guest_epoch_serial_offset
+    assert read_result(*wait, "--pattern", "RESTORED-MARK")["matched"]
+    assert read_result(*wait)["console_tail"] == ["RESTORED-MARK"]
+    assert not read_result("status", "--vm", VM)["crash_detected"]
+    assert not read_result("list", "--vm", VM)["vms"][0]["crash_detected"]
+    assert not read_result("crash", "--vm", VM, rc=1)["crash_detected"]
+    assert read_result("crash", "--vm", VM, "--full-history")["crash_detected"]
+
+
+@pytest.mark.parametrize("failure", ["malformed", "unreadable", "directory"])
+def test_untrusted_retained_scope_is_local_and_inconclusive(
+    failure, cache, monkeypatch, capsys
+):
+    discarded = "OLD-MARK\n" + TERMINAL_PANIC
+    body = discarded + "RESTORED-MARK\n"
+    inst = _vm_with_log(cache, VM, body)
+    inst.pid = 0
+    inst.guest_epoch_serial_offset = len(discarded.encode())
+    save_instance(inst)
+    instance_mod.remove_instance(VM, keep_logs=True)
+    epoch = Path(inst.serial_log).with_suffix(".epoch")
+    if failure == "malformed":
+        epoch.write_text("{")
+    elif failure == "directory":
+        epoch.unlink()
+        epoch.mkdir()
+        (epoch / "unrelated").write_text("preserve me")
+    else:
+        # Fails to open even as root, unlike chmod 000.
+        epoch.unlink()
+        epoch.symlink_to(epoch.name)
+
+    decoy = _decoy_running(monkeypatch)
+    decoy.serial_log = str(cache / "decoy.log")
+    Path(decoy.serial_log).write_text("healthy\n")
+    _qmp(monkeypatch, True)
+    for mod in (instance_mod, lifecycle):
+        monkeypatch.setattr(mod, "find_orphan_qemus", lambda: [])
+    _write_remnant(cache, "legacy").write_text("LEGACY-MARK\n")
+
+    def read_result(*argv, rc=0):
+        assert cli.main(["--format", "json", *argv]) == rc
+        return json.loads(capsys.readouterr().out)
+
+    for command in (["wait"], ["wait", "--pattern", "OLD-MARK"], ["crash"]):
+        result = read_result(*command, "--vm", VM, rc=4)
+        assert result["ok"] is False and result["vm_id"] == VM
+        assert result["inconclusive"] is True and epoch.name in result["error"]
+        assert "--full-history" in result["hint"]
+        assert not {"matched", "crash", "console_tail", "scan_offset"} & result.keys()
+    assert cli.main(["wait", "--vm", VM]) == 4
+    refusal = capsys.readouterr()
+    assert not refusal.out and "inconclusive" in refusal.err and "--full-history" in refusal.err
+
+    rows = {row["vm_id"]: row for row in read_result("list")["vms"]}
+    for row in (rows[VM], read_result("status", "--vm", VM)):
+        assert row["status"] == "stopped" and row["logs_retained"] is True
+        assert row["crash_detected"] is None and row["inconclusive"] is True
+        assert epoch.name in row["scope_error"]
+    for row in (rows["decoy"], rows["legacy"]):
+        assert row["crash_detected"] is False and "inconclusive" not in row
+    for command in ("status", "list"):
+        assert cli.main([command, "--vm", VM]) == 0
+        text = capsys.readouterr().out
+        assert "inconclusive" in text and "crash report" not in text
+
+    assert read_result("wait", "--vm", "legacy", "--pattern", "LEGACY-MARK")["matched"]
+    assert read_result("log", "--vm", VM, "--full")["log"] == body
+    assert read_result("crash", "--vm", VM, "--full-history")["crash_detected"]
+    assert read_result("kill", "--vm", VM)["already_stopped"]
+    assert read_result("prune", "--vm", VM)["pruned"] == [VM]
+    assert not Path(inst.serial_log).exists()
+    if failure == "directory":
+        assert (epoch / "unrelated").read_text() == "preserve me"
+
+
 @pytest.mark.parametrize("boundary", ["recorded-epoch", "kernel-banner"])
 def test_stopped_pattern_wait_does_not_reuse_previous_boot_evidence(
     cache, monkeypatch, capsys, boundary
@@ -856,19 +958,10 @@ def test_prune_all_preview_and_real_agree_on_held_back(
 def test_preview_and_real_agree_on_a_mixed_cache(cache, monkeypatch, capsys):
     """The realistic case: something prunable AND something held back."""
     _write_remnant(cache, "prunable")
+    (cache / "instances" / "prunable.qemu.log").unlink()  # Serial-only: eligible at any age.
     _write_remnant(cache, "held")
     monkeypatch.setattr(lifecycle, "find_orphan_qemus", lambda: [])
     monkeypatch.setattr(instance_mod, "find_orphan_qemus", lambda: [])
-    # Age out only "prunable" by making the cutoff match nothing else. The
-    # eligibility and refusal views are one discovery; patch both halves.
-    monkeypatch.setattr(
-        lifecycle, "list_prunable_instance_ids",
-        lambda **kw: ["prunable"],
-    )
-    monkeypatch.setattr(
-        instance_mod, "prune_refusals",
-        lambda **kw: {"held": (instance_mod.HELD_AGE, None)},
-    )
 
     cli.main(["--format", "json", "prune", "--all", "--dry-run"])
     preview = json.loads(capsys.readouterr().out)
@@ -924,13 +1017,7 @@ def test_empty_and_partial_prune_are_equally_disclosing(cache, monkeypatch, caps
     nothing_pruned = json.loads(capsys.readouterr().out)
 
     _write_remnant(cache, "prunable")
-    monkeypatch.setattr(
-        instance_mod, "prune_refusals",
-        lambda **kw: {VM: (instance_mod.HELD_AGE, None)},
-    )
-    monkeypatch.setattr(
-        lifecycle, "list_prunable_instance_ids", lambda **kw: ["prunable"],
-    )
+    (cache / "instances" / "prunable.qemu.log").unlink()
     cli.main(["--format", "json", "prune", "--all"])
     something_pruned = json.loads(capsys.readouterr().out)
 
@@ -2780,6 +2867,8 @@ class _ServingSSH:
         self._result = (rc, stdout, stderr)
 
     def run(self, command, timeout=30.0, check=False, **kwargs):
+        if command.startswith(("mkdir -m 700 ", "rm -rf ")):
+            return 0, "", ""
         return self._result
 
     def push(self, local, remote, **kwargs):
@@ -3868,7 +3957,7 @@ def _launch_subject(tmp_path, monkeypatch, *, serial_text, ready):
     serial = tmp_path / f"{VM}.serial.log"
     serial.write_text(serial_text)
     inst = VMInstance(
-        vm_id=VM, pid=4242, qmp_socket=str(tmp_path / "s.qmp"), ssh_port=10021,
+        vm_id=VM, pid=os.getpid(), qmp_socket=str(tmp_path / "s.qmp"), ssh_port=10021,
         ssh_key=str(tmp_path / "k"), gdb_port=None, serial_log=str(serial),
         kernel="Image", rootfs=None, memory="1G", cpus=1,
         cmdline="console=ttyS0 root=/dev/sda", profile="exploit-test",

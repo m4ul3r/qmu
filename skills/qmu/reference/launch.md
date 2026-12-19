@@ -65,7 +65,13 @@ qmu launch --name X --no-replace -- -no-shutdown           # raw QEMU args only 
   offline injection before boot. Every target — image, local file, guest
   directory — is validated read-only **before** a same-named running VM is
   killed; a bad target leaves the old VM running.
-- `--ssh-timeout`: on expiry both `launch` and `run` exit **124** with the
+- `--ssh-timeout`: `launch` waits for the original QEMU, not just an answer
+  on its port. If it exits (`ssh_status: "vm-exited"`) or the original VM
+  record is missing, replaced or unreadable (`"vm-unverified"`), `launch`
+  exits **1** with the original `vm_id` and `pid`. The name and port may
+  already belong to another VM. Do not act on them; retry with a fresh
+  `--name` and `--no-replace`.
+  For a live VM, on expiry both `launch` and `run` exit **124** with the
   same envelope (`ok: false`, `timed_out: true`, `ssh_error: true`,
   `error_type: "TimeoutError"`, `error`, `hint`); `launch` retains the VM
   (`ssh_status: "timeout"`). `run` stops it unless given `--keep`. Only a
@@ -90,7 +96,7 @@ qmu launch --name X --no-replace -- -no-shutdown           # raw QEMU args only 
 SSH commands log in as; null without an SSH endpoint), `forwards`,
 `gdb_port`, `ssh_status`
 (`ready` · `skipped` · `no-console-output` · `timeout` · `auth-failed` ·
-`n/a (harness)` · `none (--no-net, no --ssh-port)`), `kvm`,
+`vm-exited` · `vm-unverified` · `n/a (harness)` · `none (--no-net, no --ssh-port)`), `kvm`,
 `arch`, `cmdline`, `profile`, `profile_applied`, `rootfs`, `serial_log`,
 `qemu_log`, `qmp_socket`, `warnings: [str]`, `config_sources: [paths]`
 (global → project/explicit order), `replaced: {"vm_id", "pid"} | null`,

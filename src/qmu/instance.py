@@ -9,14 +9,16 @@ import stat
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 
-from .paths import instance_json_path, instances_dir, qemu_log_path, serial_log_path
+from .paths import (
+    instance_json_path, instances_dir, qemu_log_path, serial_epoch_path, serial_log_path,
+)
 from .runtime import probe_unix_socket
 
 _KNOWN_INSTANCE_SUFFIXES = (".serial.log", ".qemu.log", ".qmp.sock", ".json")
@@ -220,13 +222,12 @@ def instance_artifacts_lock() -> Iterator[None]:
         os.close(fd)
 
 
-def save_instance(inst: VMInstance) -> Path:
-    path = instance_json_path(inst.vm_id)
+def _write_metadata(path: Path, data: dict[str, Any]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     # Write to a temp file in the SAME dir and os.replace() onto the target so a
     # crash mid-write can never leave a truncated .json that makes a live VM
     # vanish from `qmu list`. os.replace is atomic when src/dst share a fs.
-    payload = json.dumps(asdict(inst), indent=2) + "\n"
+    payload = json.dumps(data, indent=2) + "\n"
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w") as f:
@@ -240,6 +241,10 @@ def save_instance(inst: VMInstance) -> Path:
             pass
         raise
     return path
+
+
+def save_instance(inst: VMInstance) -> Path:
+    return _write_metadata(instance_json_path(inst.vm_id), asdict(inst))
 
 
 def update_instance(inst: VMInstance, **changes: Any) -> VMInstance | None:
@@ -403,6 +408,59 @@ def list_stopped_instances(*, only_vm: str | None = None) -> list[VMInstance]:
     return stopped
 
 
+def _log_identity(log: Path) -> list[int]:
+    st = log.lstat()
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
+
+
+_MAX_EPOCH_BYTES = 4096  # Four stat fields and one offset, normally under 150 bytes.
+
+
+def _retained_epoch(vm_id: str, log: Path) -> int:
+    """Only an absent sidecar or a *different* log permits an unscoped scan."""
+    try:
+        fd = os.open(serial_epoch_path(vm_id), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return 0  # Legacy log, or no snapshot/reset boundary to preserve.
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("not a regular file")
+        raw = os.read(fd, _MAX_EPOCH_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > _MAX_EPOCH_BYTES:
+        raise ValueError("epoch metadata too large")
+    scope = json.loads(raw.decode("utf-8"))
+    identity = scope.get("log") if isinstance(scope, dict) else None
+    if (
+        not isinstance(identity, list) or len(identity) != 4
+        or any(type(n) is not int for n in identity) or min(identity[:3]) < 0
+    ):
+        raise ValueError("invalid retained log identity")
+    offset = scope.get("offset")
+    # A zero epoch has no sidecar. Never accept a reset to the start of
+    # discarded history from one that claims to carry a saved boundary.
+    if type(offset) is not int or not 0 < offset <= identity[2]:
+        raise ValueError("invalid retained log offset")
+    current = _log_identity(log)
+    if identity[:2] != current[:2]:
+        return 0  # A replacement at the same path has its own history.
+    if identity != current:
+        raise ValueError("retained log size or modification time changed")
+    return offset
+
+
+@dataclass(kw_only=True)
+class _RetainedVM(VMInstance):
+    # Discovery must still serve unscoped readers and cleanup. Keep the
+    # diagnostic on the remnant, not in the persisted VM record schema.
+    scope_error: str | None = None
+
+
+def retained_scope_error(inst: VMInstance) -> str | None:
+    return inst.scope_error if isinstance(inst, _RetainedVM) else None
+
+
 def _synthesize_orphan(vm_id: str, log_path: Path | None) -> VMInstance:
     """Build a minimal VMInstance for a remnant that lost its .json.
 
@@ -410,7 +468,7 @@ def _synthesize_orphan(vm_id: str, log_path: Path | None) -> VMInstance:
     names the conventional path, which readers already treat as "no log"
     when it does not exist.
     """
-    return VMInstance(
+    inst = _RetainedVM(
         vm_id=vm_id,
         pid=0,
         qmp_socket="",
@@ -428,6 +486,12 @@ def _synthesize_orphan(vm_id: str, log_path: Path | None) -> VMInstance:
         harness=False,
         nic_model=None,
     )
+    if log_path is not None:
+        try:
+            inst.guest_epoch_serial_offset = _retained_epoch(vm_id, log_path)
+        except (OSError, ValueError, RecursionError) as exc:
+            inst.scope_error = f"{serial_epoch_path(vm_id)}: {exc}"
+    return inst
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -439,6 +503,26 @@ class InstanceArtifacts:
     qmp_socket: Path | None
     serial_log: Path | None
     qemu_log: Path | None
+    # File revisions are for conditional deletion, not logical record equality.
+    revisions: dict[str, tuple[int, int, int]] = field(default_factory=dict, compare=False, repr=False)
+
+    def unchanged(self) -> bool:
+        """Under the handoff lock, require the exact selected set of files.
+
+        A stopped successor is just as ineligible as a live one. Log-only
+        remnants have no launch ID; include ctime to catch inode reuse.
+        """
+        directory = instances_dir()
+        for suffix in _KNOWN_INSTANCE_SUFFIXES:
+            try:
+                st = (directory / f"{self.vm_id}{suffix}").lstat()
+            except FileNotFoundError:
+                if suffix in self.revisions:
+                    return False
+            else:
+                if self.revisions.get(suffix) != (st.st_dev, st.st_ino, st.st_ctime_ns):
+                    return False
+        return True
 
 
 def _match_known_suffix(name: str) -> tuple[str, str] | None:
@@ -472,7 +556,7 @@ def discover_instance_artifacts(*, only_vm: str | None = None) -> list[InstanceA
     if not idir.exists():
         return []
 
-    grouped: dict[str, dict[str, Path]] = {}
+    grouped: dict[str, dict[str, tuple[Path, os.stat_result]]] = {}
     try:
         children = sorted(idir.iterdir())
     except OSError:
@@ -491,11 +575,12 @@ def discover_instance_artifacts(*, only_vm: str | None = None) -> list[InstanceA
             continue
         if not _is_discoverable_instance_node(st.st_mode, suffix):
             continue
-        grouped.setdefault(vm_id, {})[suffix] = path
+        grouped.setdefault(vm_id, {})[suffix] = path, st
 
     bundles: list[InstanceArtifacts] = []
     for vm_id in sorted(grouped):
-        paths = grouped[vm_id]
+        files = grouped[vm_id]
+        paths = {suffix: path for suffix, (path, _) in files.items()}
         json_path = paths.get(".json")
         instance: VMInstance | None = None
         invalid_json = False
@@ -514,6 +599,10 @@ def discover_instance_artifacts(*, only_vm: str | None = None) -> list[InstanceA
                 qmp_socket=paths.get(".qmp.sock"),
                 serial_log=paths.get(".serial.log"),
                 qemu_log=paths.get(".qemu.log"),
+                revisions={
+                    suffix: (st.st_dev, st.st_ino, st.st_ctime_ns)
+                    for suffix, (_, st) in files.items()
+                },
             )
         )
     return bundles
@@ -638,7 +727,8 @@ def prune_refusals(
 
 
 def list_prunable_instance_ids(
-    *, older_than_seconds: float, now: float | None = None
+    *, older_than_seconds: float, now: float | None = None,
+    bundles: Iterable[InstanceArtifacts] | None = None,
 ) -> list[str]:
     """Return VM ids whose exact known artifacts are safe to prune.
 
@@ -647,7 +737,9 @@ def list_prunable_instance_ids(
     """
     cutoff = _prune_cutoff(older_than_seconds, now)
     eligible: list[str] = []
-    for bundle in discover_instance_artifacts():
+    if bundles is None:
+        bundles = discover_instance_artifacts()
+    for bundle in bundles:
         if bundle.instance is not None and instance_alive(bundle.instance):
             continue
         if prune_refusal(bundle, cutoff=cutoff) is None:
@@ -662,11 +754,30 @@ def remove_instance(vm_id: str, *, keep_logs: bool = False) -> None:
     (.qemu.log, written by launch_vm) are treated as logs: dropped by default,
     kept together under keep_logs so post-mortem forensics stay intact.
     """
+    if keep_logs:
+        # Persist the scope *before* dropping its only copy. Repeated
+        # --keep-logs on a remnant must not erase an existing boundary.
+        inst = load_instance(vm_id)
+        if inst is not None and inst.guest_epoch_serial_offset:
+            try:
+                identity = _log_identity(serial_log_path(vm_id))
+            except FileNotFoundError:
+                pass
+            else:
+                _write_metadata(serial_epoch_path(vm_id), {
+                    "log": identity, "offset": inst.guest_epoch_serial_offset,
+                })
     instance_json_path(vm_id).unlink(missing_ok=True)
     (instances_dir() / f"{vm_id}.qmp.sock").unlink(missing_ok=True)
     if not keep_logs:
         serial_log_path(vm_id).unlink(missing_ok=True)
         qemu_log_path(vm_id).unlink(missing_ok=True)
+        try:
+            serial_epoch_path(vm_id).unlink(missing_ok=True)
+        except IsADirectoryError:
+            # A directory at the sidecar path isn't a qmu artifact. Leave
+            # its contents alone without aborting the rest of `prune --all`.
+            pass
 
 
 # Keep the resolved ID for errors raised below the handler (e.g. QMP/SSH)

@@ -39,6 +39,7 @@ from ..instance import (
     HELD_AGE,
     HELD_MALFORMED_METADATA,
     HELD_QMP_BUSY,
+    InstanceArtifacts,
     QMUError,
     VM_HELD_BACK,
     VM_ORPHANED,
@@ -47,6 +48,7 @@ from ..instance import (
     VMInstance,
     choose_instance,
     classify_vm,
+    discover_instance_artifacts,
     find_orphan_qemus,
     held_back_vms,
     instance_alive,
@@ -58,7 +60,9 @@ from ..instance import (
     list_stopped_instances,
     load_instance,
     owns_instance,
+    prune_refusal,
     remove_instance,
+    retained_scope_error,
     save_guest_epoch_serial_offset,
     vm_selector,
 )
@@ -114,6 +118,7 @@ from .._cliutil import (
     _make_ssh,
     _qmp_ctx,
     _resolve_config_from_args,
+    _retained_scope_failure,
     _ssh_user,
     _stopped_guest_payload,
     forward_label,
@@ -463,12 +468,17 @@ def _warn_unknown_kernel_params(
 
 
 def _boot_param_fields(
-    args: argparse.Namespace, inst: VMInstance, config: QMUConfig, *, ready: bool
+    args: argparse.Namespace, inst: VMInstance, config: QMUConfig, *, ready: bool,
+    launch: _BootPrep | None = None,
 ) -> dict[str, Any]:
     """Read before `run` starts the command or reaps the log. Null means unchecked."""
     if not ready:
         return {"unknown_kernel_params": None, "unknown_kernel_params_by_source": None}
     params = _unknown_kernel_params(inst, config)
+    if launch is not None:
+        # A handoff during the by-name read must not leak another boot's
+        # parameters into either stderr or the error envelope.
+        _require_launch_target(inst, launch)
     # Keep the checked split for _emit_error even if reporting or the guest
     # command fails. Re-reading later could include the guest command's output.
     args._boot_params = {
@@ -650,7 +660,34 @@ def _vcpus_started(inst: Any) -> bool | None:
     return None
 
 
-def _wait_for_ssh_or_console(ssh: Any, inst: Any, timeout: float) -> str:
+def _require_launch_target(inst: VMInstance, prep: _BootPrep) -> None:
+    """Neither the SSH port nor the name identifies the original QEMU (#312)."""
+    # Check the process after the record read: QEMU may have exited
+    # during that read, even when its old metadata is still on disk.
+    try:
+        owned = owns_instance(inst)
+    except (OSError, ValueError, RecursionError):
+        owned = False
+    if not instance_alive(inst):
+        status = "vm-exited"
+        reason = "QEMU exited"
+    elif not owned:
+        status = "vm-unverified"
+        reason = "the VM record was removed, replaced or is unreadable"
+    else:
+        return
+    exc = QMUError(
+        f"Could not confirm SSH readiness for VM '{inst.vm_id}' (pid={inst.pid}): {reason}.",
+        vm_id=inst.vm_id, fields={"pid": inst.pid, "ssh_status": status},
+        hint="The name and port may have been reused. Retry with a fresh --name and --no-replace.",
+    )
+    exc.warnings = prep.warnings
+    raise exc
+
+
+def _wait_for_ssh_or_console(
+    ssh: Any, inst: VMInstance, timeout: float, prep: _BootPrep
+) -> str:
     """Block for SSH; returns 'ready', 'timeout', 'no-console-output',
     'auth-failed' or 'qemu-not-running'.
 
@@ -674,7 +711,12 @@ def _wait_for_ssh_or_console(ssh: Any, inst: Any, timeout: float) -> str:
     console_window_from: float | None = None
     first_look = True
     while True:
-        if ssh.is_ready(timeout=2):
+        # A successor can take the port during the sleep or the probe.
+        # Even a refusal or a timeout must belong to the original launch.
+        _require_launch_target(inst, prep)
+        ready = ssh.is_ready(timeout=2)
+        _require_launch_target(inst, prep)
+        if ready:
             return "ready"
         now = time.monotonic()
         if probe_refused_auth(ssh):
@@ -692,6 +734,8 @@ def _wait_for_ssh_or_console(ssh: Any, inst: Any, timeout: float) -> str:
                 # a QEMU first seen running later counts from that moment.
                 console_window_from = start if first_look else now
             first_look = False
+        # The console and QMP socket are also addressed by reusable names.
+        _require_launch_target(inst, prep)
         if (
             console_empty
             and console_window_from is not None
@@ -768,8 +812,15 @@ def _boot_vm(
 
 
 def _handle_launch(args: argparse.Namespace) -> Result:
-    config, inst, prep = _boot_vm(args, launch_vm, report_retention=True)
+    wait_for_ssh = not (
+        args.harness or args.no_wait_ssh or (args.no_net and args.ssh_port is None)
+    )
+    # A pending-QMP note must not promise retention or advise commands by
+    # name before the SSH wait has established which launch still owns it.
+    config, inst, prep = _boot_vm(args, launch_vm, report_retention=not wait_for_ssh)
     prep.report_startup()
+    if wait_for_ssh:
+        _require_launch_target(inst, prep)
     # Hand the new VM to the daemon now that its first QMP connect succeeded
     # (inside `launch_vm`): from here on every RESET/STOP/SHUTDOWN is observed
     # rather than inferred, and sibling commands read cached state instead of
@@ -790,10 +841,10 @@ def _handle_launch(args: argparse.Namespace) -> Result:
         # A non-harness VM without an SSH endpoint: launched with --no-net and
         # no --ssh-port, so there is no port to wait on or to report.
         ssh_status = "none (--no-net, no --ssh-port)"
-    elif not args.no_wait_ssh:
+    elif wait_for_ssh:
         ssh = _make_ssh(inst)
         _boot_stderr(f"[qmu] VM launched (pid={inst.pid}). Waiting for SSH on port {inst.ssh_port}...\n")
-        outcome = _wait_for_ssh_or_console(ssh, inst, float(args.ssh_timeout))
+        outcome = _wait_for_ssh_or_console(ssh, inst, float(args.ssh_timeout), prep)
         if outcome == "ready":
             ssh_status = "ready"
         elif outcome == "no-console-output":
@@ -887,7 +938,7 @@ def _handle_launch(args: argparse.Namespace) -> Result:
         "qmp_socket": getattr(inst, "qmp_socket", None),
         "arch": config.arch,
         "kvm": getattr(inst, "kvm", None),
-        **_boot_param_fields(args, inst, config, ready=ssh_status == "ready"),
+        **_boot_param_fields(args, inst, config, ready=ssh_status == "ready", launch=prep),
         "warnings": prep.warnings,
         "config_sources": prep.config_sources,
         "replaced": prep.replaced,
@@ -1265,7 +1316,7 @@ def _observe_guest(
 
 def _guest_state(inst: Any) -> str:
     """The guest-usability axis alone; see `_observe_guest` for the rules."""
-    if inst is None:
+    if inst is None or retained_scope_error(inst):
         return GUEST_UNKNOWN
     return _observe_guest(inst).guest
 
@@ -1322,25 +1373,25 @@ def _held_hint(
 
 
 
-def _retained_logs(inst: Any) -> dict[str, Any]:
+def _retained_logs(inst: Any, *, include_qemu: bool = True) -> dict[str, Any]:
     """What a stopped VM left behind, in the words `status`/`kill`/`list` share.
 
     `crash_detected` is scoped to the last boot like every other reader, so
     a kill that preserved a report and a `list` that marks it agree.
     """
     serial = inst.serial_log if inst.serial_log and os.path.exists(inst.serial_log) else None
-    qemu = qemu_log_path(inst.vm_id)
-    qemu_log = str(qemu) if qemu.exists() else None
+    data = {"serial_log": serial, "logs_retained": serial is not None}
+    if include_qemu:
+        qemu = qemu_log_path(inst.vm_id)
+        data["qemu_log"] = str(qemu) if qemu.exists() else None
+    if cause := retained_scope_error(inst):
+        return {**data, "crash_detected": None, "inconclusive": True, "scope_error": cause}
     crash_detected = False
     if serial is not None:
         scope = current_boot_offset(serial, inst.guest_epoch_serial_offset)
         crash_detected = extract_crash(serial, start_offset=scope) is not None
-    return {
-        "serial_log": serial,
-        "qemu_log": qemu_log,
-        "logs_retained": serial is not None,
-        "crash_detected": crash_detected,
-    }
+    data["crash_detected"] = crash_detected
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -1691,7 +1742,16 @@ def _add_prune(sub: argparse._SubParsersAction) -> None:
         "--out", default=argparse.SUPPRESS,
         help="Write output to file instead of stdout",
     )
-    p.set_defaults(handler=_handle_prune)
+
+    def validate(args: argparse.Namespace) -> None:
+        # argparse's exclusion group only sees flags *after* `prune`.
+        # Check the merged namespace too, before a global mode can dispatch.
+        if args.vm is not None:
+            for action in g._group_actions:
+                if action.dest != "vm" and getattr(args, action.dest):
+                    p.error(f"argument {action.option_strings[0]}: not allowed with argument --vm")
+
+    p.set_defaults(handler=_handle_prune, validate_args=validate)
 
 
 
@@ -2073,6 +2133,23 @@ def _handle_prune_orphans(args: argparse.Namespace) -> Result:
     )
 
 
+def _prune_selected(bundle: InstanceArtifacts, *, keep_logs: bool, older_than: float) -> None:
+    """Remove only the stopped bundle selected before the cache scan (#310)."""
+    with vm_mod._lock_vm_name(bundle.vm_id, wait=False):
+        # Never hold the directory lock across a socket probe. The name
+        # reservation also excludes a launch that has not published a PID yet.
+        if bundle.qmp_socket is not None and (
+            not bundle.unchanged() or prune_refusal(bundle, cutoff=time.time() - older_than)
+        ):
+            raise QMUError("the selected files changed or the QMP socket is in use")
+        with instance_artifacts_lock():
+            if not bundle.unchanged() or (
+                bundle.instance is not None and instance_alive(bundle.instance)
+            ):
+                raise QMUError("the selected VM or its files changed during prune")
+            remove_instance(bundle.vm_id, keep_logs=keep_logs)
+
+
 def _handle_prune(args: argparse.Namespace) -> Result:
     if getattr(args, "prune_build_residue", False):
         return _handle_prune_build_residue(args)
@@ -2136,7 +2213,16 @@ def _handle_prune(args: argparse.Namespace) -> Result:
 
     running = list_instances()
     running_ids = {inst.vm_id for inst in running}
-    prunable = list_prunable_instance_ids(older_than_seconds=args.older_than)
+    selected = {b.vm_id: b for b in discover_instance_artifacts(only_vm=vm)}
+    prunable = list_prunable_instance_ids(
+        older_than_seconds=args.older_than, bundles=selected.values()
+    )
+    # A metadata-free log may still be in use even if its QMP socket is gone.
+    orphans = _orphan_serial_logs() if prune_all or (
+        vm in selected and selected[vm].instance is None
+    ) else {}
+    if orphans:
+        prunable = [key for key in prunable if str(selected[key].serial_log) not in orphans]
 
     # `found` is the --vm answer to "was there anything on disk". Reported on
     # that path only; --all has no single subject.
@@ -2167,9 +2253,14 @@ def _handle_prune(args: argparse.Namespace) -> Result:
                     f"`qmu kill {vm_selector(vm)}` or `qmu prune --orphans`, then prune.",
                     vm_id=vm,
                 )
-            if info["state"] == VM_STOPPED:
-                targets = [vm]
-            elif info["state"] == VM_HELD_BACK:
+            if info["state"] in (VM_RUNNING, VM_STOPPED):
+                # A second lookup by name cannot authorize deleting a newly
+                # arrived launch that was not in the eligible snapshot.
+                raise QMUError(
+                    f"VM '{vm}' changed during prune; nothing was removed.",
+                    vm_id=vm, hint="Check qmu list before pruning again.",
+                )
+            if info["state"] == VM_HELD_BACK:
                 # A refusal is an outcome, not an error: `prune --all`
                 # reports the same remnant as `held_back` with exit 0, and
                 # `--dry-run` must land in the preview envelope rather than
@@ -2194,7 +2285,7 @@ def _handle_prune(args: argparse.Namespace) -> Result:
         # preview — the thing a cautious operator runs first — reintroduced
         # the original false statement outright.
         refused = held_back_vms(
-            older_than_seconds=args.older_than, orphan_pids=_orphan_serial_logs()
+            older_than_seconds=args.older_than, orphan_pids=orphans
         )
     else:
         raise QMUError(
@@ -2263,8 +2354,18 @@ def _handle_prune(args: argparse.Namespace) -> Result:
         return Result(data=data, text=text, stem="prune")
 
     pruned: list[str] = []
+    skipped = False
     for vm_id in targets:
-        remove_instance(vm_id, keep_logs=args.keep_logs)
+        try:
+            _prune_selected(
+                selected[vm_id], keep_logs=args.keep_logs, older_than=args.older_than
+            )
+        except QMUError as exc:
+            skipped = True
+            held_back.append(vm_id)
+            refused.append({"vm_id": vm_id, "reason": "changed-or-busy", "path": None})
+            held_lines.append(f"Not pruned {vm_id}: {exc}")
+            continue
         pruned.append(vm_id)
 
     if absent_note:
@@ -2280,7 +2381,7 @@ def _handle_prune(args: argparse.Namespace) -> Result:
     if cache_note:
         lines.append(cache_note)
     data = {
-        "ok": True,
+        "ok": not skipped,
         "dry_run": False,
         "unmanaged_cache": unmanaged,
         "pruned": pruned,
@@ -2292,7 +2393,10 @@ def _handle_prune(args: argparse.Namespace) -> Result:
         data["found"] = found
         if found:
             data["vm_id"] = vm
-    return Result(data=data, text=lines, stem="prune")
+    if skipped:
+        data["hint"] = "Check qmu list and verify the current launch before pruning again."
+        lines.append(data["hint"])
+    return Result(data=data, text=lines, stem="prune", exit_code=1 if skipped else 0)
 
 
 # ---------------------------------------------------------------------------
@@ -2374,6 +2478,12 @@ def _handle_wait(args: argparse.Namespace) -> Result:
                     inst = info["instance"]
                 else:
                     inst = choose_instance(args.vm)
+                if stopped:
+                    failure = _retained_scope_failure(inst, stem="wait")
+                    if failure is not None:
+                        if pattern:
+                            failure.data["pattern"] = args.pattern
+                        return failure
                 tail = SerialTail(inst.serial_log)
                 try:
                     files.enter_context(tail.follow(lambda: instance_alive(inst), optional=not pattern))
@@ -3561,7 +3671,7 @@ def _handle_list(args: argparse.Namespace) -> Result:
             })
         for inst in stopped:
             orphan_pid = orphan_logs.get(inst.serial_log)
-            retained = _retained_logs(inst)
+            retained = _retained_logs(inst, include_qemu=False)
             # `status` and `prune` call a young log-only remnant `held_back`;
             # `list` must not present the same artifacts as a plain `stopped`
             # — and must name the same refusal reason they do (#109).
@@ -3592,9 +3702,7 @@ def _handle_list(args: argparse.Namespace) -> Result:
                 "profile_applied": not inst.cmdline_override,
                 "arch": inst.arch,
                 "kvm": inst.kvm,
-                "serial_log": retained["serial_log"],
-                "logs_retained": retained["logs_retained"],
-                "crash_detected": retained["crash_detected"],
+                **retained,
                 "held_back": held_back,
                 "held_reason": held_reason,
                 "held_path": held["held_path"],
@@ -3640,7 +3748,9 @@ def _handle_list(args: argparse.Namespace) -> Result:
                 GUEST_CRASHED: ", crash report waiting, run `qmu crash`",
             }.get(_guest_state(inst), "")
             state = f"[ORPHANED — process alive{suffix}]"
-        elif _retained_logs(inst)["crash_detected"]:
+        elif retained_scope_error(inst):
+            state = f"[stopped — crash result inconclusive; see `qmu status {vm_selector(inst.vm_id)}`]"
+        elif _retained_logs(inst, include_qemu=False)["crash_detected"]:
             # `kill` kept this report on purpose and said so; a bare
             # [stopped] here hid that from the one command that lists it.
             state = "[stopped — crash report retained]"
@@ -3768,10 +3878,11 @@ def describe_non_running(
         else:
             remove = f"Remove them with `qmu prune {selector}`."
         if retained["logs_retained"]:
+            history = " --full-history" if retained.get("inconclusive") else ""
             return (
                 f"VM '{vm_id}' is stopped; only its logs remain, so {verb}. "
                 f"Read them with `qmu log {selector}` or "
-                f"`qmu crash {selector}`. {remove} "
+                f"`qmu crash {selector}{history}`. {remove} "
                 f"Serial log: {retained['serial_log']}"
             )
         # A `.qemu.log`/`.qmp.sock`-only remnant (#104): no console to read,
@@ -3812,10 +3923,7 @@ def _status_non_running(args: argparse.Namespace, info: dict[str, Any]) -> Resul
         "pid": orphan_pid if orphan_pid is not None else (inst.pid or None),
         "pid_alive": orphan_pid is not None,
         "harness": inst.harness,
-        "serial_log": retained["serial_log"],
-        "qemu_log": retained["qemu_log"],
-        "logs_retained": retained["logs_retained"],
-        "crash_detected": retained["crash_detected"],
+        **retained,
         # Why prune withholds it, or null. A malformed-metadata refusal must
         # never be presented as the age gate (#109).
         "held_reason": info.get("held_reason"),
@@ -3853,6 +3961,11 @@ def _status_non_running(args: argparse.Namespace, info: dict[str, Any]) -> Resul
                 f"not prunable as-is: {held_hint})" if held_hint
                 else f"remove with: qmu prune {selector})"
             )
+        )
+    if retained.get("inconclusive"):
+        text += (
+            f" Crash result inconclusive ({retained['scope_error']}); inspect all "
+            f"boots with `qmu crash {selector} --full-history`."
         )
     return Result(data=data, text=text, stem="status")
 

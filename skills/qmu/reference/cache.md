@@ -29,9 +29,16 @@ and `du`.
 `qmu prune --vm <name>` removes a stopped VM's state files — including the
 `.json` + `.serial.log` + `.qemu.log` that `kill` preserves when a crash
 report is waiting, at any age; `--keep-logs` drops `.json` + `.qmp.sock` but
-preserves `.serial.log` and `.qemu.log`. `qmu prune --all` does the same for
+preserves `.serial.log`, its snapshot/reset boundary, and `.qemu.log`.
+`qmu prune --all` does the same for
 every stopped VM; qmu never recommends it, and on a shared host only
 `--all --dry-run` is ever appropriate.
+
+Choose one mode only. A leading `--vm <name>` excludes every global mode,
+just as it does after `prune`. If another launch or teardown takes the name
+or the selected files change during cleanup, prune skips that VM and exits 1.
+Check `refused[]` (`changed-or-busy`) and `pruned[]` before trying again:
+other stopped VMs may already have been cleaned.
 
 `prune --vm <name>` for a VM that no longer has any state (the normal case
 right after a plain `qmu kill`, which already removed everything) is a clean

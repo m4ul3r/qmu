@@ -23,7 +23,8 @@ from .instance import (
     load_instance, proc_pid_start, remove_instance, save_instance, vm_selector,
 )
 from .paths import (
-    instance_json_path, instances_dir, qmp_socket_path, qemu_log_path, serial_log_path,
+    instance_json_path, instances_dir, qmp_socket_path, qemu_log_path,
+    serial_epoch_path, serial_log_path,
 )
 from .qemu import native_passt_problem, probe_qemu_netdevs
 from .qmp import QMPBusyError, QMPClient, QMPError
@@ -345,7 +346,7 @@ class _LaunchAttempt:
             _check_launch_owner(self.vm_id)
             try:
                 for path in (instance_json_path(self.vm_id), self.qmp_socket,
-                             self.serial_log, self.qemu_log):
+                             serial_epoch_path(self.vm_id), self.serial_log, self.qemu_log):
                     try:
                         mode = path.lstat().st_mode
                     except FileNotFoundError:

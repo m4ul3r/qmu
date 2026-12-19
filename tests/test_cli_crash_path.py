@@ -482,15 +482,13 @@ class FakeCompileSSH:
         self._serial_path = serial_path
         self._serial_during_run = serial_during_run
         self._ready = ready
-        self._run_count = 0
         self.is_ready_calls = 0
 
     def push(self, local, remote, **kwargs):
         pass
 
     def run(self, command, timeout=30.0, check=False, **kwargs):
-        self._run_count += 1
-        if self._run_count == 1:
+        if kwargs.get("detach_to") is None:
             return 0, "", ""
         if self._serial_during_run:
             with self._serial_path.open("a") as stream:

@@ -113,6 +113,10 @@ def serial_log_path(vm_id: str) -> Path:
     return instances_dir() / f"{vm_id}.serial.log"
 
 
+def serial_epoch_path(vm_id: str) -> Path:
+    return instances_dir() / f"{vm_id}.serial.epoch"
+
+
 def runtime_root() -> Path:
     override = os.environ.get("QMU_TEMP_DIR")
     if override:

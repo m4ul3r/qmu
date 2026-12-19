@@ -38,6 +38,7 @@ from .instance import (
     is_pid_alive,
     owns_instance,
     remove_instance,
+    retained_scope_error,
     selected_vm_id,
     vm_selector,
 )
@@ -550,6 +551,31 @@ def _refusal(*, data: dict[str, Any], text: list[str], stem: str) -> Result:
     stdout of a text-mode command stays eval-/pipe-safe. Exit 1.
     """
     return Result(data=data, text=text, stem=stem, exit_code=1, refusal=True)
+
+
+def _retained_scope_failure(inst: VMInstance, *, stem: str) -> Result | None:
+    """Do not interpret a discarded timeline as the current boot."""
+    cause = retained_scope_error(inst)
+    if cause is None:
+        return None
+    selector = vm_selector(inst.vm_id)
+    message = (
+        f"Cannot verify the retained serial scope for '{inst.vm_id}': {cause}. "
+        "Result is inconclusive."
+    )
+    hint = (
+        f"Inspect all boots with `qmu log {selector} --full` or "
+        f"`qmu crash {selector} --full-history`; restore the matching log and "
+        "epoch metadata before retrying a scoped scan."
+    )
+    return Result(
+        data={
+            "ok": False, "vm_id": inst.vm_id, "serial_log": inst.serial_log,
+            "error": message, "error_type": "RetainedScopeError",
+            "inconclusive": True, "hint": hint,
+        },
+        text=[message, f"Hint: {hint}"], stem=stem, exit_code=4, refusal=True,
+    )
 
 
 def _qmp_stopped_status(inst: VMInstance) -> str | None:

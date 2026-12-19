@@ -30,8 +30,8 @@ directory (`/` if it has none). The exit status is the command's (`exit 7` →
 `exit_code: 7`); wherever an envelope carries `command` (`run`, a timeout, a
 lost session) it is the command as given, not the wrapper; `run_as` names the
 account on every path (it is the SSH user when `--user` is absent). `compile
---run --user NAME` builds into `/tmp/`
-instead of `/root/` (unreadable to NAME); `--user` without `--run` is exit 1.
+--run --user NAME` uses a temporary directory under `/tmp/` instead of
+`/root/` (unreadable to NAME); `--user` without `--run` is exit 1.
 The account must exist in the image (`runuser: user NAME does not exist` is
 the guest's own stderr, exit 1).
 
@@ -231,6 +231,29 @@ on the host even when compiling in the guest. For a dash-leading filename,
 use `qmu compile --vm X --run ./-flags.c` or
 `qmu compile --vm X --run -- -flags.c` (also with `--host`). If you supply
 program arguments without `--run`, the error's `hint` gives a corrected command.
+
+Without `--run`, `compile` installs the executable at `/root/<stem>` (for
+example, `/root/exploit`); an in-guest build also leaves `/root/exploit.c`.
+`--run` instead runs a private copy and removes its build directory when
+the program exits, including after a debugger stop. Overlapping builds of
+the same filename do not replace each other's programs. In-guest builds
+still search `/root/` (or `/tmp/` when dropping privileges) for quoted
+headers you pushed separately.
+
+To rerun a program without rebuilding, compile without `--run`. Before
+using `exec --user`, install the binary somewhere the account can traverse.
+Stop on any error so a failed build cannot lead to running a previous copy:
+
+```bash
+qmu compile --vm X hello.c
+qmu exec --vm X -- install -m 755 /root/hello /usr/local/bin/hello
+qmu exec --vm X --user nobody -- /usr/local/bin/hello arg1
+```
+
+Both toolchains must produce a new, nonempty executable. Flags such as
+`--cflags=-fsyntax-only` or `--cflags=-c` therefore fail the build (exit 1,
+`compile_stderr`, no `run_exit`), even if the compiler itself exited 0.
+An older installed program is neither run nor replaced on that failure.
 
 Default CFLAGS `-static -lpthread`. `--cflags` is spliced verbatim into the
 remote `gcc` line (guest shell word-splits it, so `\"` reaches gcc as `"`);
