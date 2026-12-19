@@ -121,9 +121,14 @@ Results are bucketed, and the buckets partition the total:
 
 | Bucket | Meaning |
 |---|---|
-| `eligible` | will be removed |
+| `eligible` | would be removed in a preview; actually removed on a real run |
 | `held_back` | tree modified inside `--older-than`; may be mid-build. Once the build is done, a **smaller** `--older-than` (down to 600) releases it — a larger one only holds back more |
-| `refused` | parent dir not writable, or referenced by an instance record |
+| `refused` | parent dir not writable, referenced by an instance record, or removal failed |
+
+If an unlink fails, its name moves from `eligible` to `refused`. Shared blocks
+are counted once against the surviving names, never as `bytes_removed`. A file
+that disappeared before removal counts in neither bucket; a replacement stays
+in place and its blocks are not credited to the original file.
 
 `--older-than` defaults to 86400 and is **floored at 600s** for this mode:
 kbuild bind-mounts the source tree read-write for the whole build, so a lower

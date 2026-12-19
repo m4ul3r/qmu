@@ -121,6 +121,7 @@ class ReclaimItem:
     group: str              # source-tree dir name, e.g. "linux-7.0.12"
     bucket: str
     reason: str             # why it is in that bucket ("" for eligible)
+    identity: tuple[int, int]  # (device, inode) at classification, not a JSON field
 
     def as_dict(self) -> dict:
         return {
@@ -170,6 +171,46 @@ class ResidueReport:
 
     def bucket_items(self, bucket: str) -> list[ReclaimItem]:
         return [item for item in self.items if item.bucket == bucket]
+
+    def after_removal(
+        self,
+        removed: list[ReclaimItem],
+        failed: list[tuple[ReclaimItem, str]],
+    ) -> ResidueReport:
+        """Replace the eligible plan with actual removals and late refusals."""
+        if (
+            len(removed) == self.eligible.files
+            and sum(i.bytes for i in removed) == self.eligible.bytes
+        ):
+            return self
+
+        outcomes = {i.path: i for i in removed}
+        affected = set()
+        for item, reason in failed:
+            outcomes[item.path] = replace(item, bucket=BUCKET_REFUSED, reason=reason, bytes=0)
+            affected.add(item.identity)
+
+        # Keep the original tree order. Only re-stat survivors of affected
+        # inodes, including names already held back or refused at preview.
+        items: list[ReclaimItem] = []
+        links: dict[tuple[int, int], list[int]] = {}
+        for item in self.items:
+            if item.bucket == BUCKET_ELIGIBLE:
+                if item.path not in outcomes:  # vanished before unlink
+                    continue
+                item = outcomes[item.path]
+            items.append(item)
+            if item.bucket == BUCKET_ELIGIBLE or item.identity not in affected:
+                continue
+            if item.bytes:
+                items[-1] = replace(item, bytes=0)
+            try:
+                st = item.path.lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and item.identity == (st.st_dev, st.st_ino):
+                _charge_link(items, links, st)
+        return _residue_report(older_than_seconds=self.older_than_seconds, items=items)
 
 
 @dataclass(frozen=True)
@@ -317,6 +358,38 @@ def _all_bucket(items: Iterable[ReclaimItem]) -> Bucket:
     return Bucket(tuple(groups), total, files, ())
 
 
+def _charge_link(
+    items: list[ReclaimItem],
+    links: dict[tuple[int, int], list[int]],
+    st: os.stat_result,
+) -> None:
+    """Charge the inode once, only when every current link is accounted for."""
+    if st.st_nlink == 1:
+        items[-1] = replace(items[-1], bytes=st.st_blocks * 512)
+        return
+    key = items[-1].identity
+    indices = links.setdefault(key, [])
+    indices.append(len(items) - 1)
+    if len(indices) == st.st_nlink:
+        # A refused or held name keeps the allocation alive. Otherwise
+        # the last eligible unlink reclaims it.
+        owner = max(reversed(indices), key=lambda i: _BUCKET_PRIORITY[items[i].bucket])
+        items[owner] = replace(items[owner], bytes=st.st_blocks * 512)
+        del links[key]
+
+
+def _residue_report(*, older_than_seconds: float, items: list[ReclaimItem]) -> ResidueReport:
+    frozen = tuple(items)
+    return ResidueReport(
+        older_than_seconds=float(older_than_seconds),
+        items=frozen,
+        total=_all_bucket(frozen),
+        eligible=_group_buckets(frozen, BUCKET_ELIGIBLE),
+        held_back=_group_buckets(frozen, BUCKET_HELD_BACK),
+        refused=_group_buckets(frozen, BUCKET_REFUSED),
+    )
+
+
 def classify_residue(
     *,
     older_than_seconds: float,
@@ -430,28 +503,13 @@ def classify_residue(
                     group=tree.name,
                     bucket=bucket,
                     reason=reason,
+                    identity=(st.st_dev, st.st_ino),
                 )
             )
             if st.st_nlink > 1:
-                key = (st.st_dev, st.st_ino)
-                indices = links.setdefault(key, [])
-                indices.append(len(items) - 1)
-                if len(indices) == st.st_nlink:
-                    # A refused or held name keeps the allocation alive.
-                    # Otherwise the last eligible unlink reclaims it.
-                    owner = max(reversed(indices), key=lambda i: _BUCKET_PRIORITY[items[i].bucket])
-                    items[owner] = replace(items[owner], bytes=st.st_blocks * 512)
-                    del links[key]
+                _charge_link(items, links, st)
 
-    frozen = tuple(items)
-    return ResidueReport(
-        older_than_seconds=float(older_than_seconds),
-        items=frozen,
-        total=_all_bucket(frozen),
-        eligible=_group_buckets(frozen, BUCKET_ELIGIBLE),
-        held_back=_group_buckets(frozen, BUCKET_HELD_BACK),
-        refused=_group_buckets(frozen, BUCKET_REFUSED),
-    )
+    return _residue_report(older_than_seconds=older_than_seconds, items=items)
 
 
 def _is_referenced(path: Path, referenced: set[Path]) -> bool:
@@ -584,6 +642,9 @@ def remove_items(items: Iterable[ReclaimItem]) -> tuple[list[ReclaimItem], list[
             continue
         if not stat.S_ISREG(st.st_mode):
             failed.append((item, "no longer a regular file"))
+            continue
+        if item.identity != (st.st_dev, st.st_ino):
+            failed.append((item, "file replaced since classification"))
             continue
 
         try:

@@ -357,8 +357,10 @@ def test_remove_items_reports_what_happened_not_what_was_planned(cache_root):
 def test_remove_items_refuses_paths_outside_the_cache(cache_root, tmp_path):
     outside = tmp_path.parent / "not-the-cache.o"
     outside.write_bytes(b"x" * 10)
+    st = outside.stat()
     item = cache.ReclaimItem(
-        path=outside, bytes=10, group="x", bucket=cache.BUCKET_ELIGIBLE, reason=""
+        path=outside, bytes=10, group="x", bucket=cache.BUCKET_ELIGIBLE, reason="",
+        identity=(st.st_dev, st.st_ino),
     )
     removed, failed = cache.remove_items([item])
     assert removed == []

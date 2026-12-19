@@ -1832,13 +1832,10 @@ def _handle_prune_build_residue(args: argparse.Namespace) -> Result:
     dry_run = getattr(args, "dry_run", False)
     unmanaged = _unmanaged_cache()
 
-    # Classification -- not deletion -- decides membership, so preview and the
-    # real run agree by construction on a fixed cache.
-    payload: dict[str, Any] = report.as_dict()
-    payload["removed"] = []
-    payload["would_remove"] = []
-
+    # Preview reports the plan. Only the real run reconciles unlink outcomes.
     if dry_run:
+        payload = report.as_dict()
+        payload["removed"] = []
         shown, withheld = _capped(report.bucket_items("eligible"))
         payload["would_remove"] = shown
         payload["would_remove_truncated"] = withheld
@@ -1853,27 +1850,14 @@ def _handle_prune_build_residue(args: argparse.Namespace) -> Result:
                       stem="prune-build-residue")
 
     removed, failed = remove_items(report.bucket_items("eligible"))
+    report = report.after_removal(removed, failed)
+    payload = report.as_dict()
+    payload["would_remove"] = []
     shown, withheld = _capped(removed)
     payload["removed"] = shown
     payload["removed_truncated"] = withheld
-    payload["files_removed"] = len(removed)
-    payload["bytes_removed"] = sum(i.bytes for i in removed)
-    # A unlink that failed after classification is an outcome, not a prediction.
-    # Folding it into `removed` would recreate preview != real at the reporting
-    # layer, so it lands in `refused` with what actually happened.
-    if failed:
-        refused = dict(payload["refused"])
-        refused["groups"] = sorted(
-            set(refused["groups"]) | {item.group for item, _why in failed}
-        )
-        refused["bytes"] += sum(item.bytes for item, _why in failed)
-        refused["files"] += len(failed)
-        reasons = list(refused["reasons"])
-        for _item, why in failed:
-            if why not in reasons:
-                reasons.append(why)
-        refused["reasons"] = reasons
-        payload["refused"] = refused
+    payload["files_removed"] = report.eligible.files
+    payload["bytes_removed"] = report.eligible.bytes
     data = {
         "ok": True,
         "dry_run": False,
@@ -1886,8 +1870,7 @@ def _handle_prune_build_residue(args: argparse.Namespace) -> Result:
         data=data,
         text=_residue_lines(
             report, dry_run=False, older_than=older_than, trees=trees,
-            removed_bytes=sum(i.bytes for i in removed),
-            removed_files=len(removed), failed=len(failed),
+            failed=len(failed),
         ),
         stem="prune-build-residue",
     )
@@ -1911,8 +1894,6 @@ def _residue_lines(
     dry_run: bool,
     older_than: float,
     trees: Sequence[str] | None = None,
-    removed_bytes: int = 0,
-    removed_files: int = 0,
     failed: int = 0,
 ) -> list[str]:
     eligible = report.eligible
@@ -1929,12 +1910,15 @@ def _residue_lines(
             )
             lines.append("Re-run without --dry-run to do it.")
     else:
-        if not removed_files:
-            lines.append("No build residue was eligible; nothing removed.")
+        if not eligible.files:
+            lines.append(
+                "No build residue was removed." if failed
+                else "No build residue was eligible; nothing removed."
+            )
         else:
             lines.append(
-                f"Reclaimed {human_bytes(removed_bytes)} of build residue "
-                f"({removed_files:,} files) from "
+                f"Reclaimed {human_bytes(eligible.bytes)} of build residue "
+                f"({eligible.files:,} files) from "
                 f"{len(eligible.groups)} source tree(s): "
                 f"{', '.join(eligible.groups)}"
             )
