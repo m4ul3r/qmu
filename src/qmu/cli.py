@@ -36,7 +36,7 @@ from ._cliutil import (
     _resolve_config_from_args,
     render,
 )
-from .commands import daemon_cmds, guest, lifecycle, mcp_cmds, meta, qmp_cmds, run
+from .commands import daemon_cmds, guest, lifecycle, mcp_cmds, meta, qmp_cmds, record_cmds, run
 
 # Re-exported solely so test_snapshot_exit can reach it as ``cli._snapshot_failed``.
 from .commands.qmp_cmds import _snapshot_failed  # noqa: F401
@@ -193,6 +193,8 @@ def build_parser() -> argparse.ArgumentParser:
     qmp_cmds._add_cont(sub)
     qmp_cmds._add_qmp(sub)
     qmp_cmds._add_monitor(sub)
+    record_cmds._add_record(sub)
+    record_cmds._add_replay(sub)
     meta._add_rootfs(sub)
     daemon_cmds._add_daemon(sub)
     mcp_cmds._add_mcp(sub)

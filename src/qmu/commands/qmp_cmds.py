@@ -113,6 +113,26 @@ def _choose_running(vm_id: str | None, command: str) -> VMInstance:
     return check_unwarned_reboot(inst)
 
 
+# What stops a guest or replaces its state, as qmu, QMP and HMP call it.
+_STOPPING = frozenset({
+    "snapshot save", "snapshot load", "stop", "s", "savevm", "loadvm", "snapshot-save",
+    "snapshot-load",
+})
+
+
+def _refuse_while_recording(inst: VMInstance, command: str) -> None:
+    """A guest that is being recorded has to run on: QEMU can lose events at a
+    stop, and then the recording may not replay."""
+    recording = getattr(inst, "recording", None)
+    if recording is not None and command in _STOPPING:
+        raise QMUError(
+            f"VM '{inst.vm_id}' is being recorded, and `{command}` would stop it. QEMU can "
+            "lose events at a stop, and then the recording may not replay",
+            hint=f"finish the recording first: qmu record stop {shlex.quote(recording)}",
+            vm_id=inst.vm_id,
+        )
+
+
 def _qemu_status(qmp: object) -> str | None:
     """QEMU's run-state word, or None when QEMU refused or did not answer.
 
@@ -606,6 +626,7 @@ def _snapshot_result(
 
 def _handle_snapshot_save(args: argparse.Namespace) -> Result:
     inst = _choose_running(args.vm, "snapshot save")
+    _refuse_while_recording(inst, "snapshot save")
     # The domain operation guards the HMP write. Refuse here too, before
     # any SSH session is cut or the debugger is interrupted (#272, #274).
     refusal = snapshot_name_error(args.name, "save")
@@ -691,6 +712,7 @@ def _persist_epoch(inst: VMInstance, offset: int) -> VMInstance:
 
 def _handle_snapshot_load(args: argparse.Namespace) -> Result:
     inst = _choose_running(args.vm, "snapshot load")
+    _refuse_while_recording(inst, "snapshot load")
     refusal = snapshot_name_error(args.name, "load")
     if refusal is not None:
         return _snapshot_result(args, "load", inst, refusal)
@@ -1231,7 +1253,8 @@ def _add_cont(sub: argparse._SubParsersAction) -> None:
         action="store_true",
         help="Resume even when QEMU reports `restore-vm` (a snapshot load that "
              "failed mid-restore left the disks rewound under un-restored "
-             "device state). Without it `cont` refuses with exit 1.",
+             "device state), or when the VM is a replay that has already "
+             "stopped. Without it `cont` refuses with exit 1.",
     )
     p.set_defaults(handler=_handle_cont)
 
@@ -1254,8 +1277,13 @@ def _handle_cont(args: argparse.Namespace) -> Result:
         # rewound and the devices not; resuming that machine performs the
         # inconsistent resume the failed load refused. The recovery is a
         # known-good load or a relaunch — the same hint `exec` gives.
-        if before_state == "restore-vm" and not args.force:
-            data, text = _stopped_guest_payload(inst, "restore-vm")
+        # A replay that has stopped is the other: resumed, it may no longer
+        # be the recorded run.
+        stopped_replay = getattr(inst, "replay_of", None) is not None and before_state in (
+            "paused", "debug",
+        )
+        if (before_state == "restore-vm" or stopped_replay) and not args.force:
+            data, text = _stopped_guest_payload(inst, before_state)
             override = f"qmu cont {vm_selector(inst.vm_id)} --force"
             data["hint"] += f" To resume anyway: {override}."
             text.append(f"Override: {override}")
@@ -1288,6 +1316,9 @@ def _handle_cont(args: argparse.Namespace) -> Result:
     if before_state == "restore-vm":
         data["forced"] = True
         text += " — forced out of restore-vm; the machine state may be inconsistent"
+    elif stopped_replay:
+        data["forced"] = True
+        text += " — forced; from here on the replay may differ from the recording"
     result = Result(data=data, text=text, stem="cont")
     # #225: a stop a debugger holds is the debugger's to resume.
     behind = cont_behind_debugger_warning(inst, before_state)
@@ -1576,6 +1607,7 @@ def _before_mutation(inst: VMInstance, verb: str) -> tuple[VMInstance, int | Non
     `wait` itself observed. Capturing the log size here, before the reset
     lands, is exactly what `snapshot load` does.
     """
+    _refuse_while_recording(inst, verb)
     if verb in _TCP_RESETTING_VERBS:
         inst = _sever_sessions(inst, verb)
         return inst, serial_log_offset(inst.serial_log)
@@ -1792,6 +1824,7 @@ def _handle_qmp(args: argparse.Namespace) -> Result:
             raise QMUError(f"Invalid --args JSON: {exc}") from exc
     method, qmp_args = _parse_qmp_command(args.command, args.args)
     inst = _choose_running(args.vm, "qmp")
+    _refuse_while_recording(inst, method)
     # Both raw paths reach a VM-reality mutation -- the QMP method itself
     # (keyed on the NORMALIZED method, so the envelope form counts too) and
     # `human-monitor-command`, whose HMP verb rides inside

@@ -60,12 +60,14 @@ from ..instance import (
     list_stopped_instances,
     load_instance,
     owns_instance,
+    proc_pid_start,
     prune_refusal,
     remove_instance,
     retained_scope_error,
     save_guest_epoch_serial_offset,
     vm_selector,
 )
+from .. import recording as recording_mod
 from .. import rootfs as rootfs_mod
 from ..cache import (
     MIN_BUILD_RESIDUE_AGE,
@@ -610,7 +612,10 @@ def _prepare_boot(
         replaced = _replace_existing_named_vm(name, args.no_replace)
         if replaced is not None:
             prep.replaced = {"vm_id": replaced.vm_id, "pid": replaced.pid}
-            _note(prep, f"replaced existing VM '{replaced.vm_id}' (pid={replaced.pid})")
+            message = f"replaced existing VM '{replaced.vm_id}' (pid={replaced.pid})"
+            if replaced.recording is not None:
+                message += f". {_recording_note(replaced.recording, closed=True)}"
+            _note(prep, message)
 
         # The write pass needs exclusive access; the old VM is gone now.
         if args.injects:
@@ -815,13 +820,18 @@ def _boot_vm(
     return config, inst, prep
 
 
-def _handle_launch(args: argparse.Namespace) -> Result:
+def _handle_launch(
+    args: argparse.Namespace, launcher: Callable[..., VMInstance] | None = None
+) -> Result:
+    """`qmu launch`. `qmu record start` passes its own `launcher`."""
     wait_for_ssh = not (
         args.harness or args.no_wait_ssh or (args.no_net and args.ssh_port is None)
     )
     # A pending-QMP note must not promise retention or advise commands by
     # name before the SSH wait has established which launch still owns it.
-    config, inst, prep = _boot_vm(args, launch_vm, report_retention=not wait_for_ssh)
+    config, inst, prep = _boot_vm(
+        args, launcher or launch_vm, report_retention=not wait_for_ssh
+    )
     prep.report_startup()
     if wait_for_ssh:
         _require_launch_target(inst, prep)
@@ -1405,11 +1415,18 @@ def _retained_logs(inst: Any, *, include_qemu: bool = True) -> dict[str, Any]:
 
 def _add_kill(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser("kill", help="Stop a running VM")
-    p.add_argument("--force", action="store_true", help="Force kill (SIGKILL)")
+    p.add_argument("--force", action="store_true",
+                   help="Force kill (SIGKILL); loses a recording that is still running")
     p.add_argument("--no-clean", action="store_true",
                    help="Don't remove instance metadata or serial log after kill")
     _add_common_opts(p)
     p.set_defaults(handler=_handle_kill)
+
+
+def _recording_note(directory: str, *, closed: bool) -> str:
+    if closed:
+        return f"Its recording is closed; finish it with: qmu record stop {shlex.quote(directory)}"
+    return f"Its recording in {directory} is lost: QEMU was killed before it closed the replay log"
 
 
 def _kill_orphan_if_named(args: argparse.Namespace) -> Result | None:
@@ -1424,47 +1441,58 @@ def _kill_orphan_if_named(args: argparse.Namespace) -> Result | None:
     if not vm:
         return None
 
-    orphan_pids = _orphan_serial_logs()
-    if not orphan_pids:
+    orphans = {orphan.get("serial_log"): orphan for orphan in find_orphan_qemus()}
+    if not orphans:
         return None
 
     for inst in list_stopped_instances():
         if inst.vm_id != vm:
             continue
-        pid = orphan_pids.get(inst.serial_log)
-        if pid is None:
+        orphan = orphans.get(inst.serial_log)
+        if orphan is None:
             return None
+        pid, recording = orphan["pid"], orphan.get("recording")
+        lost = recording is not None and args.force
+        pid_start = proc_pid_start(pid)
 
         # Identified by qmu's own instances dir in the process argv, so this is
         # always a qmu-launched QEMU — never an unrelated process.
         try:
-            os.kill(pid, signal.SIGTERM)
+            os.kill(pid, signal.SIGKILL if lost else signal.SIGTERM)
         except OSError as exc:
             raise QMUError(
                 f"VM '{vm}' is an orphaned remnant (pid {pid}) and could not "
                 f"be signalled: {exc}", vm_id=vm,
             ) from exc
-        time.sleep(0.5)
-        if is_pid_alive(pid):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
+        if recording is not None and not lost:
+            recording_mod.wait_closed(vm, pid, pid_start, recording)
+        else:
+            time.sleep(0.5)
+            if is_pid_alive(pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
 
-        msg = (
-            f"VM '{vm}' was an orphaned remnant (no metadata); killed its "
-            f"QEMU process (pid {pid}). State preserved at {inst.serial_log}"
-        )
+        data = {
+            "ok": True,
+            "vm_id": vm,
+            "orphaned": True,
+            "pid": pid,
+            "cleaned": False,
+            "serial_log": inst.serial_log,
+        }
+        kept = f"State preserved at {inst.serial_log}"
+        if recording is not None:
+            data.update(
+                serial_log=str(Path(recording) / recording_mod.SERIAL_LOG),
+                recording=recording, recording_closed=not lost,
+            )
+            kept = _recording_note(recording, closed=not lost)
         return Result(
-            data={
-                "ok": True,
-                "vm_id": vm,
-                "orphaned": True,
-                "pid": pid,
-                "cleaned": False,
-                "serial_log": inst.serial_log,
-            },
-            text=msg,
+            data=data,
+            text=f"VM '{vm}' was an orphaned remnant (no metadata); killed its "
+                 f"QEMU process (pid {pid}). {kept}",
             stem="kill",
         )
     return None
@@ -1628,6 +1656,13 @@ def _kill_reserved(args: argparse.Namespace, selected: VMInstance | None) -> Res
         text=msg,
         stem="kill",
     )
+    if inst.recording is not None:
+        res.data.update(recording=inst.recording, recording_closed=not args.force)
+        note = _recording_note(inst.recording, closed=not args.force)
+        if args.force:
+            res = res.warn(f"[qmu] Warning: {note}\n")
+        else:
+            res = replace(res, text=[msg, f"  {note}"])
     if had_bridge and (not bridge_reaped or foreign_client):
         res = res.warn(
             f"[qmu] Note: VM '{inst.vm_id}' had an attached debugger on GDB port "
@@ -2037,6 +2072,7 @@ def _handle_prune_orphans(args: argparse.Namespace) -> Result:
                     "vm_id": _orphan_vm_id(o),
                     "pid": o["pid"],
                     "serial_log": o.get("serial_log"),
+                    **({"recording": o["recording"]} if o.get("recording") else {}),
                 }
                 for o in orphans
             ],
@@ -2047,21 +2083,28 @@ def _handle_prune_orphans(args: argparse.Namespace) -> Result:
         else:
             text = [f"Would kill {len(orphans)} orphaned QEMU process(es):"]
             for o in orphans:
-                text.append(
-                    f"  {_orphan_vm_id(o) or '?'}  pid {o['pid']}  "
-                    f"serial={o.get('serial_log') or '?'}"
+                shown = (
+                    f"recording={o['recording']}" if o.get("recording")
+                    else f"serial={o.get('serial_log') or '?'}"
                 )
+                text.append(f"  {_orphan_vm_id(o) or '?'}  pid {o['pid']}  {shown}")
             text.append("Re-run without --dry-run to kill them.")
         return Result(data=data, text=text, stem="prune-orphans")
 
     killed: list[int] = []
     failed: list[dict[str, Any]] = []
+    closing: list[tuple[dict[str, Any], str | None]] = []
     for orphan in orphans:
+        pid_start = proc_pid_start(orphan["pid"])
         try:
             os.kill(orphan["pid"], signal.SIGTERM)
-            killed.append(orphan["pid"])
         except OSError as exc:
             failed.append({"pid": orphan["pid"], "error": str(exc)})
+        else:
+            if orphan.get("recording"):
+                closing.append((orphan, pid_start))
+            else:
+                killed.append(orphan["pid"])
 
     if killed:
         # Give SIGTERM a moment, then escalate anything still alive.
@@ -2073,6 +2116,30 @@ def _handle_prune_orphans(args: argparse.Namespace) -> Result:
                 except OSError:
                     pass
 
+    hints: list[str] = []
+    if failed:
+        pids = ", ".join(str(f["pid"]) for f in failed)
+        hints.append(
+            f"SIGTERM to pid(s) {pids} failed (see `failed[].error`: usually "
+            "another user's process, or one that exited meanwhile). Confirm "
+            f"with `ps -o user,pid,cmd -p {pids}`; only a QEMU you own can be "
+            "killed from this account"
+        )
+
+    recordings: list[dict[str, Any]] = []
+    for orphan, pid_start in closing:
+        entry = {"pid": orphan["pid"], "recording": orphan["recording"]}
+        try:
+            recording_mod.wait_closed(
+                _orphan_vm_id(orphan), orphan["pid"], pid_start, orphan["recording"]
+            )
+        except QMUError as exc:
+            failed.append({**entry, "error": str(exc)})
+            hints.append(f"pid {orphan['pid']}: {exc.hint}")
+        else:
+            killed.append(orphan["pid"])
+            recordings.append(entry)
+
     data = {
         "ok": not failed,
         "unmanaged_cache": _unmanaged_cache(),
@@ -2080,19 +2147,18 @@ def _handle_prune_orphans(args: argparse.Namespace) -> Result:
         "killed": killed,
         "failed": failed,
     }
-    if failed:
-        pids = ", ".join(str(f["pid"]) for f in failed)
-        data["hint"] = (
-            f"SIGTERM to pid(s) {pids} failed (see `failed[].error`: usually "
-            "another user's process, or one that exited meanwhile). Confirm "
-            f"with `ps -o user,pid,cmd -p {pids}`; only a QEMU you own can be "
-            "killed from this account"
-        )
+    if recordings:
+        data["recordings_closed"] = recordings
+    if hints:
+        data["hint"] = "; ".join(hints)
     if not orphans:
         text: Any = "No orphaned qmu QEMU processes."
     else:
+        notes = {
+            r["pid"]: f". {_recording_note(r['recording'], closed=True)}" for r in recordings
+        }
         text = [f"Killed {len(killed)} orphaned QEMU process(es):"]
-        text.extend(f"  pid {pid}" for pid in killed)
+        text.extend(f"  pid {pid}{notes.get(pid, '')}" for pid in killed)
         text.extend(f"  pid {f['pid']}: FAILED — {f['error']}" for f in failed)
     return Result(
         data=data, text=text, stem="prune-orphans", exit_code=1 if failed else 0

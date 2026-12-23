@@ -26,6 +26,7 @@ every launch — the host is shared. `qmu <sub> --help` is authoritative.
 | boot-and-die kernel (no SSH) | `qmu launch --harness --no-reboot --name X --no-replace --kernel ./bzImage --initrd ./rd.img --rootfs ./rootfs.img` → `qmu wait --vm X` | 0 exited (`console_tail[]` is the receipt) · 3 panic (`crash`) |
 | put files into an image offline | `qmu rootfs inject ./rootfs.img ./exploit:/root/ --partition 0` → `qmu rootfs ls ./rootfs.img /root --partition 0` | the file is listed. Pass the same `--partition` to **both** commands: `0` = whole-disk image with no partition table (the mkrootfs/cloud default); the default `1` = `/dev/sda1` of a partitioned image, and `ls` without it exits 1 (`Partition /dev/sda1 was not found`) after a successful inject |
 | rewind instead of rebooting | `qmu snapshot save clean --vm X` … `qmu snapshot load clean --vm X` | exit 0; `SnapshotError` → `reference/snapshots.md` |
+| repeat one run exactly, to look at any moment before a crash | `qmu record start ./rec --name X --no-replace` … `qmu record stop ./rec` → `qmu replay ./rec` (`--stop-at N`, `--gdb`) | exit 0 = same console and instruction count. One stop per replay, one vCPU, x86_64 only: read `reference/record-replay.md` first |
 | debug with gdb | `qmu launch --gdb --name X --no-replace` → `qmu gdb --vm X --symbols vmlinux` → `pry --instance qmu-X continue --background` (not `qmu cont`: GDB still believes the target stopped and halts it again on its next command) | read `reference/debugging.md` first |
 | stop a VM | `qmu kill --vm X` | `logs_preserved: true` means a report is waiting in `qmu crash --vm X`; already stopped → exit 0, `already_stopped: true` |
 | clean up state files | `qmu prune --vm X --dry-run` then without `--dry-run` | `pruned[]`; removes kill-preserved logs at any age; never `prune --all` on a shared host |
@@ -220,12 +221,10 @@ qmu run --name X --no-replace --kernel ./bzImage --profile exploit-test -- './ex
 Exit 0 when the guest command exited 0, 1 when it exited non-zero (the guest's
 own code is JSON `exit_code`, never qmu's exit); `3` terminal panic; `124` the
 guest never answered SSH within `--ssh-timeout` or the command outran
-`--timeout` (default 60 s). Unless given `--keep`, `run` stops the VM and
-normally removes its record. `--keep` applies even if output delivery fails.
-For `vm_state: "no longer owned"`, don't act on the reused name.
-A crash (even if survived), timeout or boot failure
-preserves metadata and serial logs: `qmu log --vm X --tail 200` or `qmu crash --vm X`.
-Clean up with `qmu prune --vm X`. Raw QEMU args: `--qemu-arg=-M --qemu-arg=virt`.
+`--timeout` (default 60 s). Unless given `--keep`, `run` stops the VM and normally removes its record.
+`--keep` applies even if output delivery fails. For `vm_state: "no longer owned"`, don't act on the reused name.
+A crash (even if survived), timeout or boot failure preserves metadata and serial logs: `qmu log --vm X --tail 200`
+or `qmu crash --vm X`. Clean up with `qmu prune --vm X`. Raw QEMU args: `--qemu-arg=-M --qemu-arg=virt`.
 `--harness`/`--no-wait-ssh` are exit 2 (`run` needs SSH). ≈7 s end to end.
 
 ## Crash triage
@@ -394,6 +393,7 @@ Read on demand with `read skill://qmu/reference/<file>.md`:
 | `reference/boot-params.md` | `--append`/`--cmdline`/profile precedence, unknown-parameter lint |
 | `reference/snapshots.md` | durable snapshots, passt, post-load behavior |
 | `reference/debugging.md` | pry attach/halt semantics, bridge lifecycle, Debugger↔VM coherence |
+| `reference/record-replay.md` | before recording or replaying a guest: what a replay cannot do, its one stop, debugger use, failures |
 | `reference/cross-arch.md` | aarch64/arm32 guests, `compile --host` toolchains, multiarch gdb |
 | `reference/cache.md` | cache layout, `prune` modes, `cache du/ls` |
 | `reference/daemon.md` | the per-user daemon: what it owns, autostart/`QMU_DAEMON`, `daemon status/stop`, stale socket |

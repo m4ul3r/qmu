@@ -289,7 +289,7 @@ still shows the full inventory, even under `QMU_REQUIRE_VM=1`.
 qmu list                                 # existence + guest state; probes SSH (ControlMaster=no), a few seconds on a busy host
 qmu status --vm X                        # typically sub-second; ~2 s under a held QMP slot, ≤ 2.4 s wall when the SSH port accepts but never answers (probe capped at 2.25 s; `ssh_probe_ms` says how long the probe took). A TCG guest (`kvm: false`) gets an 8 s probe (8.25 s cap): an emulated sshd takes 4–6 s to log in on a loaded host and read as `down` under the KVM budget. Exit 0 on a stopped VM (status: "stopped")
 qmu kill --vm X                          # QMP quit → SIGTERM; `bridge_reaped`, `logs_preserved`; closes the ControlMaster
-qmu kill --vm X --force                  # SIGKILL
+qmu kill --vm X --force                  # SIGKILL; loses a recording in progress
 qmu kill --vm X --no-clean               # keep .json + .serial.log
 qmu prune --vm X                         # stopped VM's state files (kill-preserved logs included); no-op after a plain kill
 qmu prune --vm X --keep-logs             # drop .json + .qmp.sock, keep logs
@@ -319,6 +319,10 @@ refine that to `held_back` until `--older-than 0` — `status` never says
 report is still on disk `[stopped — crash report retained]`. qmu never
 recommends `prune --all`. Every prune mode, `--dry-run`, `cache du/ls`:
 `cache.md`.
+
+A VM that `qmu record` started is not killed before QEMU has closed the
+recording: `kill`, a `launch` that replaces it and `prune --orphans` wait up to
+60 s for that, then exit 1 and leave it running (`record-replay.md`).
 
 ## Files on disk
 

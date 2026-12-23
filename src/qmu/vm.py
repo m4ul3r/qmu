@@ -929,6 +929,10 @@ def launch_vm(
     notes: list[str] | None = None,
     report_retention: bool = True,
     before_start: Callable[[Path | None], None] | None = None,
+    build: Callable[..., list[str]] | None = None,
+    serial_log: Path | None = None,
+    recording: str | None = None,
+    replay_of: str | None = None,
 ) -> VMInstance:
     """Launch a QEMU VM and return the instance.
 
@@ -939,6 +943,11 @@ def launch_vm(
     `before_start` receives the resolved implicit disk, if any. Run the
     caller's replacement/injection exactly once after preflight, under
     the name reservation but before handing off the old VM's artifacts.
+    `build` makes the QEMU command line in place of `build_qemu_command`,
+    from the same arguments (recording and replaying a guest). `serial_log`
+    puts the console log elsewhere, out of reach of qmu's own cleanup.
+    `recording` or `replay_of` is the directory of the recording this VM
+    writes or repeats; the instance names it from the start.
     """
     # Validate files. Provenance only applies when the value is the one the
     # config layer resolved; a caller passing its own string gets no suffix.
@@ -1078,10 +1087,10 @@ def launch_vm(
             if not fixed_id:
                 reserve(vm_id)
             qmp_path = qmp_socket_path(vm_id)
-            serial_path = serial_log_path(vm_id)
+            serial_path = serial_log or serial_log_path(vm_id)
             qemu_log = qemu_log_path(vm_id)
 
-            cmd = build_qemu_command(
+            cmd = (build or build_qemu_command)(
                 config=config,
                 kernel=str(kernel_path),
                 rootfs=str(rootfs_path) if rootfs_path else None,
@@ -1266,6 +1275,8 @@ def launch_vm(
                 # -enable-kvm.
                 kvm=config.use_kvm(),
                 forwards=resolved_forwards,
+                recording=recording,
+                replay_of=replay_of,
             )
             attempt.commit(inst)
             return inst
