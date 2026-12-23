@@ -132,10 +132,6 @@ def _handle_record_start(args: argparse.Namespace) -> Result:
         )
     if args.cpus not in (None, 1):
         raise RecordingError("QEMU can only record a guest with one vCPU", hint="drop --cpus")
-    if args.drives:
-        raise RecordingError(
-            "--drive cannot be recorded; only the --rootfs disk is", hint="pass the disk as --rootfs",
-        )
     if directory.exists() and (not directory.is_dir() or any(directory.iterdir())):
         raise RecordingError(
             f"{directory} is not empty, and a recording is never overwritten",
@@ -149,7 +145,7 @@ def _handle_record_start(args: argparse.Namespace) -> Result:
     def launch(*, before_start: Any, **boot: Any) -> VMInstance:
         return _launch_recorded(recording, args.vmlinux, before_start, boot)
 
-    result = lifecycle._handle_launch(args, launch)
+    result = lifecycle._handle_launch(args, launch, _guest_is_over)
     result.data["recording"] = str(directory)
     result.text.append(
         f"  Recording: {directory} (finish with: qmu record stop {shlex.quote(str(directory))})"
@@ -163,19 +159,26 @@ def _launch_recorded(
     """`launch_vm` under record, leaving a manifest that `record stop` can finish."""
     directory = recording.directory
     config = boot["config"]
-    if config.arch != "x86_64":
-        raise RecordingError(f"Recording is only supported for x86_64 guests, not {config.arch}")
+    if config.arch not in recording_mod.MACHINES:
+        raise RecordingError(
+            f"Recording is supported for {', '.join(recording_mod.MACHINES)} guests, not {config.arch}"
+        )
     binary = shutil.which(config.qemu_binary())
     if binary is None:
         raise QMUError(f"{config.qemu_binary()} was not found in PATH", hint="qmu doctor")
     recording_mod.check_qemu_version(recording_mod.qemu_version(binary))
-    if not boot["no_net"]:
-        recording_mod.check_network(
-            boot["nic_model"] or config.nic_model, boot["net_backend"] or config.net_backend
+    given = [arg for drive in boot["drives"] or () for arg in ("-drive", drive)]
+    given += [*config.extra_args, *(boot["extra_args"] or ())]
+    network = [] if boot["no_net"] else [
+        "-netdev", boot["net_backend"] or config.net_backend,
+        "-device", boot["nic_model"] or config.nic_model,
+    ]
+    extra_files = recording_mod.check_record_args([*given, *network], config.arch)
+    for disk in recording_mod.changed_disks(given):
+        boot["notes"].append(
+            f"a replay needs {disk} as it is now, so what the recorded guest writes to it is "
+            "dropped when QEMU exits (snapshot=on)"
         )
-    extra_files = recording_mod.check_record_args(
-        [*config.extra_args, *(boot["extra_args"] or ())]
-    )
     files: dict[str, Any] = {}
     argv: list[str] = []
 
@@ -227,9 +230,11 @@ def _launch_recorded(
 def _manifest(
     inst: VMInstance, arch: str, binary: str, argv: list[str], files: dict[str, Any]
 ) -> dict[str, Any]:
+    given = [files[name]["path"] for name in recording_mod.GUEST_FILES if files[name]]
+    given += [entry["path"] for entry in files["extra_files"]]
     with _qmp_ctx(inst) as qmp:
         firmware = recording_mod.firmware_files(
-            binary, qmp.execute_hmp("info roms"), qmp.execute_hmp("info qtree")
+            binary, qmp.execute_hmp("info roms"), qmp.execute_hmp("info qtree"), given
         )
     running = Path(f"/proc/{inst.pid}/exe").resolve()
     if running != Path(binary).resolve():
@@ -293,6 +298,8 @@ def _handle_record_stop(args: argparse.Namespace) -> Result:
 
     ended = manifest["ended"]
     how = ended["reason"] + (" after a kernel panic" if ended["panicked"] else "")
+    if ended["reason"] == "guest-reset" and manifest["guest"]["arch"] != "x86_64":
+        how += " (a recording of an ARM guest always ends when it reboots)"
     return Result(
         data={
             "ok": True, "recording": str(recording.directory), "vm_id": vm["vm_id"],
@@ -309,18 +316,20 @@ def _handle_record_stop(args: argparse.Namespace) -> Result:
     )
 
 
+def _guest_is_over(inst: VMInstance) -> bool:
+    """Whether the guest has powered off, reset or panicked for good."""
+    try:
+        with _qmp_ctx(inst) as qmp:
+            if not qmp.execute("query-status")["running"]:
+                return True
+    except QMPError:
+        pass  # another client holds QMP, or QEMU is slow or gone: look again
+    return _PANIC_FOR_GOOD in Path(inst.serial_log).read_bytes()
+
+
 def _wait_for_guest_end(inst: VMInstance, seconds: float) -> None:
-    """Wait until the guest has powered off, reset or panicked for good."""
     deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline and instance_alive(inst):
-        try:
-            with _qmp_ctx(inst) as qmp:
-                if not qmp.execute("query-status")["running"]:
-                    return
-        except QMPError:
-            pass  # another client holds QMP, or QEMU is slow or gone: look again
-        if _PANIC_FOR_GOOD in Path(inst.serial_log).read_bytes():
-            return
+    while time.monotonic() < deadline and instance_alive(inst) and not _guest_is_over(inst):
         time.sleep(POLL_SECONDS)
 
 

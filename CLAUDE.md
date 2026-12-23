@@ -752,13 +752,24 @@ too, and has to be thought about there. What is easy to break:
   callbacks that a device schedules for later only those of the block layer, IDE
   and a few others. A guest with another device runs differently in the replay and
   mostly stalls. That is why `check_record_args` accepts arguments and devices by
-  list, and why `record_command` gives virtio-net `tx=timer`: its default callback
-  is covered only since QEMU 9.1. Extend the list after a guest that uses the
-  device has replayed to its end.
+  list, and why `record_command` puts blkreplay behind every `-drive` and
+  filter-replay behind every `-netdev`, and gives virtio-net `tx=timer`: its default
+  callback is covered only since QEMU 9.1. Extend the list after a guest that uses
+  the device has replayed to its end.
+- **The log names character devices by number.** One that exists only while
+  recording shifts the others, and the replayed guest gets its data typed into the
+  serial console. A `guestfwd` to a TCP service is one, so it is refused.
+- **A reboot resets every device under the replay lock.** On x86_64 that hangs
+  QEMU in kvmvapic, which `record_command` switches off. On ARM it draws a random
+  seed that the replay does not always find, so the recording ends there.
 - **Killing QEMU loses the recording,** because it completes the log on its way
   out. `VMInstance.recording` names the directory from launch on, and every path
   that ends such a VM ends in `recording.wait_closed`, which never sends SIGKILL.
   A new path that ends VMs has to as well.
+- **A recorded guest that powers off or resets leaves QEMU in `shutdown`,** and
+  nothing resumes it. `_cliutil.recorded_guest_ended` recognises that, so that
+  `list`, `wait`, `cont` and the SSH commands name `record stop`, not `cont`, and
+  `record start` gives up on SSH (`_guest_is_over`).
 - **`read_replay_log` parses QEMU's log,** since QEMU itself does not report a
   truncated one. The event numbers are those of `REPLAY_VERSION` 0xe0200c (QEMU
   7.2 to 10.2). Any other version is refused, never guessed at.
@@ -1158,8 +1169,8 @@ collaborator, patch it on the command module that owns the handler under test
 (see the DAG note above), not on `cli`.
 
 `tests/test_recording_qemu.py` runs a real QEMU: record/replay cannot be checked
-against a double. It compiles its own guest, takes about 20 s and skips without
-`qemu-system-x86_64` or a `gcc` that builds 32-bit x86.
+against a double. It compiles its own guest for x86_64, arm64 and arm32, takes
+about 40 s, and skips an architecture whose `qemu-system-*` or gcc is missing.
 
 Unit doubles cannot see two whole classes of defect: anything that depends on
 live QMP state, and anything that depends on a real panicking guest. Both

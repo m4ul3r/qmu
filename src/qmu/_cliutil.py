@@ -631,6 +631,18 @@ def _qmp_stopped_status(inst: VMInstance) -> str | None:
     return None
 
 
+def recorded_guest_ended(inst: VMInstance, qemu_status: str | None) -> str | None:
+    """What to run once a guest that is being recorded has powered off or reset.
+
+    QEMU then waits for `qmu record stop`, and nothing can resume the guest.
+    None while the recorded guest runs, and for any other VM.
+    """
+    recording = getattr(inst, "recording", None)
+    if recording is None or qemu_status not in ("shutdown", "guest-panicked"):
+        return None
+    return f"qmu record stop {shlex.quote(recording)}"
+
+
 def _stopped_guest_payload(
     inst: VMInstance, qemu_status: str
 ) -> tuple[dict[str, Any], list[str]]:
@@ -664,7 +676,11 @@ def _stopped_guest_payload(
     resume = debugger_resume(inst, qemu_status)
     selector = vm_selector(inst.vm_id)
     replay_of = getattr(inst, "replay_of", None)
-    if replay_of is not None and qemu_status != "prelaunch":
+    if (finish := recorded_guest_ended(inst, qemu_status)) is not None:
+        ended = f"The recorded guest '{inst.vm_id}' has ended: it powered off or reset."
+        hint = f"{ended} Finish the recording: {finish}."
+        text = [ended, f"Finish the recording: {finish}"]
+    elif replay_of is not None and qemu_status != "prelaunch":
         recovery = f"qmu replay {shlex.quote(replay_of)} --stop-at <ICOUNT>"
         reason = "QEMU can lose device and clock events at a stop"
         hint = (

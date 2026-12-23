@@ -21,13 +21,13 @@ often as you need, also when the crash comes up in only some boots.
   and TCG (no KVM), so such a bug may not happen in the recording at all.
 - **Skip idle time.** Both run at TCG speed, and a guest that slept for 100 s
   takes about 100 s to replay.
-- **Use other files.** qmu hashes the kernel, initrd, disk (with the files a qcow2
+- **Use other files.** qmu hashes the kernel, initrd, disks (with the files a qcow2
   disk builds on), firmware, files named in extra QEMU arguments, and QEMU itself.
   If one has changed, the replay is refused. Keep a copy of a kernel you are going
   to rebuild.
-- **Cover every guest.** x86_64 only. The disk has to be `--rootfs` (no `--drive`),
-  raw or qcow2, and the network qmu's own (not passt); a debugger cannot attach
-  while recording.
+- **Cover every guest.** x86_64 (`-M pc`, the default), arm64 and arm32 (`-M virt`).
+  Other machines are refused, and so are devices that are not known to replay, such
+  as displays and USB. A debugger cannot attach while recording.
 
 ## Record
 
@@ -37,8 +37,10 @@ qmu exec --vm X "./trigger"                    # use the guest as usual
 qmu record stop ./rec                          # end QEMU, check the log, make it replayable
 ```
 
-The guest boots under TCG, so `record start` waits up to 900 s for SSH. A
-boot-and-die guest needs no SSH; let `record stop` wait for its end instead:
+The guest boots under TCG, so `record start` waits up to 900 s for SSH. If the guest
+powers off, resets or panics first, it says so at once (`ssh_status: "guest-ended"`,
+exit 3 after a panic, else 1). A boot-and-die guest needs no SSH; let `record stop`
+wait for its end instead:
 
 ```bash
 qmu record start ./rec --name X --no-replace --harness --no-reboot --kernel ./bzImage --initrd ./rd.img
@@ -50,9 +52,18 @@ qmu record stop ./rec --wait 120               # until it powers off, resets or 
 (instructions executed), `ended` (`reason`, e.g. `guest-reset` or `host-qmp-quit`,
 `panicked`, and `icount`, where every replay ends), `rr_bytes`, `serial_bytes`.
 
-- **Network card.** qmu's default, virtio-net, can be replayed. So can e1000, e1000e
-  and i82557b (`--nic-model`); others are refused. A recorded virtio-net card sends
-  from a timer (`tx=timer`), so each packet leaves up to 0.15 ms later than usual.
+- **ARM** takes the same flags as `qmu launch` (`cross-arch.md`), for example
+  `--arch aarch64 --cmdline "console=ttyAMA0 root=/dev/vda rw" -- -M virt -cpu cortex-a57`.
+  For arm32 add `--nic-model virtio-net-device`: most of its kernels cannot reach a
+  PCI card.
+- **Disks** from `--rootfs`, `--drive` and `extra_args` are all recorded: raw or
+  qcow2, with `if=virtio`, `if=ide`, or `if=none` and a virtio-blk or `ide-hd` device.
+  A replay needs them as they were, so what the guest writes is dropped when QEMU
+  exits, also with `snapshot=off` (qmu says so).
+- **Networks** have to be user networks (not passt), with a virtio-net, e1000, e1000e
+  or i82557b card. A recorded virtio-net card sends from a timer (`tx=timer`), so each
+  packet leaves up to 0.15 ms later than usual. A `guestfwd` needs a command, which
+  runs for each connection: `guestfwd=tcp:IP:PORT-cmd:nc HOST PORT`.
 - **Ending the VM another way.** QEMU closes the log as it exits, so `qmu kill`, a
   `launch` that replaces the VM and `prune --orphans` wait up to 60 s for that
   (JSON `recording_closed: true`, `recordings_closed[]` for `prune`); then run
@@ -61,12 +72,14 @@ qmu record stop ./rec --wait 120               # until it powers off, resets or 
   recording.
 - **Nothing may pause the guest while it is recorded.** The same events could get
   lost, so `qmu snapshot save`, `qmu snapshot load` and `qmu qmp stop` are refused.
-  The guest may reboot; the recording goes on.
+- **When the guest reboots,** an x86_64 recording goes on. An ARM recording ends
+  there, because QEMU cannot always replay a reboot of that machine.
 - **Extra QEMU arguments** (after `--`, or `extra_args` in qmu.toml) are accepted
-  only if they are known to replay; the error lists them. Among them are `-M pc`,
-  `-cpu`, `-bios` with a full path, `-fw_cfg`, `-device edu` (its DMA, not its
-  factorial, which a thread computes), `-device loader,...` and `-plugin`. Others
-  could feed the guest data that the recording does not have, so they are refused.
+  only if they are known to replay; the error lists them. Among them are `-cpu`,
+  `-bios` and `-dtb` with a full path, `-fw_cfg`, `-device virtio-rng-pci`,
+  `-device edu` (its DMA, not its factorial, which a thread computes), `-device
+  loader,...` and `-plugin`. Others could feed the guest data that the recording does
+  not have, so they are refused.
 
 ## Replay
 

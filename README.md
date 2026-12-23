@@ -184,9 +184,9 @@ qmu replay ./rec --stop-at 1500000000 --name r1   # ... stopped at one instructi
 A replay executes the same instructions as the recorded guest, so you can look at
 a crash from any moment before it, as often as you need. **A replay is only
 reliable up to its first stop**: for a later point, start another one. It works
-for x86_64 guests with one vCPU and without KVM, and it is refused if the kernel,
-disk, firmware or QEMU has changed. Limits and debugger use:
-`skills/qmu/reference/record-replay.md`.
+for x86_64, arm64 and arm32 guests with one vCPU and without KVM, and it is
+refused if the kernel, disk, firmware or QEMU has changed. Limits and debugger
+use: `skills/qmu/reference/record-replay.md`.
 
 ## Snapshots
 

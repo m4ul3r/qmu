@@ -97,26 +97,24 @@ SSH route.
 ## arm32 (armv7l)
 
 The arm32 `virt` machine uses virtio over **MMIO**. qmu attaches the rootfs as an MMIO
-`virtio-blk-device` by default, but it does **not** wire up an MMIO NIC, so networking
-needs `--no-net` plus a manual `-netdev`/`virtio-net-device` pair. Pick the SSH port
-yourself with `--ssh-port N` and use the same `N` in the `hostfwd`:
+`virtio-blk-device` by default, but its default NIC is a PCI card, which most arm32
+kernels cannot reach. Pass `--nic-model virtio-net-device` for an MMIO one:
 
 ```bash
 eval "$(tools/kbuild.sh --version 7.0 --arch arm32)"   # multi_v7; KERNEL=…/zImage
 eval "$(tools/mkrootfs.sh --arch arm32)"
 
 qmu launch --kernel "$KERNEL" --rootfs "$ROOTFS" --ssh-key "$SSH_KEY" \
-  --arch arm --gdb --name arm32-70 --no-replace --no-net --ssh-port 10131 \
+  --arch arm --gdb --name arm32-70 --no-replace --nic-model virtio-net-device \
   --cmdline "console=ttyAMA0 root=/dev/vda rw net.ifnames=0" \
-  -- -M virt -cpu cortex-a15 \
-  -netdev user,id=net0,hostfwd=tcp:127.0.0.1:10131-:22 \
-  -device virtio-net-device,netdev=net0
+  -- -M virt -cpu cortex-a15
 
 qmu exec --vm arm32-70 "uname -a"          # … 7.0.0 … armv7l
 qmu compile hello.c --run --vm arm32-70    # sizeof(void*)=4
 ```
 
-**The hostfwd-matching trap.** `--no-net` suppresses qmu's own NIC and its
+**The hostfwd-matching trap** of a NIC you add yourself (`-netdev user,id=net0,hostfwd=…`
+with `-device virtio-net-device,netdev=net0`). `--no-net` suppresses qmu's own NIC and its
 port forward; the manual `hostfwd=…:N-:22` is the only route to guest `:22`,
 and qmu will connect to whatever port it *recorded* for the VM. If those two
 numbers differ, `qmu exec` does not fail cleanly: on a shared host it can
