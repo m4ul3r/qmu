@@ -20,6 +20,7 @@ import signal
 import sys
 import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Sequence
@@ -52,6 +53,7 @@ from .output import (
 )
 from .qmp import QMPBusyError, QMPClient, QMPError
 from . import daemon_client
+from . import recording as recording_mod
 from .debug import (
     CONT_BEHIND_DEBUGGER,
     ORPHANED_STOP,
@@ -651,10 +653,30 @@ def _stopped_guest_payload(
     A gdbstub stop with no client on the stub is an orphaned breakpoint
     (`debug.orphaned_breakpoint_stop`): `qmu cont` re-runs its trap and the
     vCPU halts again at once, and attaching a debugger is what clears it (#237).
+
+    A replay is only the recorded run up to its first stop. When a VM stops,
+    QEMU throws away the packets it holds for a network card that is not
+    ready (`net_vm_change_state_handler`) and loses a clock adjustment that
+    falls on the stop (`icount_adjust`), in 8.2.2 as in its master of 2026-12.
+    Resumed, the guest can then run differently, with no error or only a stall
+    much later. At `prelaunch` a replay has not run yet, so nothing is lost.
     """
     resume = debugger_resume(inst, qemu_status)
     selector = vm_selector(inst.vm_id)
-    if qemu_status == "restore-vm":
+    replay_of = getattr(inst, "replay_of", None)
+    if replay_of is not None and qemu_status != "prelaunch":
+        recovery = f"qmu replay {shlex.quote(replay_of)} --stop-at <ICOUNT>"
+        reason = "QEMU can lose device and clock events at a stop"
+        hint = (
+            f"VM '{inst.vm_id}' is a replay that has stopped. Do not resume it: {reason}, so "
+            f"it may no longer do what was recorded. For a later point start another: {recovery}."
+        )
+        text = [
+            f"VM '{inst.vm_id}' is a replay that has stopped (vCPU halted).",
+            f"For a later point start another: {recovery}",
+            f"Do not: qmu cont ({reason}, so the guest may no longer do what was recorded)",
+        ]
+    elif qemu_status == "restore-vm":
         recovery = (
             f"qmu snapshot load <known-good> {selector}, or "
             f"qmu kill {selector} and relaunch"
@@ -928,6 +950,22 @@ def _wait_pid_exit(pid: int, timeout: float) -> bool:
 _KILL_GREETING_TIMEOUT = 1.0
 
 
+def _close_recording(inst: VMInstance) -> None:
+    """End a VM that records, so that QEMU closes the recording. Never SIGKILL."""
+    if instance_alive(inst):
+        qmp = _qmp_ctx(inst)
+        qmp.greeting_timeout = _KILL_GREETING_TIMEOUT
+        try:
+            with qmp:
+                qmp.execute("quit", timeout=5)
+        except (QMPError, OSError):
+            # Another client holds QMP, or QEMU hung up before it answered.
+            if not _wait_pid_exit(inst.pid, 1.0) and instance_alive(inst):
+                with suppress(ProcessLookupError):
+                    os.kill(inst.pid, signal.SIGTERM)
+    recording_mod.wait_closed(inst.vm_id, inst.pid, inst.pid_start, inst.recording)
+
+
 def _kill_vm(inst: VMInstance, force: bool = False, clean: bool = True) -> bool:
     """Stop a VM under its name reservation. Return whether we removed its record.
 
@@ -938,8 +976,13 @@ def _kill_vm(inst: VMInstance, force: bool = False, clean: bool = True) -> bool:
     alive (poll-with-timeout), so killing an already-dead VM is instant. A QMP
     socket held by another client (`QMPBusyError`) skips straight to the
     signal: there is no graceful `quit` to wait for.
+
+    A VM that records does not escalate: without `force` this raises, and
+    leaves it running, if QEMU cannot close the recording in time.
     """
-    if not force:
+    if inst.recording is not None and not force:
+        _close_recording(inst)
+    elif not force:
         quit_sent = False
         qmp = _qmp_ctx(inst)
         qmp.greeting_timeout = _KILL_GREETING_TIMEOUT
@@ -1058,7 +1101,9 @@ def _forward_spec_arg(value: str) -> str:
     return value
 
 
-def _add_launch_opts(parser: argparse.ArgumentParser, *, run_mode: bool = False) -> None:
+def _add_launch_opts(
+    parser: argparse.ArgumentParser, *, run_mode: bool = False, ssh_timeout: int = 60
+) -> None:
     """Register the boot-describing flags shared by ``launch`` and ``run``.
 
     ``run`` boots a VM with exactly the same knobs ``launch`` does, so the two
@@ -1135,21 +1180,21 @@ def _add_launch_opts(parser: argparse.ArgumentParser, *, run_mode: bool = False)
     )
     if run_mode:
         ssh_timeout_help = (
-            "Seconds to wait for the guest to answer SSH (default: 60). On "
+            f"Seconds to wait for the guest to answer SSH (default: {ssh_timeout}). On "
             "expiry `run` exits 124 and stops the VM unless --keep is set. "
             "The metadata and serial log are preserved either way. A guest "
             "panic exits 3; an SSH login refusal exits 4 (SSHAuthError)."
         )
     else:
         ssh_timeout_help = (
-            "Seconds to wait for the guest to answer SSH (default: 60). On "
+            f"Seconds to wait for the guest to answer SSH (default: {ssh_timeout}). On "
             "expiry `launch` exits 124 (TimeoutError, timed_out: true, "
             "ssh_status 'timeout') and RETAINS the VM for inspection with "
             "`qmu status --vm <id>` or `qmu log --vm <id>`. An empty serial "
             "log after ~10 s of running vCPUs (no-console-output) or an SSH "
             "login refusal (auth-failed) ends the wait early with exit 4."
         )
-    parser.add_argument("--ssh-timeout", type=int, action=_TimeoutAction, default=60,
+    parser.add_argument("--ssh-timeout", type=int, action=_TimeoutAction, default=ssh_timeout,
                         help=ssh_timeout_help)
     reboot = parser.add_mutually_exclusive_group()
     reboot.add_argument(

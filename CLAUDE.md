@@ -38,7 +38,7 @@ source edits take effect immediately with no reinstall; dogfood with
 ### CLI is a command package with a strict one-way dependency DAG
 
 ```
-mcp_server.py  ->  cli.py  ->  commands/{lifecycle,guest,qmp_cmds,meta,daemon_cmds,mcp_cmds}  ->  _cliutil.py  ->  domain modules
+mcp_server.py  ->  cli.py  ->  commands/{lifecycle,guest,qmp_cmds,record_cmds,meta,daemon_cmds,mcp_cmds}  ->  _cliutil.py  ->  domain modules
 ```
 
 - `cli.py` is *only* `invoke()`/`main()`: it builds the argparse tree (calling
@@ -49,6 +49,7 @@ mcp_server.py  ->  cli.py  ->  commands/{lifecycle,guest,qmp_cmds,meta,daemon_cm
 - `commands/guest.py` — push, pull, exec, compile, dmesg, crash, log (SSH- and
   serial-facing).
 - `commands/qmp_cmds.py` — snapshot, gdb, cont, qmp (raw), monitor (HMP).
+- `commands/record_cmds.py` — record start/stop, replay.
 - `commands/meta.py` — config, rootfs, skill, version.
 - `commands/daemon_cmds.py` — daemon run/start/stop/status.
 - `commands/mcp_cmds.py` — `mcp serve` (runs `mcp_server.serve_stdio`).
@@ -95,8 +96,8 @@ daemon `progress` (≤1/s) or QMP event, and the façade relays it as
 `notifications/progress`. Keep tool descriptions to one sentence
 (`first_sentence` does not break at `e.g.`/`i.e.` or inside parentheses;
 a dest-named property such as `cpu_model` leads with its flag, `--cpu: …`):
-`mcp_server.schema_cost()` measures the serialised `tools/list` (~5.9k
-tokens for 38 tools); trim descriptions, never tools, if it grows past ~12k.
+`mcp_server.schema_cost()` measures the serialised `tools/list` (~7.5k
+tokens for 41 tools); trim descriptions, never tools, if it grows past ~12k.
 
 ### Exit-code contract (see the epilog in `cli.py:main`)
 
@@ -727,6 +728,41 @@ is a store_true, so like `--no-kvm` it becomes an override only when set) and
 launch note names the disk's source (`from --rootfs` vs `from [drive] rootfs
 in project <qmu.toml>`).
 
+### Recording and replay (`recording.py`, `commands/record_cmds.py`)
+
+`qmu record` and `qmu replay` drive QEMU's own record/replay (`-icount rr=`).
+`recording.py` owns the directory format, the command lines and every check;
+`record_cmds.py` boots, waits and reports. `record start` is `launch` with
+another launcher (`lifecycle._handle_launch`), so a new launch flag works there
+too, and has to be thought about there. What is easy to break:
+
+- **QEMU checks no input.** Given another kernel, disk or firmware it runs that
+  one against the recorded events and says nothing. `check_inputs` compares the
+  hash of everything the guest was built from. A flag that brings in another
+  file has to be hashed (`check_record_args`; `disk_files` for what a qcow2
+  builds on) or refused.
+- **A replay is exact up to its first stop.** At a stop QEMU drops the packets it
+  holds for a NIC (`net_vm_change_state_handler`) and skips a clock adjustment
+  due there (`icount_adjust`), in 8.2.2 as in its master of 2026-12. So
+  nothing in qmu may stop a replay and let it go on: `_run_to` sets one
+  `replay-break`, and `cont` refuses a VM with `replay_of`. A stop while recording
+  loses the same events, so `qmp_cmds._refuse_while_recording` refuses every
+  command that causes one.
+- **QEMU's log does not cover every device.** It holds the clocks, and of the
+  callbacks that a device schedules for later only those of the block layer, IDE
+  and a few others. A guest with another device runs differently in the replay and
+  mostly stalls. That is why `check_record_args` accepts arguments and devices by
+  list, and why `record_command` gives virtio-net `tx=timer`: its default callback
+  is covered only since QEMU 9.1. Extend the list after a guest that uses the
+  device has replayed to its end.
+- **Killing QEMU loses the recording,** because it completes the log on its way
+  out. `VMInstance.recording` names the directory from launch on, and every path
+  that ends such a VM ends in `recording.wait_closed`, which never sends SIGKILL.
+  A new path that ends VMs has to as well.
+- **`read_replay_log` parses QEMU's log,** since QEMU itself does not report a
+  truncated one. The event numbers are those of `REPLAY_VERSION` 0xe0200c (QEMU
+  7.2 to 10.2). Any other version is refused, never guessed at.
+
 ### Debugger↔VM coherence (`debug.py`)
 
 The QEMU gdbstub protocol never tells an attached client that the machine
@@ -1120,6 +1156,10 @@ The autouse `isolate_qmu_env` fixture (`tests/conftest.py`) redirects
 never touches the developer's real state. When adding a test that patches a CLI
 collaborator, patch it on the command module that owns the handler under test
 (see the DAG note above), not on `cli`.
+
+`tests/test_recording_qemu.py` runs a real QEMU: record/replay cannot be checked
+against a double. It compiles its own guest, takes about 20 s and skips without
+`qemu-system-x86_64` or a `gcc` that builds 32-bit x86.
 
 Unit doubles cannot see two whole classes of defect: anything that depends on
 live QMP state, and anything that depends on a real panicking guest. Both

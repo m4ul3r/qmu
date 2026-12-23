@@ -158,6 +158,13 @@ class VMInstance:
     # place once a holder's op ran at it, so the paused refusal reads this
     # (cross-checked with `pry status`) to name the release. None otherwise.
     bridge_hold: dict | None = None
+    # Directory of the recording this VM writes (`qmu record`), else None. Its
+    # QEMU must not be killed before that is closed, see `recording.wait_closed`.
+    recording: str | None = None
+    # Directory of the recording this VM replays (`qmu replay`), else None.
+    # Such a VM must not be resumed once it has stopped, see
+    # `_cliutil._stopped_guest_payload`.
+    replay_of: str | None = None
 
 
 def _instance_from_dict(data: dict) -> VMInstance:
@@ -330,26 +337,31 @@ def proc_pid_start(pid: int) -> str | None:
     return identity[1] if identity is not None else None
 
 
-def instance_alive(inst: VMInstance) -> bool:
-    """Liveness check that guards against PID recycling.
+def process_running(pid: int, pid_start: str | None) -> bool:
+    """Whether the process that had this pid at `pid_start` still runs.
 
     A recorded pid can be reused by an unrelated process after a reboot (the
-    instance JSON outlives the kernel's pid namespace). When the instance has
-    a recorded pid_start, require the current /proc start-time to match; if
-    /proc is unavailable (non-Linux) or pid_start was never recorded (old
-    JSON), fall back to pid-only liveness.
+    instance JSON outlives the kernel's pid namespace). When the pid_start was
+    recorded, require the current /proc start-time to match; if /proc is
+    unavailable (non-Linux) or pid_start was never recorded (old JSON), fall
+    back to pid-only liveness.
     """
-    if inst.pid <= 0:
+    if pid <= 0:
         return False
-    if not is_pid_alive(inst.pid):
+    if not is_pid_alive(pid):
         return False
-    identity = _proc_identity(inst.pid)
+    identity = _proc_identity(pid)
     if identity is None:
-        return inst.pid_start is None or not os.path.isdir("/proc")
+        return pid_start is None or not os.path.isdir("/proc")
     # A dead child of a suspended launcher still answers kill(0). Its
     # ports are already free and must not be treated as its endpoints.
     state, start = identity
-    return state not in ("Z", "X", "x") and (inst.pid_start is None or start == inst.pid_start)
+    return state not in ("Z", "X", "x") and (pid_start is None or start == pid_start)
+
+
+def instance_alive(inst: VMInstance) -> bool:
+    """Liveness check that guards against PID recycling, see `process_running`."""
+    return process_running(inst.pid, inst.pid_start)
 
 
 def _iter_instance_records() -> list[VMInstance]:
@@ -997,15 +1009,26 @@ def find_orphan_qemus() -> list[dict[str, Any]]:
             if candidate:
                 rootfs = candidate
                 break
+        qmp_socket = next(
+            (p.split("unix:", 1)[1].split(",", 1)[0]
+             for p in parts if p.startswith("unix:")),
+            None,
+        )
+        recording = None
+        replay_log = next((p for p in parts if ",rr=record,rrfile=" in p), None)
+        if replay_log is not None and qmp_socket is not None:
+            recording = os.path.dirname(
+                replay_log.partition(",rrfile=")[2].replace(",,", ",")
+            )
+            # A recording keeps its console log to itself. Every command knows a
+            # remnant by the path that log usually has, so name that one here.
+            serial = qmp_socket.removesuffix(".qmp.sock") + ".serial.log"
         orphans.append({
             "pid": pid,
             "serial_log": serial,
             "rootfs": rootfs,
-            "qmp_socket": next(
-                (p.split("unix:", 1)[1].split(",", 1)[0]
-                 for p in parts if p.startswith("unix:")),
-                None,
-            ),
+            "qmp_socket": qmp_socket,
+            "recording": recording,
             "cmdline": " ".join(parts),
         })
     return orphans

@@ -171,6 +171,23 @@ qmu rootfs shell  ./rootfs.img --partition 1   # interactive guestfish
 `GUEST` is interpreted as a directory; the local filename is preserved.
 `--partition 0` selects the whole disk for unpartitioned images.
 
+## Record and replay
+
+```bash
+qmu record start ./rec --name demo --no-replace   # boot a guest and record it
+qmu exec --vm demo './trigger'                    # use it as usual
+qmu record stop ./rec
+qmu replay ./rec                                  # the same run again, checked against the recording
+qmu replay ./rec --stop-at 1500000000 --name r1   # ... stopped at one instruction
+```
+
+A replay executes the same instructions as the recorded guest, so you can look at
+a crash from any moment before it, as often as you need. **A replay is only
+reliable up to its first stop**: for a later point, start another one. It works
+for x86_64 guests with one vCPU and without KVM, and it is refused if the kernel,
+disk, firmware or QEMU has changed. Limits and debugger use:
+`skills/qmu/reference/record-replay.md`.
+
 ## Snapshots
 
 ```bash

@@ -687,6 +687,7 @@ MINIMAL_ARGV = {
     # Gated like every VM verb: a daemon spawned from a broken project would
     # inherit the same refusal, so the client's 2 s spawn wait is not spent.
     "daemon": ["daemon", "status"],
+    "record": ["record", "stop", "d"], "replay": ["replay", "d"],
 }
 
 
