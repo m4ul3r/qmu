@@ -19,13 +19,15 @@ from __future__ import annotations
 import hashlib
 import json
 import mmap
+import os
 import re
 import shlex
 import shutil
 import struct
 import subprocess
 import time
-from collections.abc import Iterable
+import zlib
+from collections.abc import Iterable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -251,18 +253,26 @@ def check_qemu_version(version: str) -> None:
         )
 
 
-def firmware_files(binary: str, info_roms: str, info_qtree: str) -> list[Path]:
+def firmware_files(
+    binary: str, info_roms: str, info_qtree: str, guest_files: Iterable[str]
+) -> list[Path]:
     """The BIOS and option ROMs this QEMU loaded, from its own listings.
 
     The guest executes them, and a distribution updates them without touching
-    QEMU, so its version alone does not pin them.
+    QEMU, so its version alone does not pin them. `guest_files` are the files
+    that were named to QEMU: it lists some of those too.
     """
-    names = set(re.findall(r'^(?:fw=genroms/|addr=).*name="([^"/]+)"', info_roms, re.MULTILINE))
-    names |= set(re.findall(r'romfile = "([^"/]+)"', info_qtree))
+    names = set(re.findall(r'^(?:fw=genroms/|addr=).*name="([^"]+)"', info_roms, re.MULTILINE))
+    names |= set(re.findall(r'romfile = "([^"]+)"', info_qtree))
+    # QEMU writes these two itself for an ARM guest, from its command line.
+    names -= {"bootloader", "dtb"}
+    given = tuple(guest_files)
     listed = subprocess.run([binary, "-L", "help"], capture_output=True, text=True, timeout=30)
     directories = [Path(line) for line in listed.stdout.splitlines() if line]
     found = []
     for name in sorted(names):
+        if name.startswith(given):
+            continue
         for directory in directories:
             if (directory / name).is_file():
                 found.append(directory / name)
@@ -275,30 +285,80 @@ def firmware_files(binary: str, info_roms: str, info_qtree: str) -> list[Path]:
     return found
 
 
+_GZIP = b"\x1f\x8b\x08"
+
+
+def _banners(data: bytes | mmap.mmap) -> list[bytes]:
+    """What follows each `Linux version ` in a file that can be very large."""
+    word = b"Linux version "
+    found = []
+    at = data.find(word)
+    while at >= 0:
+        at += len(word)
+        found.append(re.split(rb"[\n\0]", data[at:at + 1024], maxsplit=1)[0])
+        at = data.find(word, at)
+    return found
+
+
+def _linux_builds(kernel: Path) -> list[bytes]:
+    """What a kernel image says it was built from: `<release> (...) #1 SMP <date>`.
+
+    A bzImage has that in its header, an arm64 Image in its data, a zImage and
+    an Image.gz in their compressed part. Empty if this is no Linux image.
+    """
+    with kernel.open("rb") as stream, mmap.mmap(
+        stream.fileno(), 0, access=mmap.ACCESS_READ
+    ) as image:
+        if image[0x202:0x206] == b"HdrS":
+            start = 0x200 + struct.unpack_from("<H", image, 0x20E)[0]
+            return [image[start:image.find(b"\0", start)]]
+        data: Any = image
+        zimage = image[0x24:0x28] == b"\x18\x28\x6f\x01"
+        if zimage or image[:3] == _GZIP:
+            data = _gunzip(image)
+            if data is None:
+                raise RecordingError(
+                    f"{kernel} is not compressed with gzip, so qmu cannot tell which build it is",
+                    hint="record without --vmlinux, or build the kernel with CONFIG_KERNEL_GZIP=y",
+                )
+        elif image[0x38:0x3C] != b"ARM\x64":
+            return []
+        # A recent kernel links a second banner, without the build stamp.
+        return [build for build in _banners(data) if re.search(rb"#\d", build)]
+
+
+def _gunzip(image: mmap.mmap) -> bytes | None:
+    """The first complete gzip stream in a file."""
+    at = image.find(_GZIP)
+    while at >= 0:
+        stream = zlib.decompressobj(31)
+        with suppress(zlib.error):
+            data = stream.decompress(image[at:])
+            if stream.eof:
+                return data
+        at = image.find(_GZIP, at + 1)
+    return None
+
+
 def check_vmlinux(kernel: Path, vmlinux: Path) -> None:
     """Refuse symbols from another build: they would name the wrong code.
 
-    A bzImage and its vmlinux carry the same release and build stamp. A
-    kernel in another format has no version string to compare.
+    The kernel image and its vmlinux state the same release and build stamp.
     """
-    with kernel.open("rb") as stream:
-        header = stream.read(1 << 16)
-    if header[0x202:0x206] != b"HdrS":
+    builds = _linux_builds(kernel)
+    if not builds:
         return
-    start = 0x200 + struct.unpack_from("<H", header, 0x20E)[0]
-    built = header[start:header.index(b"\0", start)].decode(errors="replace")
-    release, _, stamp = built.partition(" ")
-    stamp = stamp[stamp.find("#"):]
     with vmlinux.open("rb") as stream, mmap.mmap(
         stream.fileno(), 0, access=mmap.ACCESS_READ
     ) as image:
-        # A recent kernel links a second banner, without the build stamp.
-        banners = re.findall(rb"Linux version " + re.escape(release.encode()) + rb" [^\n\0]*", image)
-    if not any(banner.decode(errors="replace").endswith(stamp) for banner in banners):
-        raise RecordingMismatch(
-            f"{vmlinux} is not the vmlinux of {kernel} ({built})",
-            hint="pass the vmlinux from the same build as the kernel",
-        )
+        banners = _banners(image)
+    for build in builds:
+        release, stamp = build.partition(b" ")[0] + b" ", build[build.find(b"#"):]
+        if not any(b.startswith(release) and b.endswith(stamp) for b in banners):
+            raise RecordingMismatch(
+                f"{vmlinux} is not the vmlinux of {kernel} ({build.decode(errors='replace')})",
+                hint="pass the vmlinux from the same build as the kernel",
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -498,51 +558,8 @@ def _optarg(path: str | Path) -> str:
     return str(path).replace(",", ",,")
 
 
-# Network cards that were seen to replay, next to virtio-net.
-_NETWORK_CARDS = ("e1000", "e1000e", "i82557b")
-
-
-def check_network(card: str, backend: str) -> None:
-    if backend != "user":
-        raise RecordingError(
-            f"The {backend} network backend cannot be recorded",
-            hint="use the default: --net-backend user",
-        )
-    model = card.partition(",")[0]
-    if model not in _NETWORK_CARDS and not model.startswith("virtio-net"):
-        raise RecordingError(
-            f"A guest with a {model} network card is not known to replay",
-            hint=f"use virtio-net-pci, {', '.join(_NETWORK_CARDS)}, or no network (--no-net)",
-        )
-
-
-def record_command(rr_log: Path, *, config: Any, rootfs: str | None, no_net: bool, **boot: Any) -> list[str]:
-    """`build_qemu_command`, with every input the guest can see recorded."""
-    card = boot.pop("nic_model", None) or config.nic_model
-    if card.startswith("virtio-net"):
-        # By default it sends from a bottom half, and the log does not hold when
-        # that ran. The timer runs on the guest's own clock.
-        card += ",tx=timer"
-    argv = build_qemu_command(config=config, rootfs=None, no_net=no_net, nic_model=card, **boot)
-    if rootfs is not None:
-        # The same disk as qmu's implicit x86 drive (IDE, temporary overlay),
-        # with blkreplay between it and the controller.
-        argv += [
-            "-drive",
-            f"file={_optarg(rootfs)},format={config.drive_format},if=none,snapshot=on,id=rr-image",
-            "-drive", "driver=blkreplay,if=none,image=rr-image,id=rr-disk",
-            "-device", "ide-hd,drive=rr-disk",
-        ]
-    if not no_net:
-        argv += ["-object", "filter-replay,id=rr-net,netdev=net0"]
-    # A reboot resets every device. kvmvapic, a help for Windows XP, then waits for
-    # the vCPU thread while it holds the replay lock that this thread waits for.
-    argv += ["-global", "apic-common.vapic=off"]
-    # With -no-shutdown a guest that powers off or resets leaves QEMU paused,
-    # so `record stop` can see that it was the guest that ended the run.
-    argv += ["-no-shutdown", "-icount", f"shift=auto,rr=record,rrfile={_optarg(rr_log)}"]
-    return argv
-
+# The machine type that was seen to record and replay, for each architecture.
+MACHINES = {"x86_64": "pc", "aarch64": "virt", "arm": "virt"}
 
 # Arguments that watch a guest without changing its machine.
 _OBSERVERS = frozenset({"-plugin", "-d", "-D", "-dfilter", "-trace", "-msg", "-monitor"})
@@ -555,15 +572,32 @@ _OBSERVERS = frozenset({"-plugin", "-d", "-D", "-dfilter", "-trace", "-msg", "-m
 # refused.
 _SWITCHES = frozenset({"-nodefaults", "-no-acpi", "-no-hpet", "-no-reboot"})
 _ARGUMENTS = frozenset({
-    "-M", "-machine", "-cpu", "-device", "-global", "-bios", "-option-rom", "-fw_cfg", "-smbios",
-    "-boot", "-watchdog-action",
+    "-M", "-machine", "-cpu", "-device", "-drive", "-netdev", "-global", "-bios", "-dtb",
+    "-option-rom", "-fw_cfg", "-smbios", "-boot", "-watchdog-action",
 })
-_MACHINE_TYPE = re.compile(r"pc(-i440fx-[\d.]+)?")
-# For edu this means its DMA. Its factorial is computed by a thread.
 _DEVICES = frozenset({
+    "ide-hd", "virtio-blk", "virtio-blk-device", "virtio-blk-pci",
+    "virtio-blk-pci-non-transitional", "virtio-blk-pci-transitional",
+    "e1000", "e1000e", "i82557b", "virtio-net", "virtio-net-device", "virtio-net-pci",
+    "virtio-net-pci-non-transitional", "virtio-net-pci-transitional",
+    "virtio-rng", "virtio-rng-device", "virtio-rng-pci",
+    # For edu this means its DMA. Its factorial is computed by a thread.
     "edu", "guest-loader", "i6300esb", "ib700", "isa-debug-exit", "loader", "pci-bridge",
     "pcie-pci-bridge", "pcie-root-port", "pvpanic", "pvpanic-pci",
 })
+_DRIVE_OPTIONS = frozenset({
+    "aio", "cache", "discard", "file", "format", "id", "if", "readonly", "snapshot",
+})
+# The device that QEMU adds for `-drive if=...`.
+_INTERFACES = {"none": None, "ide": "ide-hd", "virtio": "virtio-blk"}
+
+
+def _arguments(args: Iterable[str]) -> Iterator[tuple[str, str | None]]:
+    """QEMU's options and their values, which are None for a switch."""
+    rest = iter(args)
+    for arg in rest:
+        flag = arg[1:] if arg.startswith("--") else arg  # the same to QEMU
+        yield flag, None if flag in _SWITCHES else next(rest, "")
 
 
 def _options(value: str) -> list[tuple[str, str]]:
@@ -573,55 +607,132 @@ def _options(value: str) -> list[tuple[str, str]]:
     return [(key, setting) if equals else ("", key) for key, equals, setting in pairs]
 
 
-def _kinds(options: list[tuple[str, str]], key: str) -> list[str]:
-    """The machine types or device drivers that an option value names."""
+def _value(options: Iterable[tuple[str, str]]) -> str:
+    """The inverse of `_options`."""
+    return ",".join(f"{key}={_optarg(value)}" if key else _optarg(value) for key, value in options)
+
+
+def _kind(options: list[tuple[str, str]], key: str) -> str:
+    """The machine type, device or network that an option value names, all if several."""
+    return ", ".join(
+        value for i, (name, value) in enumerate(options) if name == key or (i == 0 and not name)
+    )
+
+
+def _drive(value: str) -> dict[str, str]:
+    """The options of a `-drive`, where a bare `readonly` means `readonly=on`."""
+    return {key or setting: setting if key else "on" for key, setting in _options(value)}
+
+
+def record_command(rr_log: Path, *, config: Any, **boot: Any) -> list[str]:
+    """`build_qemu_command`, with the log between the guest and all its inputs.
+
+    Every disk gets blkreplay and every network filter-replay, whether qmu added
+    it or an extra argument did.
+    """
+    qemu, *given = build_qemu_command(config=config, **boot)
+    argv, devices = [qemu], []
+    for flag, value in _arguments(given):
+        if value is None:
+            argv.append(flag)
+            continue
+        options = _options(value)
+        if flag == "-drive":
+            drive = _drive(value)
+            interface = drive.pop("if", "ide" if config.arch == "x86_64" else "virtio")
+            name = drive.pop("id", f"rr-disk{len(devices)}")
+            log = {"driver": "blkreplay", "if": "none", "id": name, "image": f"{name}-image"}
+            if drive.get("readonly") == "on":
+                log["readonly"] = "on"
+            else:
+                drive["snapshot"] = "on"
+            drive |= {"file": os.path.abspath(drive["file"]), "if": "none", "id": log["image"]}
+            argv += ["-drive", _value(drive.items()), "-drive", _value(log.items())]
+            if device := _INTERFACES[interface]:
+                devices += ["-device", f"{device},drive={name}"]
+            continue
+        if flag == "-device" and _kind(options, "driver").startswith("virtio-net"):
+            # By default it sends from a bottom half, and the log does not hold
+            # when that ran. The timer runs on the guest's own clock.
+            value += ",tx=timer"
+        argv += [flag, value]
+        if flag == "-netdev" and (network := dict(options).get("id")):
+            argv += ["-object", f"filter-replay,id=rr-{network},netdev={network}"]
+    # QEMU too creates the device of `-drive if=virtio` after all others.
+    argv += devices
+    if config.arch == "x86_64":
+        # A reboot resets every device. kvmvapic, a help for Windows XP, then waits
+        # for the vCPU thread while it holds the replay lock this thread waits for.
+        argv += ["-global", "apic-common.vapic=off"]
+    elif "-no-reboot" not in argv:
+        # A reboot gives `virt` a new random seed. In 1 of 15 the vCPU thread logs
+        # a clock between the two, and QEMU breaks off when it replays that.
+        argv.append("-no-reboot")
+    # With -no-shutdown a guest that powers off or resets leaves QEMU paused,
+    # so `record stop` can see that it was the guest that ended the run.
+    argv += ["-no-shutdown", "-icount", f"shift=auto,rr=record,rrfile={_optarg(rr_log)}"]
+    return argv
+
+
+def changed_disks(args: Iterable[str]) -> list[str]:
+    """Disks that the guest could write to, were it not recorded."""
+    drives = [_drive(value or "") for flag, value in _arguments(args) if flag == "-drive"]
     return [
-        setting for i, (name, setting) in enumerate(options) if name == key or (i == 0 and not name)
+        drive["file"] for drive in drives
+        if drive.get("readonly") != "on" and drive.get("snapshot") != "on"
     ]
 
 
-def check_record_args(args: Iterable[str]) -> list[Path]:
-    """The files that extra QEMU arguments name (`-bios F`, `loader,file=F`).
+def check_record_args(args: Iterable[str], arch: str) -> list[Path]:
+    """The files that QEMU arguments name (`-bios F`, `loader,file=F`).
 
     They are part of what the guest is built from, so they are hashed too.
     An argument that the recording could not repeat is refused.
     """
-    files = []
-    rest = iter(args)
-    for arg in rest:
-        flag = arg[1:] if arg.startswith("--") else arg  # the same to QEMU
-        if flag in _SWITCHES:
+    files: list[Path] = []
+    for flag, value in _arguments(args):
+        if value is None or flag in _OBSERVERS:
             continue
-        if flag not in _ARGUMENTS and flag not in _OBSERVERS:
+        if flag not in _ARGUMENTS:
             raise RecordingError(
-                f"{arg} cannot be recorded",
-                hint="a recording has one disk (--rootfs) and qmu's own network card, and takes "
-                     f"these arguments: {', '.join(sorted(_ARGUMENTS | _SWITCHES | _OBSERVERS))}",
+                f"{flag} cannot be recorded",
+                hint=f"these arguments can: {', '.join(sorted(_ARGUMENTS | _SWITCHES | _OBSERVERS))}",
             )
-        value = next(rest, "")
-        if flag in _OBSERVERS:
+        options = [("file", value)] if flag in ("-bios", "-dtb") else _options(value)
+        if flag == "-drive":
+            files += _drive_files(value)
             continue
-        options = [("file", value)] if flag == "-bios" else _options(value)
-        if flag in ("-M", "-machine"):
-            for kind in _kinds(options, "type"):
-                if not _MACHINE_TYPE.fullmatch(kind):
-                    raise RecordingError(
-                        f"Machine type {kind} cannot be recorded", hint="use pc, the default",
-                    )
-        if flag == "-device":
-            driver = ", ".join(_kinds(options, "driver"))
-            if driver not in _DEVICES:
+        if flag == "-netdev" and _kind(options, "type") != "user":
+            raise RecordingError(
+                f"A {_kind(options, 'type')} network cannot be recorded", hint="use a user network",
+            )
+        for key, setting in options:
+            server, _, target = setting.partition("-")
+            if key == "guestfwd" and not target.startswith("cmd:"):
+                # QEMU opens a character device for it, and logs that by its number.
+                # In the replay that number is the guest's serial console.
                 raise RecordingError(
-                    f"-device {driver or value} cannot be recorded",
-                    hint=f"these devices can: {', '.join(sorted(_DEVICES))}",
+                    f"A guestfwd to {target} cannot be recorded",
+                    hint="let a command connect for each connection of the guest: "
+                         f"guestfwd={server}-cmd:nc {target.removeprefix('tcp:').replace(':', ' ')}",
                 )
+        if flag in ("-M", "-machine") and (kind := _kind(options, "type")):
+            if not re.fullmatch(rf"{MACHINES[arch]}(-i440fx)?(-[\d.]+)?", kind):
+                raise RecordingError(
+                    f"Machine type {kind} cannot be recorded", hint=f"use -M {MACHINES[arch]}",
+                )
+        if flag == "-device" and (kind := _kind(options, "driver")) not in _DEVICES:
+            raise RecordingError(
+                f"-device {kind or value} cannot be recorded",
+                hint=f"these devices can: {', '.join(sorted(_DEVICES))}",
+            )
         for key, setting in options:
             path = Path(setting)
             if not key or not path.is_file():
-                if flag == "-bios":
+                if flag in ("-bios", "-dtb"):
                     raise RecordingError(
-                        f"-bios {value} is not a file here",
-                        hint="give the full path, so that the firmware can be hashed",
+                        f"{flag} {value} is not a file here",
+                        hint="give the full path, so that the file can be hashed",
                     )
                 continue
             if not path.is_absolute():
@@ -631,6 +742,26 @@ def check_record_args(args: Iterable[str]) -> list[Path]:
                 )
             files.append(path)
     return files
+
+
+def _drive_files(value: str) -> list[Path]:
+    """The files behind a `-drive`, if the disk can be recorded."""
+    drive = _drive(value)
+    for option, setting in drive.items():
+        if option not in _DRIVE_OPTIONS or (option == "if" and setting not in _INTERFACES):
+            raise RecordingError(
+                f"-drive {option}={setting} cannot be recorded",
+                hint=f"a recorded disk takes {', '.join(sorted(_DRIVE_OPTIONS))}, with if=none, "
+                     "if=virtio or if=ide",
+            )
+    if not os.path.isfile(drive.get("file", "")):
+        raise RecordingError(f"-drive {value} names no file here, so it cannot be hashed")
+    if "format" not in drive:
+        raise RecordingError(
+            f"-drive {value} does not say which format the disk has",
+            hint="add format=raw or format=qcow2",
+        )
+    return disk_files(Path(os.path.abspath(drive["file"])), drive["format"])
 
 
 def check_replay_args(extra: Iterable[str]) -> None:
@@ -666,11 +797,13 @@ def replay_command(
     argv[value_of("-icount")] = f"{icount},rr=replay,rrfile={_optarg(recording.rr_log)}"
     argv[value_of("-serial")] = f"file:{serial_log}"
     argv[value_of("-qmp")] = f"unix:{qmp_socket},server,wait=off"
-    if "-netdev" in argv:
-        # The replayed guest gets its packets from the log. A forwarded host
-        # port would only collide with whoever owns it now.
-        netdev = value_of("-netdev")
-        argv[netdev] = re.sub(r",hostfwd=[^,]*", "", argv[netdev])
+    for at in [i + 1 for i, argument in enumerate(argv) if argument == "-netdev"]:
+        # The replayed guest gets its packets from the log. A forwarded host port
+        # would only collide with whoever owns it now, and guestfwd needs a
+        # service on this host.
+        argv[at] = _value(
+            option for option in _options(argv[at]) if option[0] not in ("hostfwd", "guestfwd")
+        )
     if "-no-shutdown" not in argv:
         argv.append("-no-shutdown")
     argv.append("-S")

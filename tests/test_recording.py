@@ -8,6 +8,7 @@ test_recording_qemu.py runs a real one.
 
 from __future__ import annotations
 
+import gzip
 import json
 import shutil
 import struct
@@ -112,7 +113,7 @@ def recording(tmp_path) -> R.Recording:
         "version": R.FORMAT_VERSION, "state": R.STATE_RECORDING,
         "argv": [
             str(qemu), "-m", "512M", "-netdev",
-            "user,id=net0,host=10.0.2.10,hostfwd=tcp:127.0.0.1:10021-:22,hostfwd=tcp:127.0.0.1:10022-:80",
+            "user,id=net0,host=10.0.2.10,hostfwd=tcp:127.0.0.1:10021-:22,guestfwd=tcp:10.0.2.9:80-tcp:127.0.0.1:80",
             "-device", "e1000,netdev=net0", "-serial", "file:/old/serial", "-qmp",
             "unix:/old/qmp,server,wait=off", "-icount", "shift=auto,rr=record,rrfile=/old/rr.bin",
         ],
@@ -171,6 +172,41 @@ def test_a_qcow2_disk_is_all_the_files_it_builds_on(tmp_path):
         R.disk_files(top, "qcow2")
     with pytest.raises(R.RecordingError, match="vmdk format"):
         R.disk_files(top, "vmdk")
+
+
+def linux(stamp: str) -> bytes:
+    """What a kernel says about itself, between other data."""
+    build = f"6.1.0 (me@host) (gcc 12) {stamp}\n"
+    return b"\0Linux version 6.1.0 (me@host)\0\1\2Linux version " + build.encode() + b"\0\3"
+
+
+def image(machine: str, stamp: str) -> bytes:
+    """The parts of a kernel image that say which build it is."""
+    if machine == "bzImage":
+        version = linux(stamp).rpartition(b"Linux version ")[2].replace(b"\n", b"")
+        return bytes(0x202) + b"HdrS" + bytes(8) + struct.pack("<H", 0x100) + bytes(0xF0) + version
+    if machine == "Image":
+        return bytes(0x38) + b"ARM\x64" + linux(stamp)
+    packed = gzip.compress(linux(stamp))
+    return packed if machine == "Image.gz" else bytes(0x24) + b"\x18\x28\x6f\x01" + b"\x1f\x8b\x08\0" + packed
+
+
+@pytest.mark.parametrize("machine", ["bzImage", "Image", "Image.gz", "zImage"])
+def test_symbols_of_another_build_are_refused(tmp_path, machine):
+    kernel, vmlinux = tmp_path / "kernel", tmp_path / "vmlinux"
+    vmlinux.write_bytes(b"\x7fELF" + linux("#7 SMP Mon"))
+    kernel.write_bytes(image(machine, "#7 SMP Mon"))
+    R.check_vmlinux(kernel, vmlinux)
+    kernel.write_bytes(image(machine, "#8 SMP Tue"))
+    with pytest.raises(R.RecordingMismatch, match="#8 SMP Tue"):
+        R.check_vmlinux(kernel, vmlinux)
+
+
+def test_symbols_that_cannot_be_checked_are_refused(tmp_path):
+    kernel = tmp_path / "zImage"
+    kernel.write_bytes(bytes(0x24) + b"\x18\x28\x6f\x01" + b"\x28\xb5\x2f\xfd zstd, not gzip")
+    with pytest.raises(R.RecordingError, match="not compressed with gzip"):
+        R.check_vmlinux(kernel, kernel)
 
 
 def test_another_qemu_is_refused_with_both_versions(recording, tmp_path):
@@ -235,41 +271,51 @@ def test_an_argument_that_could_change_the_machine_is_refused(extra):
         R.check_replay_args(["-d", "plugin", *extra])
 
 
-def test_a_file_named_in_an_extra_argument_is_hashed(tmp_path):
-    rom, odd, log = (tmp_path / name for name in ("a.rom", "a,b.rom", "qemu.log"))
-    for file in (rom, odd, log):
+def test_a_file_named_in_an_extra_argument_is_hashed(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    rom, odd, log, disk = (tmp_path / name for name in ("a.rom", "a,b.rom", "qemu.log", "disk.img"))
+    for file in (rom, odd, log, disk):
         file.write_text("x")
     args = [
         "-M", "pc", "-nodefaults", "-device", "edu,dma_mask=0xffffffff",
         "-device", f"loader,file={rom},addr=0x1000", "--bios", str(rom),
         "-fw_cfg", f"name=opt/x,file={str(odd).replace(',', ',,')}",
+        "-drive", "file=disk.img,format=raw,if=virtio", "-netdev",
+        "user,id=lan,restrict=on,guestfwd=tcp:10.0.2.9:80-cmd:nc 127.0.0.1 80",
         "-D", str(log),  # written by QEMU, not read by the guest
     ]
-    assert R.check_record_args(args) == [rom, rom, odd]
+    assert R.check_record_args(args, "x86_64") == [rom, rom, odd, disk]
 
 
 @pytest.mark.parametrize("args, reason", [
-    (["-drive", "file=x"], "-drive cannot"), (["--drive", "file=x"], "--drive cannot"),
     (["disk.img"], "disk.img cannot"),  # to QEMU a bare word is a disk
-    (["-nodefaults", "-netdev", "user,id=n"], "-netdev cannot"), (["-readconfig", "x"], "-readconfig cannot"),
+    (["-drive", "file=x,format=raw"], "names no file"), (["--drive", "file=a.rom"], "which format"),
+    (["-drive", "file=a.rom,format=vmdk"], "vmdk format"),
+    (["-drive", "file=a.rom,format=raw,if=pflash"], "if=pflash cannot"),
+    (["-drive", "file=a.rom,format=raw,iops=5"], "iops=5 cannot"),
+    (["-netdev", "user,id=n,guestfwd=tcp:10.0.2.9:80-tcp:127.0.0.1:80"], "guestfwd to tcp:127.0.0.1:80"),
+    (["-nodefaults", "-netdev", "tap,id=n"], "tap network"), (["-nic", "user"], "-nic cannot"),
+    (["-readconfig", "x"], "-readconfig cannot"),
     (["-L", "/usr/share/qemu"], "-L cannot"), (["-qmp", "stdio"], "-qmp cannot"), (["-s"], "-s cannot"),
     (["-object", "rng-random,id=r"], "-object cannot"), (["-semihosting"], "-semihosting cannot"),
-    (["-device", "virtio-net-pci"], "virtio-net-pci cannot"),
+    (["-device", "virtio-gpu-pci"], "virtio-gpu-pci cannot"),
     (["-device", "host=1:0.0,driver=vfio-pci"], "vfio-pci cannot"),
     (["-device", "edu,driver=vfio-pci"], "vfio-pci cannot"), (["-device", '{"driver": "edu"}'], "cannot"),
-    (["-M", "microvm"], "microvm cannot"), (["-machine", "accel=tcg,type=microvm"], "microvm cannot"),
-    (["-bios", "a.rom"], "relative path"), (["-bios", "bios-256k.bin"], "not a file here"),
+    (["-M", "virt-8.2,secure=on", "-M", "raspi3b"], "raspi3b cannot"),
+    (["-machine", "accel=tcg,type=pc"], "pc cannot"),
+    (["-dtb", "a.rom"], "relative path"), (["-bios", "bios-256k.bin"], "not a file here"),
 ])
 def test_an_argument_the_recording_would_not_hold_is_refused(tmp_path, monkeypatch, args, reason):
     (tmp_path / "a.rom").write_text("rom")
     monkeypatch.chdir(tmp_path)
     with pytest.raises(R.RecordingError, match=reason):
-        R.check_record_args(args)
+        R.check_record_args(args, "aarch64")
 
 
 @pytest.mark.parametrize("flags, reason", [
-    (["--gdb"], "debugger"), (["--cpus", "2"], "one vCPU"), (["--drive", "file=x"], "--drive"),
+    (["--gdb"], "debugger"), (["--cpus", "2"], "one vCPU"), (["--arch", "i386"], "not i386"),
     (["--nic-model", "rtl8139"], "rtl8139"), (["--net-backend", "passt"], "passt"),
+    (["--drive", "file=gone.img,format=raw"], "gone.img"),
 ])
 def test_a_guest_that_could_not_be_replayed_is_not_recorded(tmp_path, capsys, monkeypatch, flags, reason):
     monkeypatch.setattr(record_cmds, "launch_vm", lambda **_: pytest.fail("launched"))
@@ -291,19 +337,38 @@ def test_a_qemu_with_another_log_format_is_refused_before_it_records(version, re
         R.check_qemu_version(f"QEMU emulator version {version}")
 
 
-@pytest.mark.parametrize("flag, configured, device", [
-    (None, "virtio-net-pci", "virtio-net-pci,tx=timer,netdev=net0"),
-    ("virtio-net-pci,mac=52:54:00:00:00:01", "e1000", "virtio-net-pci,mac=52:54:00:00:00:01,tx=timer,netdev=net0"),
-    ("e1000", "virtio-net-pci", "e1000,netdev=net0"), (None, "i82557b", "i82557b,netdev=net0"),
-])
-def test_virtio_net_is_recorded_sending_from_a_timer(flag, configured, device):
-    R.check_network(flag or configured, "user")
+def test_the_log_sits_between_the_guest_and_every_disk_and_network(tmp_path):
+    """qmu's own disk and network, and those that a config adds."""
+    config = QMUConfig(arch="aarch64", extra_args=[
+        "-M", "virt",
+        "-drive", "file=/data,,1.qcow2,if=none,id=data,format=qcow2",
+        "-device", "virtio-blk-pci,drive=data,serial=DATA",
+        "-drive", "file=/ro.img,if=virtio,format=raw,readonly",
+        "-netdev", "user,id=lan,restrict=on", "-device", "driver=virtio-net-device,netdev=lan",
+        "-device", "e1000e,netdev=lan2", "-nodefaults",
+    ])
     argv = R.record_command(
-        Path("rr.bin"), config=QMUConfig(nic_model=configured), rootfs=None, no_net=False,
-        nic_model=flag, kernel="k", cmdline="", ssh_port=10022, gdb_port=None, qmp_socket="q",
-        serial_log="s",
+        Path("rr.bin"), config=config, rootfs="/root.img", no_net=False, kernel="k", cmdline="-drive",
+        ssh_port=10022, gdb_port=None, qmp_socket="q", serial_log="s",
     )
-    assert device in argv
+    pairs = list(zip(argv, argv[1:]))
+    assert [value for flag, value in pairs if flag == "-drive" and "=" in value] == [
+        "file=/root.img,format=raw,snapshot=on,if=none,id=rr-disk0-image",
+        "driver=blkreplay,if=none,id=rr-disk0,image=rr-disk0-image",
+        "file=/data,,1.qcow2,format=qcow2,snapshot=on,if=none,id=data-image",
+        "driver=blkreplay,if=none,id=data,image=data-image",
+        "file=/ro.img,format=raw,readonly=on,if=none,id=rr-disk2-image",
+        "driver=blkreplay,if=none,id=rr-disk2,image=rr-disk2-image,readonly=on",
+    ]
+    assert [value for flag, value in pairs if flag == "-device"] == [
+        "virtio-net-pci,netdev=net0,tx=timer", "virtio-blk-pci,drive=data,serial=DATA",
+        "driver=virtio-net-device,netdev=lan,tx=timer", "e1000e,netdev=lan2",
+        "virtio-blk,drive=rr-disk0", "virtio-blk,drive=rr-disk2",
+    ]
+    assert [value for flag, value in pairs if flag == "-object"] == [
+        "filter-replay,id=rr-net0,netdev=net0", "filter-replay,id=rr-lan,netdev=lan",
+    ]
+    assert R.changed_disks(config.extra_args) == ["/data,1.qcow2"]
 
 
 def test_a_recording_is_never_overwritten(recording, capsys):

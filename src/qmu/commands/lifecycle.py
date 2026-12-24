@@ -127,6 +127,7 @@ from .._cliutil import (
     _retained_scope_failure,
     _ssh_user,
     _stopped_guest_payload,
+    recorded_guest_ended,
     forward_label,
 )
 
@@ -695,10 +696,11 @@ def _require_launch_target(inst: VMInstance, prep: _BootPrep) -> None:
 
 
 def _wait_for_ssh_or_console(
-    ssh: Any, inst: VMInstance, timeout: float, prep: _BootPrep
+    ssh: Any, inst: VMInstance, timeout: float, prep: _BootPrep,
+    guest_is_over: Callable[[VMInstance], bool] | None = None,
 ) -> str:
     """Block for SSH; returns 'ready', 'timeout', 'no-console-output',
-    'auth-failed' or 'qemu-not-running'.
+    'auth-failed', 'qemu-not-running' or, if `guest_is_over` says so, 'guest-ended'.
 
     Polls `SSHClient.is_ready` alongside the empty-serial-log check, because
     the non-ready outcomes need different explanations: a slow boot may
@@ -723,6 +725,8 @@ def _wait_for_ssh_or_console(
         # A successor can take the port during the sleep or the probe.
         # Even a refusal or a timeout must belong to the original launch.
         _require_launch_target(inst, prep)
+        if guest_is_over is not None and guest_is_over(inst):
+            return "guest-ended"
         ready = ssh.is_ready(timeout=2)
         _require_launch_target(inst, prep)
         if ready:
@@ -821,9 +825,11 @@ def _boot_vm(
 
 
 def _handle_launch(
-    args: argparse.Namespace, launcher: Callable[..., VMInstance] | None = None
+    args: argparse.Namespace, launcher: Callable[..., VMInstance] | None = None,
+    guest_is_over: Callable[[VMInstance], bool] | None = None,
 ) -> Result:
-    """`qmu launch`. `qmu record start` passes its own `launcher`."""
+    """`qmu launch`. `qmu record start` passes its own `launcher`, and
+    `guest_is_over` because its QEMU stays when the guest has ended."""
     wait_for_ssh = not (
         args.harness or args.no_wait_ssh or (args.no_net and args.ssh_port is None)
     )
@@ -858,7 +864,9 @@ def _handle_launch(
     elif wait_for_ssh:
         ssh = _make_ssh(inst)
         _boot_stderr(f"[qmu] VM launched (pid={inst.pid}). Waiting for SSH on port {inst.ssh_port}...\n")
-        outcome = _wait_for_ssh_or_console(ssh, inst, float(args.ssh_timeout), prep)
+        outcome = _wait_for_ssh_or_console(
+            ssh, inst, float(args.ssh_timeout), prep, guest_is_over
+        )
         if outcome == "ready":
             ssh_status = "ready"
         elif outcome == "no-console-output":
@@ -882,6 +890,20 @@ def _handle_launch(
             error = f"{auth} VM state retained."
             hint = auth.hint
             auth_fields = auth.envelope_fields()
+        elif outcome == "guest-ended":
+            ssh_status = "guest-ended"
+            panicked = has_terminal_panic(inst.serial_log)
+            exit_code = 3 if panicked else 1
+            error_type = "QMUError"
+            error = (
+                f"The recorded guest has ended{' after a kernel panic' if panicked else ''}, "
+                "so SSH will not become ready. VM state retained."
+            )
+            selector = vm_selector(inst.vm_id)
+            hint = (
+                f"qmu crash {selector} shows the panic" if panicked
+                else f"qmu log {selector} --tail 50 shows how far the boot got"
+            ) + f"; qmu record stop {shlex.quote(inst.recording or '')} finishes the recording."
         else:
             # The window closed with the guest still booting: the timeout
             # code (124), the same `run` exits for the same condition, not
@@ -1165,6 +1187,8 @@ class _GuestObservation:
     # client on the stub — a breakpoint a dead debugger left behind, which
     # `qmu cont` re-runs at once. Attaching a debugger clears it.
     orphaned_stop: bool = False
+    # What finishes the recording of a guest that has powered off or reset.
+    finish_recording: str | None = None
 
     @property
     def qmp_state(self) -> str | None:
@@ -1287,6 +1311,7 @@ def _observe_guest(
             ssh_ready=False if has_endpoint else None,
             crash_detected=crash_detected, epoch_source=epoch_source,
             orphaned_stop=debug_mod.orphaned_breakpoint_stop(inst, qmp.status),
+            finish_recording=recorded_guest_ended(inst, qmp.status),
         )
 
     # #39-adjacent: the readiness probe logs in, and a login runs `uname`.
@@ -2911,7 +2936,7 @@ def _wait_already_stopped(args: argparse.Namespace, inst: Any, tail: SerialTail)
 
 def _wait_halt_recovery(inst: Any, status: str) -> tuple[str, list[str]]:
     """Only offer a resume for a known pause, not migration or shutdown."""
-    if status in ("paused", "debug", "restore-vm"):
+    if status in ("paused", "debug", "restore-vm") or recorded_guest_ended(inst, status):
         stop, text = _stopped_guest_payload(inst, status)
         return stop["hint"], text[1:]
     inspect = f"Check the VM state: qmu status {vm_selector(inst.vm_id)}"
@@ -3491,9 +3516,9 @@ def _finish_pattern_wait(
         if halt is not None and not current_name:
             lines_out.append(f"The original guest was halted (QEMU '{halt}').")
         elif halt is not None:
+            until = "" if recorded_guest_ended(inst, halt) else " until it is resumed"
             lines_out.append(
-                f"The guest is halted (QEMU '{halt}'): nothing reaches its "
-                "console until it is resumed."
+                f"The guest is halted (QEMU '{halt}'): nothing reaches its console{until}."
             )
     if crash:
         lines_out.append("\nCrash from serial log:\n" + crash)
@@ -3548,9 +3573,10 @@ def _finish_pattern_wait(
             if held is not None else ""
         )
         result["hint"] = (
-            f"{lead}: no marker reaches the console while halted.{inspect} "
-            f"{recovery} Then rerun this wait."
+            f"{lead}: no marker reaches the console while halted.{inspect} {recovery}"
         )
+        if not recorded_guest_ended(inst, halt):
+            result["hint"] += " Then rerun this wait."
         if held is not None:
             lines_out.append(f"Read the stop: pry --instance {held[0]} wait{held[1]}")
         lines_out.extend(stop_text)
@@ -3616,11 +3642,12 @@ def _guest_note(obs: _GuestObservation) -> str | None:
     if obs.guest == GUEST_CRASHED:
         return "crash report waiting, run `qmu crash`"
     if obs.guest == GUEST_PAUSED:
-        note = (
-            f"vCPU {debug_mod.ORPHANED_STOP}, `qmu gdb` then `pry continue` clears it"
-            if obs.orphaned_stop
-            else "vCPU paused, `qmu cont` resumes"
-        )
+        if obs.finish_recording is not None:
+            note = f"recorded guest has ended, `{obs.finish_recording}`"
+        elif obs.orphaned_stop:
+            note = f"vCPU {debug_mod.ORPHANED_STOP}, `qmu gdb` then `pry continue` clears it"
+        else:
+            note = "vCPU paused, `qmu cont` resumes"
         if obs.crash_detected:
             note += ", crash report waiting, run `qmu crash`"
         return note

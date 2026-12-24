@@ -91,6 +91,7 @@ from .._cliutil import (
     _require_ssh,
     _qmp_ctx,
     _stopped_guest_payload,
+    recorded_guest_ended,
 )
 
 
@@ -1272,6 +1273,9 @@ def _handle_cont(args: argparse.Namespace) -> Result:
         before_state = (
             before.get("status") if isinstance(before, dict) else None
         )
+        if recorded_guest_ended(inst, before_state) is not None:
+            data, text = _stopped_guest_payload(inst, before_state)
+            return _refusal(data=data, text=text, stem="cont")
         # #110: `restore-vm` is the one halt `cont` must not be the answer
         # to. A `snapshot load` that failed mid-restore leaves the disk
         # rewound and the devices not; resuming that machine performs the
